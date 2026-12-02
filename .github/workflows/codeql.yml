@@ -1,0 +1,45 @@
+name: 🛡️ CodeQL 安全扫描
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    # 每周一 UTC 03:00（北京时间 11:00）
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    name: 分析 ${{ matrix.language }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: csharp
+            build-mode: none
+          - language: javascript-typescript
+            build-mode: none
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 初始化 CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          # C# 用 none 模式: 不构建项目, 直接做源码级查询,
+          # 正好绕开仓库不自带游戏 DLL 的问题
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: 执行分析
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:${{ matrix.language }}

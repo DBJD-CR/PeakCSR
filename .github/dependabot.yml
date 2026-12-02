@@ -1,0 +1,31 @@
+version: 2
+
+updates:
+  # GitHub Actions 版本更新
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: Asia/Shanghai
+    commit-message:
+      prefix: chore
+    groups:
+      actions:
+        patterns:
+          - '*'
+
+  # 云端 Worker 的 npm 依赖（wrangler）
+  - package-ecosystem: npm
+    directory: /cloudflare
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: chore
+    open-pull-requests-limit: 3
+    ignore:
+      # wrangler 大版本变更常伴随绑定与配置变更, 由人工评估
+      - dependency-name: wrangler
+        update-types:
+          - version-update:semver-major
