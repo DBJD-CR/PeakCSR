@@ -34,7 +34,8 @@ async function fetchRaceState(env, inviteCode) {
   try {
     const resp = await fetch(`${UPSTREAM_API}/ranked/races/${encodeURIComponent(key)}`, {
       method: "GET",
-      headers: { "X-API-Key": upstreamKey }
+      headers: { "X-API-Key": upstreamKey },
+      signal: AbortSignal.timeout(3000),
     });
     if (!resp.ok) {
       // 401/403 说明 Key 失效或上游轮换了鉴权, 必须显式暴露
@@ -61,10 +62,60 @@ async function fetchRaceState(env, inviteCode) {
   }
 }
 
+// 房间规则是否为原版
+//
+// 上游 /ranked/races/{code} 的 race 对象里 customRules 与 autoEndMs 是同层兄弟字段
+// (客户端 RaceService 就是这么读的), 因此这里能拿到服务端权威的规则状态
+export function inspectRaceRules(race) {
+  if (!race) return { dirty: false, reason: "" };
+
+  const reasons = [];
+
+  const cr = race.customRules;
+  if (cr && typeof cr === "object") {
+    const items = cr.items && typeof cr.items === "object" ? Object.keys(cr.items) : [];
+    const settings = cr.settings && typeof cr.settings === "object" ? Object.keys(cr.settings) : [];
+    const n = items.length + settings.length;
+    if (n > 0) reasons.push(`custom_rules_x${n}`);
+  }
+
+  // 复活开关是独立的第二维漏洞: 开着复活时死亡不判负, 房主获得单向优势
+  if (toBool(race.reviveDead)) reasons.push("revive_dead");
+
+  return { dirty: reasons.length > 0, reason: reasons.join("+") };
+}
+
+// 上游布尔字段的宽松解析
+function toBool(v) {
+  if (v === true || v === 1) return true;
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    return s === "1" || s === "true";
+  }
+  return false;
+}
+
+// 独立的规则闸: 只问"这个房间的规则是不是原版", 与胜负无关
+//
+// 三态语义:
+//   available=false   上游不可达/未配置 -> 调用方必须放行, 否则会阻断全部结算
+//   available && dirty -> 确定非原版, 强制按作废落库
+export async function checkRaceRulesOnly(env, inviteCode) {
+  const state = await fetchRaceState(env, inviteCode);
+  if (!state || !state.data || !state.data.race) {
+    return { available: false, dirty: false, reason: (state && state.reason) || "upstream-unavailable" };
+  }
+  const rules = inspectRaceRules(state.data.race);
+  return { available: true, dirty: rules.dirty, reason: rules.reason };
+}
+
 export async function verifyWithVanillaRaceServer(env, inviteCode, playerA, playerB, expectedSeed) {
   const state = await fetchRaceState(env, inviteCode);
   if (!state || !state.data) {
-    return { verified: false, reason: (state && state.reason) || "upstream-unavailable" };
+    return {
+      verified: false,
+      reason: (state && state.reason) || "upstream-unavailable",
+    };
   }
   const data = state.data;
 
@@ -75,11 +126,21 @@ export async function verifyWithVanillaRaceServer(env, inviteCode, playerA, play
   // 盲种房: 比对只在可读阶段进行
   const seedReadable = race.status && race.status !== "lobby";
   if (seedReadable && Number(race.seed) !== Number(expectedSeed)) {
-    return { verified: false, reason: `seed-mismatch(${race.seed}!=${expectedSeed})` };
+    return {
+      verified: false,
+      reason: `seed-mismatch(${race.seed}!=${expectedSeed})`,
+    };
   }
 
-  const pA = participants.find(p => p.steamId === playerA);
-  const pB = participants.find(p => p.steamId === playerB);
+  // 规则校验必须放在胜负判定之前: 规则非原版的对局不管谁赢都不能计入 ELO
+  const rules = inspectRaceRules(race);
+  if (rules.dirty) {
+    console.log(`[vanilla] 规则非原版 room=${inviteCode} reason=${rules.reason} status=${race.status}`);
+    return { verified: false, dirtyRules: true, reason: `dirty-rules(${rules.reason})` };
+  }
+
+  const pA = participants.find((p) => p.steamId === playerA);
+  const pB = participants.find((p) => p.steamId === playerB);
 
   // 上报方自己必须仍在赛事里, 否则我们连"谁在提问"都无法确认
   if (!pA) return { verified: false, reason: "reporter-not-in-race" };
@@ -119,7 +180,7 @@ export async function verifyWithVanillaRaceServer(env, inviteCode, playerA, play
       return {
         verified: true,
         winnerSteamId: playerA,
-        method
+        method,
       };
     }
   }
@@ -128,6 +189,6 @@ export async function verifyWithVanillaRaceServer(env, inviteCode, playerA, play
   // 把 A/B 双方真实状态回传, 客户端日志里就能直接看出卡在哪。
   return {
     verified: false,
-    reason: `no-rule-matched(A=${pA.state},B=${pB ? pB.state : "absent"},status=${race.status})`
+    reason: `no-rule-matched(A=${pA.state},B=${pB ? pB.state : "absent"},status=${race.status})`,
   };
 }
