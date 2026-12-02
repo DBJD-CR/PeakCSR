@@ -1,4 +1,12 @@
-﻿$ErrorActionPreference = "Stop"
+﻿[CmdletBinding()]
+param(
+    # 跳过图标生成、Profile 部署、音效部署与 mods.yml 同步, 仅编译并打出 Thunderstore zip
+    [switch]$SkipDeploy,
+    # 无游戏 DLL 环境的轻量模式: 不编译, 只校验 csproj 求值与版本号生成链路
+    [switch]$SkipGameRefs
+)
+
+$ErrorActionPreference = "Stop"
 $ProjectRoot = $PSScriptRoot
 
 # 用 MSBuild 自己的求值结果读取 ProfileDir (需要 .NET SDK 8+ 的 -getProperty)
@@ -36,6 +44,17 @@ function Copy-WithRetry {
 }
 $BinDir      = Join-Path $ProjectRoot "bin"
 $csproj      = Join-Path $ProjectRoot "PeakCSR.csproj"
+
+# 无游戏环境: 只跑 GeneratePluginVersion, 验证 manifest.json -> PluginVersion.g.cs 链路
+if ($SkipGameRefs) {
+    Write-Host "[PeakCSR] 跳过游戏引用, 仅校验版本生成链路..." -ForegroundColor Cyan
+    & dotnet msbuild $csproj -nologo -v:minimal -t:GeneratePluginVersion -p:PcsrSkipGameRefs=true
+    if ($LASTEXITCODE -ne 0) {
+        throw "版本生成失败 (exit code: $LASTEXITCODE)"
+    }
+    Write-Host "[PeakCSR] 版本文件已生成: src\Boot\PluginVersion.g.cs" -ForegroundColor Green
+    return
+}
 
 # Profile 路径必须是 MSBuild 实际求值出来的那个
 $ProfileRoot = $env:PEAK_PROFILE_DIR
@@ -82,26 +101,34 @@ $LegacyDirs  = @(
 $DeployDir   = Join-Path $ProfileRoot "BepInEx\plugins\$PackageName"
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-New-Item -ItemType Directory -Force -Path $DeployDir | Out-Null
+if (-not $SkipDeploy) {
+    New-Item -ItemType Directory -Force -Path $DeployDir | Out-Null
 
-# 清理旧的组织名部署目录, 避免管理器里出现重复条目
-#
-# 注意: 绝不能 Remove-Item -Recurse 整个目录!
-# 只删"本 mod 的部署产物", 目录里其它文件一律保留。
-$DeployArtifacts = @("PeakCSR.dll", "manifest.json", "README.md", "icon.png")
-foreach ($dir in $LegacyDirs) {
-    if (Test-Path $dir) {
-        foreach ($artifact in $DeployArtifacts) {
-            $file = Join-Path $dir $artifact
-            if (Test-Path $file) { Remove-Item -Path $file -Force }
-        }
-        # 目录彻底空了才删目录, 有残留数据 (存档等) 就留着并提示
-        if (-not (Get-ChildItem $dir -Force)) {
-            Remove-Item -Path $dir -Force
-            Write-Host "[PeakCSR] Removed empty legacy deploy dir: $dir" -ForegroundColor DarkYellow
-        }
-        else {
-            Write-Host "[PeakCSR] 旧目录仍有数据, 已保留: $dir" -ForegroundColor DarkYellow
+    # 清理旧的组织名部署目录, 避免管理器里出现重复条目
+    #
+    # 注意: 绝不能 Remove-Item -Recurse 整个目录!
+    # 只删"本 mod 的部署产物", 目录里其它文件一律保留。
+    $DeployArtifacts = @("PeakCSR.dll", "manifest.json", "README.md", "icon.png")
+    # 音效目录整体替换: 它完全由本仓库的 assets/sfx 派生, 不存在玩家数据
+    $DeployDirs = @("audio")
+    foreach ($dir in $LegacyDirs) {
+        if (Test-Path $dir) {
+            foreach ($artifact in $DeployArtifacts) {
+                $file = Join-Path $dir $artifact
+                if (Test-Path $file) { Remove-Item -Path $file -Force }
+            }
+            foreach ($sub in $DeployDirs) {
+                $subDir = Join-Path $dir $sub
+                if (Test-Path $subDir) { Remove-Item -Path $subDir -Recurse -Force }
+            }
+            # 目录彻底空了才删目录, 有残留数据 (存档等) 就留着并提示
+            if (-not (Get-ChildItem $dir -Force)) {
+                Remove-Item -Path $dir -Force
+                Write-Host "[PeakCSR] Removed empty legacy deploy dir: $dir" -ForegroundColor DarkYellow
+            }
+            else {
+                Write-Host "[PeakCSR] 旧目录仍有数据, 已保留: $dir" -ForegroundColor DarkYellow
+            }
         }
     }
 }
@@ -114,21 +141,71 @@ if ($LASTEXITCODE -ne 0) {
     throw "dotnet build failed with exit code: $LASTEXITCODE"
 }
 
-# 1. 生成专属图标 (若不存在, 运行 logo.ps1 程序化绘制)
-$iconPath = Join-Path $ProjectRoot "icon.png"
-if (-not (Test-Path $iconPath)) {
-    $logoScript = Join-Path $ProjectRoot "logo.ps1"
-    if (Test-Path $logoScript) {
+# 1. 生成专属图标
+# 判定依据是 logo.ps1 的内容哈希, 而不是 icon.png 是否存在:
+# 只要绘制脚本被改过 (哪怕 icon.png 还躺在那里), 就必须重新生成
+$iconPath   = Join-Path $ProjectRoot "icon.png"
+$logoScript = Join-Path $ProjectRoot "logo.ps1"
+$logoStamp  = Join-Path $ProjectRoot ".logo.stamp"
+
+if ((-not $SkipDeploy) -and (Test-Path $logoScript)) {
+    $logoHash = (Get-FileHash $logoScript -Algorithm SHA256).Hash
+    $stampHash = ""
+    if (Test-Path $logoStamp) {
+        $stampHash = (Get-Content $logoStamp -Raw -ErrorAction SilentlyContinue)
+        if ($null -ne $stampHash) { $stampHash = $stampHash.Trim() }
+    }
+
+    if ((Test-Path $iconPath) -and ($stampHash -eq $logoHash)) {
+        Write-Host "[PeakCSR] 图标已是最新 (logo.ps1 未变更)" -ForegroundColor DarkGray
+    }
+    else {
+        if (Test-Path $iconPath) {
+            Write-Host "[PeakCSR] 检测到 logo.ps1 变更, 重新生成图标..." -ForegroundColor Cyan
+        }
         & powershell -NoProfile -ExecutionPolicy Bypass -File $logoScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "logo.ps1 执行失败 (exit code: $LASTEXITCODE), 图标未更新"
+        }
+        if (-not (Test-Path $iconPath)) {
+            throw "logo.ps1 执行完毕但没有产出 icon.png"
+        }
+        Set-Content -Path $logoStamp -Value $logoHash -NoNewline -Encoding ASCII
+        Write-Host "[PeakCSR] 图标已重新生成并写入版本标记" -ForegroundColor Green
     }
 }
 
 # 2. 部署到 Thunderstore Profile
-Copy-WithRetry -Source $outDll -Target (Join-Path $DeployDir "PeakCSR.dll")
-Copy-Item -Path (Join-Path $ProjectRoot "manifest.json") -Destination (Join-Path $DeployDir "manifest.json") -Force
-Copy-Item -Path (Join-Path $ProjectRoot "README.md") -Destination (Join-Path $DeployDir "README.md") -Force
-if (Test-Path $iconPath) {
-    Copy-Item -Path $iconPath -Destination (Join-Path $DeployDir "icon.png") -Force
+# 原版道具基线: VanillaItemBaseline 按"插件目录/vanilla-items.json"解析, 缺了只是不判定
+$VanillaItemsSource = Join-Path $ProjectRoot "shared\vanilla-items.json"
+
+# 音效文件: PcsrSfx 按 "插件 dll 同目录/audio/" 解析, 目录名不能改
+$SfxSourceDir = Join-Path $ProjectRoot "assets\sfx"
+$SfxTargetDir = Join-Path $DeployDir "audio"
+# 打包用的音效来源: 跳过部署时直接从仓库取, 部署时用已同步好的 audio/
+$SfxPackSource = if ($SkipDeploy) { $SfxSourceDir } else { $SfxTargetDir }
+
+if (-not $SkipDeploy) {
+    Copy-WithRetry -Source $outDll -Target (Join-Path $DeployDir "PeakCSR.dll")
+    Copy-Item -Path $manifestPath -Destination (Join-Path $DeployDir "manifest.json") -Force
+    Copy-Item -Path (Join-Path $ProjectRoot "README.md") -Destination (Join-Path $DeployDir "README.md") -Force
+    if (Test-Path $iconPath) {
+        Copy-Item -Path $iconPath -Destination (Join-Path $DeployDir "icon.png") -Force
+    }
+    if (Test-Path $VanillaItemsSource) {
+        Copy-Item -Path $VanillaItemsSource -Destination (Join-Path $DeployDir "vanilla-items.json") -Force
+    }
+
+    if (Test-Path $SfxSourceDir) {
+        if (Test-Path $SfxTargetDir) { Remove-Item -Path $SfxTargetDir -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $SfxTargetDir | Out-Null
+        $sfxFiles = Get-ChildItem -Path $SfxSourceDir -File |
+            Where-Object { $_.Extension -in @(".ogg", ".mp3", ".wav") }
+        foreach ($sfx in $sfxFiles) {
+            Copy-Item -Path $sfx.FullName -Destination (Join-Path $SfxTargetDir $sfx.Name) -Force
+        }
+        Write-Host "[PeakCSR] 已部署 $($sfxFiles.Count) 个音效文件到 audio/"
+    }
 }
 
 # 3. 打包标准 Thunderstore .zip
@@ -138,17 +215,25 @@ $tempPack = Join-Path $BinDir "_pack_temp"
 if (Test-Path $tempPack) { Remove-Item $tempPack -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $tempPack | Out-Null
 Copy-WithRetry -Source $outDll -Target (Join-Path $tempPack "PeakCSR.dll")
-Copy-Item -Path (Join-Path $ProjectRoot "manifest.json") -Destination (Join-Path $tempPack "manifest.json") -Force
+Copy-Item -Path $manifestPath -Destination (Join-Path $tempPack "manifest.json") -Force
 Copy-Item -Path (Join-Path $ProjectRoot "README.md") -Destination (Join-Path $tempPack "README.md") -Force
 if (Test-Path $iconPath) {
     Copy-Item -Path $iconPath -Destination (Join-Path $tempPack "icon.png") -Force
 }
+# 原版道具基线一起打包
+if (Test-Path $VanillaItemsSource) {
+    Copy-Item -Path $VanillaItemsSource -Destination (Join-Path $tempPack "vanilla-items.json") -Force
+}
+# 音效目录必须一起打包, 否则玩家装上后完全没声音
+if (Test-Path $SfxPackSource) {
+    Copy-Item -Path $SfxPackSource -Destination (Join-Path $tempPack "audio") -Recurse -Force
+}
 Compress-Archive -Path "$tempPack\*" -DestinationPath $zipPath -Force
 Remove-Item $tempPack -Recurse -Force
 
-# 4. 同步 Thunderstore Profile 的 mods.yml (替换旧的 PancakesLabs 条目)
+# 4. 同步 Thunderstore Profile 的 mods.yml (仅本地部署时)
 $modsYmlPath = Join-Path $ProfileRoot "mods.yml"
-if (Test-Path $modsYmlPath) {
+if ((-not $SkipDeploy) -and (Test-Path $modsYmlPath)) {
     $modsContent = Get-Content -Path $modsYmlPath -Raw
 
     # 旧组织名条目: 先整体改名为个人条目, 后续统一同步字段
@@ -188,6 +273,13 @@ if (Test-Path $modsYmlPath) {
         }
     }
     else {
+        # 版本号与依赖关系全部来自 manifest.json, 禁止在此硬编码
+        $depLines = @()
+        if ($null -ne $manifest.dependencies) {
+            foreach ($dep in $manifest.dependencies) {
+                $depLines += "    - $dep"
+            }
+        }
         $entry = @"
 - manifestVersion: 1
   name: $PackageName
@@ -204,14 +296,13 @@ if (Test-Path $modsYmlPath) {
   installedAtTime: 1792750000000
   loaders: []
   dependencies:
-    - BepInEx-BepInExPack_PEAK-5.4.75301
-    - PeakCode-PEAK_RANKED-1.6.0
+$($depLines -join "`r`n")
   incompatibilities: []
   optionalDependencies: []
   versionNumber:
-    major: 0
-    minor: 2
-    patch: 1
+    major: $VerMajor
+    minor: $VerMinor
+    patch: $VerPatch
   enabled: true
   onlineSource: false
   trustedPackage: false
@@ -221,5 +312,11 @@ if (Test-Path $modsYmlPath) {
     }
 }
 
-Write-Host "[PeakCSR] Built & deployed to $DeployDir" -ForegroundColor Green
-Write-Host "[PeakCSR] Thunderstore Zip ready at: $zipPath" -ForegroundColor Green
+if ($SkipDeploy) {
+    Write-Host "[PeakCSR] 已跳过部署 (SkipDeploy)" -ForegroundColor DarkYellow
+    Write-Host "[PeakCSR] Thunderstore Zip ready at: $zipPath" -ForegroundColor Green
+}
+else {
+    Write-Host "[PeakCSR] Built & deployed to $DeployDir" -ForegroundColor Green
+    Write-Host "[PeakCSR] Thunderstore Zip ready at: $zipPath" -ForegroundColor Green
+}
