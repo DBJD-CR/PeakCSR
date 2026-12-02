@@ -85,6 +85,8 @@ namespace PeakCSR
         public string OpponentName = "";
         public int OpponentElo = 1000;
         public bool OpponentVerified;
+        // 本局已为"云端算分基数"预热过对手档案
+        public bool OpponentCloudEloRequested;
         public bool HandshakeAcked;
         public float OpponentJoinedTime;
         public float NextHandshakeSendTime;
@@ -178,6 +180,46 @@ namespace PeakCSR
         public float OpponentLastPacketAt = -1f;
         // 对手握手包声明支持 PING 时才启用严格存活判定
         public bool OpponentPingCapable;
+
+        // ===== 协议版本 =====
+        // 对手握手包声明的协议版本; -1 表示"尚未收到握手包"
+        public int OpponentProtocolVersion = PcsrProtocol.UnknownProtocolVersion;
+        // 是否真的从对手包里读到过版本段
+        public bool OpponentProtocolVersionKnown;
+        // 双方协议版本不一致时为 true: 阻断开赛
+        public bool ProtocolMismatch;
+
+        // ===== 模组集合规 =====
+        // 对手握手包自报的违规模组 GUID 列表 (逗号分隔, 空串表示合规或无法判定)
+        public string OpponentModViolations = "";
+        // 是否真的从对手包里读到过这一段
+        public bool OpponentModViolationsKnown;
+        // 本端复核后确认对手端确有违规时为 true: 阻断开赛
+        public bool ModSetMismatch;
+        // 因对手模组违规被拦下时的解释文案 (空表示未拦截)
+        public string ModSetBlockReason = "";
+
+        // 本机自身模组集是否已被确认违规 (排队前判定后写入)
+        // 与对手侧完全独立: 两者任何一个为真都要阻断开赛
+        public bool SelfModBlocked;
+        public string SelfModBlockReason = "";
+
+        // ===== 模组版本 =====
+        // 对手握手包声明的模组版本 (要求完全相等才允许开赛)
+        public string OpponentPluginVersion = "";
+        // 是否真的从对手包里读到过版本段 (旧客户端没有这一段的字段内容)
+        public bool OpponentPluginVersionKnown;
+        // 对手转发的云端最低版本下限 (本机云端不可达时的兜底门槛)
+        public string OpponentMinSupported = "";
+        // 最后一次算出的有效最低版本下限 (max(本机云端, 对手转发))
+        public string EffectiveMinSupported = "";
+        // 版本闸门的最近一次判定结果, 供 UI 与看门狗共用
+        public PcsrVersionVerdict VersionVerdict = PcsrVersionVerdict.Unknown;
+        // 因版本不一致被拦下时的解释文案 (空表示未拦截)
+        public string VersionBlockReason = "";
+
+        // 统一的"开赛阻断"文案: 由版本闸门与模组闸门共同决定
+        public string BlockReason = "";
 
         // ===== 在途操作看门狗 =====
         // 大厅请求发出时刻, 超时后强制解锁 LobbyFetchInFlight
@@ -285,6 +327,23 @@ namespace PeakCSR
         // ===== 作废延迟退房 =====
         public float RetireLobbyAt = -1f;
 
+        // ===== 自定义规则降级 =====
+        // 房间被检出非原版规则时, 本局强制降为不计分 (仍正常跑图与显示胜负)
+        public bool RuleDowngraded;
+        public string RuleDowngradeReason = "";
+
+        // 降低为不计分, 返回 true 表示本次是首次降级 (调用方据此决定是否推提示)
+        // 只允许降级不允许升级: 规则一旦脏过, 本局就不该再计分
+        public bool DowngradeToUnrated(string desc)
+        {
+            bool wasRated = IsRatedMatch;
+            IsRatedMatch = false;
+            if (RuleDowngraded && !wasRated) return false;
+            RuleDowngraded = true;
+            RuleDowngradeReason = desc ?? "";
+            return wasRated;
+        }
+
         // ===== 本局分段与数据采集 =====
         public readonly SplitTracker Splits = new SplitTracker();
         // 用 Seed + LevelIndex 共同标识地图身份
@@ -334,6 +393,32 @@ namespace PeakCSR
             }
         }
 
+        // 换图投票解锁门槛: 双方都已进图且开赛满 60 秒
+        public const float RerollVoteMinElapsedSeconds = 60f;
+
+        public bool CanInitiateReroll
+        {
+            get
+            {
+                if (State != CsMatchState.Running) return false;
+                if (MatchStartTime < 0f) return false;
+                // 对手不在房内时发出去也只会空等超时
+                if (string.IsNullOrEmpty(OpponentSteamId)) return false;
+                return Now() - MatchStartTime >= RerollVoteMinElapsedSeconds;
+            }
+        }
+
+        // 解锁剩余秒数; 已解锁或不在跑图阶段返回 0
+        public int RerollUnlockRemainingSeconds
+        {
+            get
+            {
+                if (State != CsMatchState.Running || MatchStartTime < 0f) return 0;
+                float remain = RerollVoteMinElapsedSeconds - (Now() - MatchStartTime);
+                return remain <= 0f ? 0 : Mathf.CeilToInt(remain);
+            }
+        }
+
         public int RerollVoteRemainingSeconds
         {
             get
@@ -378,6 +463,26 @@ namespace PeakCSR
             NextPingSendAt = 0f;
             HandshakeSendCount = 0;
             HandshakeSendOkCount = 0;
+            // 换人后协议版本必须重新协商, 否则新对手会继承上一任的版本判定
+            // 用 -1 表示"未知"
+            OpponentProtocolVersion = PcsrProtocol.UnknownProtocolVersion;
+            OpponentProtocolVersionKnown = false;
+            ProtocolMismatch = false;
+            // 模组集合规同样是按人绑定的, 换人必须清零重判
+            OpponentModViolations = "";
+            OpponentModViolationsKnown = false;
+            ModSetMismatch = false;
+            ModSetBlockReason = "";
+            // 模组版本同理: 不清会让新对手直接继承上一任的拦截状态
+            OpponentPluginVersion = "";
+            OpponentPluginVersionKnown = false;
+            OpponentMinSupported = "";
+            EffectiveMinSupported = "";
+            VersionVerdict = PcsrVersionVerdict.Unknown;
+            VersionBlockReason = "";
+            // 合成阻塞同样要跟着重算
+            BlockReason = SelfModBlocked ? SelfModBlockReason
+                : (ModSetMismatch ? ModSetBlockReason : VersionBlockReason);
         }
 
         // 这名对手是否刚刚被我们移出过 (冷却期内不再重复移出)
@@ -572,6 +677,22 @@ namespace PeakCSR
                     // 握手诊断按对手隔离
                     HandshakeSendCount = 0;
                     HandshakeSendOkCount = 0;
+                    // 版本/协议判定同样是按人绑定的: 不清会让新对手继承上一任的结论
+                    OpponentProtocolVersion = PcsrProtocol.UnknownProtocolVersion;
+                    OpponentProtocolVersionKnown = false;
+                    ProtocolMismatch = false;
+                    OpponentPluginVersion = "";
+                    OpponentPluginVersionKnown = false;
+                    OpponentMinSupported = "";
+                    OpponentModViolations = "";
+                    OpponentModViolationsKnown = false;
+                    ModSetMismatch = false;
+                    ModSetBlockReason = "";
+                    VersionVerdict = PcsrVersionVerdict.Unknown;
+                    VersionBlockReason = "";
+                    // 本机自己模组违规 (SelfModBlocked) 是与人无关的阻塞, 按同一优先级重算一次
+                    BlockReason = SelfModBlocked ? SelfModBlockReason
+                        : (ModSetMismatch ? ModSetBlockReason : VersionBlockReason);
                 }
                 OpponentName = opp.PlayerName ?? "";
                 // 对手回来了 (重连/换房): 清掉"已消失"标记, 避免下次它再掉线时不作废
@@ -618,6 +739,25 @@ namespace PeakCSR
                 NextLobbyRetryAt = 0f;
                 StartAttempts = 0;
                 StartAttemptAt = -1f;
+            }
+
+            // 自定义规则持续监控
+            if (CustomRuleGuard.IsDirtyRace(race))
+            {
+                string desc = CustomRuleGuard.Describe(race);
+                if (DowngradeToUnrated(desc))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 房间 [" + InviteCode + "] 运行中检出非原版规则 ("
+                        + desc + ")，本局改为不计分。状态=" + State);
+                    try
+                    {
+                        _gw.PushSystemChat(CsrLoc.T("chat.custom_rules.unrated", desc));
+                    }
+                    catch
+                    {
+                    }
+                    Notify();
+                }
             }
 
             // 实时采集双方分段打卡时间 (营火分段)
@@ -826,6 +966,8 @@ namespace PeakCSR
             if (OppDcAnnounced) return;
             OppDcAnnounced = true;
             _gw.PushSystemChat(CsrLoc.T("chat.match.opp_dc", OpponentName));
+            // 断线提示音: 这是"对手掉线导致作废"的唯一播报点, 自带幂等闸门
+            PcsrSfx.Play(PcsrSfxId.Disconnect);
         }
 
         // 房间收尾倒计时 (服务端 AutoEndMs 机制, 不是 PCSR 自己关房)
@@ -869,12 +1011,12 @@ namespace PeakCSR
                         ProgressPointInfo[] pts = gw.GetProgressPoints();
                         int spanStart = Splits.RouteStartIndex;
                         int spanEnd = Splits.RouteEndIndex;
-                        Func<int, string> keyAt = delegate(int idx)
+                        Func<int, string> keyAt = delegate (int idx)
                         {
                             if (pts == null || idx < 0 || idx >= pts.Length) return "";
                             return BiomeSegmenter.NormalizeTitle(pts[idx].Title);
                         };
-                        Func<int, bool> inRoute = delegate(int idx)
+                        Func<int, bool> inRoute = delegate (int idx)
                         {
                             if (spanStart >= 0 && idx < spanStart) return false;
                             if (spanEnd >= 0 && idx > spanEnd) return false;
@@ -904,7 +1046,8 @@ namespace PeakCSR
             Splits.SetRoute(start, end);
             _routeSpanSeed = Seed;
             _routeSpanLevel = LevelIndex;
-            PcsrLog.LogInfo("[PeakCSR] 本局赛段区间: Route=" + Route + ", 进度点 " + start + ".." + end);
+            // Route 号能直接反查群系名, 日志窗口对玩家开放, 结算前同样打码
+            PcsrLog.LogInfo("[PeakCSR] 本局赛段区间: Route=" + MapRevealGate.Mask(Route.ToString()) + ", 进度点 " + start + ".." + end);
 
             // 终段边界必须在区间确定后立刻登记
             RegisterFinalBoundary();
@@ -1009,7 +1152,7 @@ namespace PeakCSR
                     input,
                     Splits.RouteStartIndex,
                     Splits.RouteEndIndex,
-                    delegate(int boundaryIdx)
+                    delegate (int boundaryIdx)
                     {
                         // 只有最后一个边界才映射到真实终点, 其余段保持"下一进度点"的回退语义
                         if (boundaryIdx > Splits.RouteEndIndex) return (float?)end.Z;
