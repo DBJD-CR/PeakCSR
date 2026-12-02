@@ -1,8 +1,10 @@
 name: 🔍 CI 构建校验
 
+# 触发策略: 主分支靠 push, 开发分支只靠 pull_request。
+# 这样在 PR 分支上提交时只会跑一套流水线, 不会出现 push 与 pull_request 各跑一份。
 on:
   push:
-    branches: [ main, 'dev/**' ]
+    branches: [ main ]
   pull_request:
     branches: [ main, master, 'dev/**' ]
   workflow_dispatch:
@@ -10,8 +12,9 @@ on:
 permissions:
   contents: read
 
+# 同一 PR / 分支上的旧运行会被新提交自动取消, 避免多提交排队堆积。
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

@@ -1,10 +1,11 @@
 name: 🛡️ CodeQL 安全扫描
 
+# 与 ci.yml 保持一致: push 只守 main, dev 分支靠 pull_request。
 on:
   push:
     branches: [ main ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'dev/**' ]
   schedule:
     # 每周一 UTC 03:00（北京时间 11:00）
     - cron: '0 3 * * 1'
@@ -13,6 +14,10 @@ on:
 permissions:
   contents: read
   security-events: write
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   analyze:
