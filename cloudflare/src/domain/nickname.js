@@ -12,7 +12,10 @@ export function sanitizeNickname(raw) {
   if (raw === null || raw === undefined) return "";
   let s = String(raw);
   // 去掉 TMP 富文本标签, 否则可注入 <size> 之类影响他人界面
-  s = s.replace(/<\/?(?:align|allcaps|alpha|b|br|color|cspace|font|gradient|i|indent|line-height|line-indent|link|lowercase|margin|mark|material|mspace|nobr|noparse|page|pos|quad|rotate|s|size|smallcaps|space|sprite|strikethrough|style|sub|sup|u|uppercase|voffset|width)(?:[=\s][^<>]*)?>/gi, "");
+  s = s.replace(
+    /<\/?(?:align|allcaps|alpha|b|br|color|cspace|font|gradient|i|indent|line-height|line-indent|link|lowercase|margin|mark|material|mspace|nobr|noparse|page|pos|quad|rotate|s|size|smallcaps|space|sprite|strikethrough|style|sub|sup|u|uppercase|voffset|width)(?:[=\s][^<>]*)?>/gi,
+    "",
+  );
   // 控制字符与竖线(签名分隔符)统一替换为空格
   s = s.replace(/[\u0000-\u001f\u007f|]/g, " ");
   // 白名单过滤: 字母(含中日韩)/数字/空格/_-·.

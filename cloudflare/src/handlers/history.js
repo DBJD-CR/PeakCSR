@@ -1,10 +1,13 @@
 // 历史战绩 (按 match_key 去重)
 import { jsonResp } from "../lib/http.js";
+import { isPlaceholderName, repairPlaceholderName } from "../db/players.js";
 
 export async function handleHistory(url, env) {
   const steamId = (url.searchParams.get("steamId") || "").trim();
   if (!steamId) return jsonResp({ ok: false, error: "Missing steamId" }, 400);
-  const limit = Math.min(50, Math.max(1, parseInt(url.searchParams.get("limit") || "20", 10)));
+  // 历史上限放宽到 500: 战绩回看与平均用时统计都需要长历史
+  // 单行只有十几列窄字段, 500 行响应仍在几十 KB 量级, D1 行读取额度可接受
+  const limit = Math.min(500, Math.max(1, parseInt(url.searchParams.get("limit") || "100", 10)));
 
   // LEFT JOIN 双方档案取昵称/Steam 名: 战报回看页必须显示对手是谁。
   // 用 LEFT JOIN 而不是 JOIN 是因为对手可能因为清理而没留下 players 行。
@@ -20,8 +23,10 @@ export async function handleHistory(url, env) {
      LEFT JOIN players wp ON wp.steam_id = s.winner_steam_id
      LEFT JOIN players lp ON lp.steam_id = s.loser_steam_id
      WHERE s.winner_steam_id = ? OR s.loser_steam_id = ?
-     ORDER BY s.settled_at DESC LIMIT ?`
-  ).bind(steamId, steamId, limit).all();
+     ORDER BY s.settled_at DESC LIMIT ?`,
+  )
+    .bind(steamId, steamId, limit)
+    .all();
 
   const history = (results || []).map(function (r) {
     const isWinner = r.winner_steam_id === steamId;
@@ -50,9 +55,34 @@ export async function handleHistory(url, env) {
       myProgress: isWinner ? r.winner_progress : r.loser_progress,
       oppProgress: isWinner ? r.loser_progress : r.winner_progress,
       verifyMethod: r.verify_method,
-      settledAt: r.settled_at
+      settledAt: r.settled_at,
     };
   });
+
+  // 对手名是占位名时顺手自愈, 让列表下一次刷新就恢复正常
+  const repairIds = [];
+  for (let i = 0; i < history.length; i++) {
+    const h = history[i];
+    if (h.opponentSteamId && isPlaceholderName(h.opponentName)) {
+      if (repairIds.indexOf(h.opponentSteamId) < 0) repairIds.push(h.opponentSteamId);
+    }
+  }
+  if (repairIds.length > 0) {
+    const fixed = new Map();
+    await Promise.all(
+      repairIds.map(async function (id) {
+        const name = await repairPlaceholderName(env.DB, id);
+        if (name) fixed.set(id, name);
+      }),
+    );
+    if (fixed.size > 0) {
+      for (let i = 0; i < history.length; i++) {
+        const h = history[i];
+        const n = fixed.get(h.opponentSteamId);
+        if (n) h.opponentName = n;
+      }
+    }
+  }
 
   return jsonResp({ ok: true, history }, 200);
 }
