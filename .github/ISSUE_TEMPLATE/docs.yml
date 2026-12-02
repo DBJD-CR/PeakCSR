@@ -1,0 +1,93 @@
+name: '📚 文档改进建议'
+description: 提交文档错误、缺失说明或改进建议。
+title: '[Docs] '
+labels: [ 'type/docs' ]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢您抽出时间帮助我们改进文档！如果您发现 README、反作弊说明、云端部署教程或贡献指南存在错误、缺失或难以理解的地方，请通过该模板告诉我们。
+
+  - type: textarea
+    attributes:
+      label: 文档问题描述
+      description: 请简要说明你发现了什么问题。
+      placeholder: >
+        如: README 的“安装与本地构建指南”里没有说明 .NET SDK 的最低版本要求。
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 涉及的文档
+      description: 请选择最接近的一项。
+      options:
+        - 'README.md（简体中文主文档）'
+        - 'README_EN.md（英文文档）'
+        - 'CONTRIBUTING.md（贡献指南）'
+        - 'CODE_OF_CONDUCT.md（行为准则）'
+        - 'docs/PCSR_ANTI_CHEAT.md（反作弊说明）'
+        - 'cloudflare/README_DEPLOY.md（云端部署教程）'
+        - 'Issue / PR 模板'
+        - '其他'
+    validations:
+      required: true
+
+  - type: input
+    attributes:
+      label: 具体位置
+      description: 请提供章节标题、小标题或链接，方便我们快速定位。
+      placeholder: '如: README.md → 📦 安装与本地构建指南 → 🛠️ 开发者本地构建'
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 你期望如何改进？
+      description: 请描述你认为更清晰的写法、应补充的信息，或你希望看到的示例。
+      placeholder: >
+        如: 希望补充 .NET SDK 版本要求、local.props 的完整示例，以及常见编译失败的处理方式。
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 文档问题类型
+      description: 请选择最接近的一项。
+      options:
+        - '内容错误或已过期'
+        - '说明缺失或不完整'
+        - '示例不足或难以复现'
+        - '表述不清晰，容易误解'
+        - '排版、格式或链接问题'
+        - '与当前代码行为不一致'
+        - '其他'
+    validations:
+      required: true
+
+
+  - type: textarea
+    attributes:
+      label: 可参考的内容（可选）
+      description: 如你已经写好了建议文案、示例配置或截图，可以直接附在这里。
+      placeholder: >
+        可粘贴建议文本、示例配置、截图链接或其他补充材料。
+
+  - type: checkboxes
+    attributes:
+      label: 你愿意提交 PR 吗？
+      description: 这不是必须的，但我们欢迎您直接参与文档改进。
+      options:
+        - label: 是的，我愿意提交 PR!
+
+  - type: checkboxes
+    attributes:
+      label: 行为准则
+      options:
+        - label: >
+            我已阅读并同意遵守该项目的 [贡献指南](https://github.com/DBJD-CR/PeakCSR/blob/main/CONTRIBUTING.md) 与 [行为准则](https://github.com/DBJD-CR/PeakCSR/blob/main/CODE_OF_CONDUCT.md)。
+          required: true
+
+  - type: markdown
+    attributes:
+      value: '感谢您填写我们的表单！'

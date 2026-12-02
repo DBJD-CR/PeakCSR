@@ -1,0 +1,104 @@
+name: '🎨 设计 / 交互建议'
+description: 提交 UI、交互流程或使用体验方面的建议。
+title: '[Design] '
+labels: [ 'type/design' ]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢您抽出时间提出设计或交互建议！PCSR 尽量沿用原版 PEAK RANKED 的视觉语言，因此涉及 UI 的建议请尽量说明它与原生风格的关系。
+
+  - type: textarea
+    attributes:
+      label: 你想改进的设计或交互是什么？
+      description: 请描述当前存在的问题，或你希望优化的体验环节。
+      placeholder: >
+        如: 赛后战报里 ELO 变化与分段对比挤在同一屏，信息密度过高。
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 当前体验中的问题
+      description: 请说明当前设计让你感到困惑、不顺畅或效率较低的地方。
+      placeholder: >
+        如: 需要反复滚动才能看清自己的基础分、补偿分与保底修正分别是多少。
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 建议的改进方案
+      description: 请描述你的改进思路。可以是文字说明、流程建议、信息层级调整，或交互草案。
+      placeholder: >
+        如: 把分数构成拆成可折叠的分组，默认只展示最终变化，点击后展开明细。
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 涉及哪个界面
+      description: 请选择最接近的一项。
+      options:
+        - '主菜单 PCSR 木牌'
+        - '排位中心主窗口'
+        - '赛后战报窗口'
+        - '个人档案卡（昵称 / 国旗 / 偏好）'
+        - 'PCSR 手册'
+        - '天梯榜与历史战绩'
+        - '练习模式 HUD'
+        - '大厅浏览器标签与房间信息'
+        - '提示文案与音效反馈'
+        - '其他'
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 建议主要涉及哪一类设计问题？
+      description: 请选择最接近的一项。
+      options:
+        - '界面布局与信息层级'
+        - '交互流程与操作步骤'
+        - '提示文案与状态反馈'
+        - '视觉风格与配色一致性'
+        - '可读性与无障碍'
+        - '动效与音效体验'
+        - '其他'
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 使用场景
+      description: 请描述该设计建议最常出现在哪类使用场景中。
+      placeholder: >
+        如: 连续排位多局后快速查看战报时；初次使用配置快捷键时；查看天梯榜时。
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 参考资料（可选）
+      description: 如截图、示意图、其他游戏的类似实现，都可以附在这里。
+      placeholder: >
+        可粘贴截图、原型说明、参考界面或其他辅助材料。
+
+  - type: checkboxes
+    attributes:
+      label: 你愿意参与后续设计讨论或提交 PR 吗？
+      description: 这不是必须的，但如果你愿意继续参与，我们会非常欢迎。
+      options:
+        - label: 是的，我愿意继续参与设计讨论或提交 PR!
+
+  - type: checkboxes
+    attributes:
+      label: 行为准则
+      options:
+        - label: >
+            我已阅读并同意遵守该项目的 [贡献指南](https://github.com/DBJD-CR/PeakCSR/blob/main/CONTRIBUTING.md) 与 [行为准则](https://github.com/DBJD-CR/PeakCSR/blob/main/CODE_OF_CONDUCT.md)。
+          required: true
+
+  - type: markdown
+    attributes:
+      value: '感谢您填写我们的表单！'
