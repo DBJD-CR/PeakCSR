@@ -45,14 +45,31 @@ namespace PeakCSR
             _btnAction = PeakWindowStyle.CreatePill(Box, "BtnAction", CsrLoc.T("hud.btn.queue"), BoxPad, 240f, 300f, 42f, 18f);
             _btnAction.onClick.AddListener(new UnityAction(OnActionClicked));
 
-            _btnReroll = PeakWindowStyle.CreatePill(Box, "BtnReroll", CsrLoc.T("hud.btn.reroll"), BoxPad, 296f, 250f, 40f, 17f);
+            // 换图行三段贴排, 投降放最右且给足宽度
+            const float rowY = 296f;
+            const float rowH = 40f;
+            const float rerollW = 232f;
+            const float rerollGap = 12f;
+            const float declineW = 150f;
+            const float forfeitW = 176f;
+
+            _btnReroll = PeakWindowStyle.CreatePill(Box, "BtnReroll", CsrLoc.T("hud.btn.reroll"), BoxPad, rowY, rerollW, rowH, 17f);
             _btnReroll.onClick.AddListener(new UnityAction(OnRerollClicked));
-            _btnRerollAccept = PeakWindowStyle.CreatePill(Box, "BtnRerollAccept", CsrLoc.T("hud.btn.reroll_accept"), BoxPad, 296f, 250f, 40f, 17f);
+            _btnRerollAccept = PeakWindowStyle.CreatePill(Box, "BtnRerollAccept", CsrLoc.T("hud.btn.reroll_accept"), BoxPad, rowY, rerollW, rowH, 17f);
             _btnRerollAccept.onClick.AddListener(new UnityAction(OnRerollAcceptClicked));
-            _btnRerollDecline = PeakWindowStyle.CreatePill(Box, "BtnRerollDecline", CsrLoc.T("hud.btn.reroll_decline"), BoxPad + 262f, 296f, 180f, 40f, 17f);
+            _btnRerollDecline = PeakWindowStyle.CreatePill(Box, "BtnRerollDecline", CsrLoc.T("hud.btn.reroll_decline"),
+                BoxPad + rerollW + rerollGap, rowY, declineW, rowH, 17f);
             _btnRerollDecline.onClick.AddListener(new UnityAction(OnRerollDeclineClicked));
-            _btnForfeit = PeakWindowStyle.CreatePill(Box, "BtnForfeit", CsrLoc.T("hud.btn.forfeit"), BoxPad + 454f, 296f, 128f, 40f, 16f);
+            _btnForfeit = PeakWindowStyle.CreatePill(Box, "BtnForfeit", CsrLoc.T("hud.btn.forfeit"),
+                BoxPad + rerollW + rerollGap + declineW + rerollGap, rowY, forfeitW, rowH, 16f);
             _btnForfeit.onClick.AddListener(new UnityAction(OnForfeitClicked));
+            // 投降文案较长, 强制单行
+            TMP_Text forfeitLabel = _btnForfeit.GetComponentInChildren<TMP_Text>(true);
+            if (forfeitLabel != null)
+            {
+                forfeitLabel.textWrappingMode = TextWrappingModes.NoWrap;
+                forfeitLabel.overflowMode = TextOverflowModes.Ellipsis;
+            }
             // 换图/投降按钮文字由 RefreshActionButtons 按状态动态改写, 这里只绑初始 key,
             // 语言切换时先恢复默认文案, 随后 0.2s 内动态刷新会按当前状态重写
             LocalizedTextBinder.BindPill(_btnReroll, "hud.btn.reroll");
@@ -148,10 +165,13 @@ namespace PeakCSR
                 }
                 else
                 {
-                    bool seedRevealed = s.State == CsMatchState.Running || s.State == CsMatchState.Finished;
-                    _lblRoom.text = CsrLoc.T("win.room.info", s.InviteCode, s.LevelIndex, UiKit.SafeBiomeLabel(s.LevelIndex),
+                    // 结算前一律遮蔽地图序号/群系/种子: 开到一半也能按 F10 看面板, 不能给信息优势
+                    bool revealed = MapRevealGate.IsRevealed();
+                    _lblRoom.text = CsrLoc.T("win.room.info", s.InviteCode,
+                        revealed ? s.LevelIndex.ToString() : MapRevealGate.HiddenText,
+                        revealed ? UiKit.SafeBiomeLabel(s.LevelIndex) : MapRevealGate.HiddenText,
                         MatchNaming.GetAscentShortName(s.Ascent),
-                        seedRevealed ? s.Seed.ToString() : CsrLoc.T("hud.seed.hidden"));
+                        revealed ? s.Seed.ToString() : CsrLoc.T("hud.seed.hidden"));
                 }
             });
 
@@ -303,11 +323,15 @@ namespace PeakCSR
             bool inMatch = state == CsMatchState.LoadingLevel
                 || state == CsMatchState.Countdown
                 || state == CsMatchState.Running;
+            // 赛前等待期也保留换图区, 让玩家知道这功能存在, 只是暂时不可用
             bool showRerollZone = inMatch || state == CsMatchState.WaitingOpponent;
 
             bool myVoting = mc != null && mc.CurrentSession != null && mc.CurrentSession.MyRerollVoteActive;
             bool oppVoting = mc != null && mc.CurrentSession != null && mc.CurrentSession.OppRerollVoteActive;
             int rerollRemain = mc != null ? Mathf.CeilToInt(mc.RerollVoteRemainingSeconds) : 0;
+            // 发起门槛: 双方进图 + 开赛满 60 秒; 应答不受限 (对方能发起就说明它已解锁)
+            bool rerollUnlocked = mc != null && mc.CanInitiateReroll;
+            int rerollUnlockRemain = mc != null ? mc.RerollUnlockRemainingSeconds : 0;
 
             // 收到对手换图请求时, 拆成 同意 / 拒绝 双按钮
             bool voting = showRerollZone && oppVoting;
@@ -326,6 +350,14 @@ namespace PeakCSR
                 if (myVoting)
                 {
                     PeakWindowStyle.SetPillText(_btnReroll, CsrLoc.T("hud.btn.reroll_waiting", rerollRemain));
+                    _btnReroll.interactable = false;
+                }
+                else if (!rerollUnlocked)
+                {
+                    // 未解锁时明确告诉玩家还差多久, 而不是给个点不动的按钮
+                    PeakWindowStyle.SetPillText(_btnReroll, rerollUnlockRemain > 0
+                        ? CsrLoc.T("hud.btn.reroll_unlock", rerollUnlockRemain)
+                        : CsrLoc.T("hud.btn.reroll_locked"));
                     _btnReroll.interactable = false;
                 }
                 else
