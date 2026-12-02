@@ -26,6 +26,8 @@ namespace PeakCSR
             [JsonProperty("asc")] public int Ascent;
             [JsonProperty("fmt")] public int Format;
             [JsonProperty("at")] public long AchievedAtMs;
+            [JsonProperty("n")] public int Finishes;
+            [JsonProperty("tm")] public long TotalMs;
         }
 
         private sealed class FileDto
@@ -64,7 +66,8 @@ namespace PeakCSR
 
         private static PersonalBest FromDto(EntryDto e)
         {
-            if (e == null || e.TimeMs <= 0) return null;
+            // 只要最快值或平均用时原料有一项就收下
+            if (e == null || (e.TimeMs <= 0 && e.Finishes <= 0)) return null;
             return new PersonalBest
             {
                 Key = new PbKey((PbCategory)e.Category, e.SubKey),
@@ -73,13 +76,16 @@ namespace PeakCSR
                 Seed = e.Seed,
                 Ascent = e.Ascent,
                 Format = (PcsrRuleFormat)e.Format,
-                AchievedAtMs = e.AchievedAtMs
+                AchievedAtMs = e.AchievedAtMs,
+                Finishes = e.Finishes > 0 ? e.Finishes : 0,
+                TotalMs = e.TotalMs > 0 ? e.TotalMs : 0L
             };
         }
 
         private static EntryDto ToDto(PersonalBest pb)
         {
-            if (pb == null || !pb.IsValid) return null;
+            if (pb == null) return null;
+            if (!pb.IsValid && pb.Finishes <= 0) return null;
             return new EntryDto
             {
                 Category = (int)pb.Key.Category,
@@ -89,7 +95,9 @@ namespace PeakCSR
                 Seed = pb.Seed,
                 Ascent = pb.Ascent,
                 Format = (int)pb.Format,
-                AchievedAtMs = pb.AchievedAtMs
+                AchievedAtMs = pb.AchievedAtMs,
+                Finishes = pb.Finishes,
+                TotalMs = pb.TotalMs
             };
         }
 
@@ -111,8 +119,10 @@ namespace PeakCSR
                 for (int i = 0; i < dto.Entries.Count; i++)
                 {
                     PersonalBest pb = FromDto(dto.Entries[i]);
-                    // 存档里可能残留旧缺陷写下的脏值读取时按类别下限挡掉
-                    if (pb != null && PersonalBestLedger.IsPlausible(pb.Key, pb.TimeMs))
+                    if (pb == null) continue;
+                    // 存档里可能残留旧缺陷写下的脏值读取时按类别下限挡掉;
+                    // 只有平均原料、没有最快值的条目没有下限可判, 直接收下
+                    if (pb.TimeMs <= 0 || PersonalBestLedger.IsPlausible(pb.Key, pb.TimeMs))
                     {
                         ledger.Restore(pb);
                     }

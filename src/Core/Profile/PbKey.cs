@@ -70,6 +70,14 @@ namespace PeakCSR
         public PcsrRuleFormat Format;
         public long AchievedAtMs;
 
+        // 平均用时原料: 完赛/完成次数与累计用时。
+        // 与 TimeMs (最快值) 完全独立, 不参与"更优才覆盖"判定,
+        // 平均值一律用 TotalMs / Finishes 现算, 避免直接存均值带来的合并误差
+        public int Finishes;
+        public long TotalMs;
+
+        public long AverageMs { get { return Finishes > 0 ? TotalMs / Finishes : 0L; } }
+
         public bool IsValid { get { return TimeMs > 0; } }
     }
 }
