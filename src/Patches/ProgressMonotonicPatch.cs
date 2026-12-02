@@ -7,7 +7,7 @@ namespace PeakCSR
 {
     // 修正 RANKED 原生 RaceProgress 的进度跳变与结算失真
     //
-    // 几何口径见 ProgressProjection (主轴定段 + 段内加权投影)。
+    // 几何口径见 ProgressProjection (主轴定段 + 段内加权投影)
     // 本补丁负责三件事:
     //   1) 用几何值替换 RANKED 的离散索引算法
     //   2) 补回 RANKED 自己的"零点归一化", 但带健全性护栏
@@ -35,6 +35,34 @@ namespace PeakCSR
             ResetNadirPhase();
         }
 
+        // 锚点链预计算缓存
+        private static ProgressAnchor[] _preparedSource;
+        private static ProgressProjection.PreparedChain _prepared;
+
+        private static ProgressSample ComputeByPrepared(ProgressAnchor[] anchors, UnityEngine.Vector3 center)
+        {
+            if (!ReferenceEquals(anchors, _preparedSource) || _prepared == null)
+            {
+                ProgressProjection.PreparedChain built;
+                if (!ProgressProjection.TryPrepare(anchors, out built))
+                {
+                    // 构建失败同样记住来源, 避免每帧重试
+                    _preparedSource = anchors;
+                    _prepared = null;
+                    return ProgressProjection.ComputeByAnchors(anchors, center.x, center.y, center.z);
+                }
+                _preparedSource = anchors;
+                _prepared = built;
+            }
+            return ProgressProjection.ComputeByPrepared(_prepared, center.x, center.y, center.z);
+        }
+
+        public static void ResetPreparedChain()
+        {
+            _preparedSource = null;
+            _prepared = null;
+        }
+
         public static void Postfix(ref float __result)
         {
             try
@@ -55,6 +83,9 @@ namespace PeakCSR
                 PcsrLog.LogWarning("[PeakCSR] 进度修正补丁异常: " + ex.Message);
             }
         }
+
+        private static int _finishedFrame = int.MinValue;
+        private static bool _finishedCached;
 
         // 几何链路长时间取不到值时会静默回退到 RANKED 原始值
         private static void TrackFallback(bool failed)
@@ -84,18 +115,31 @@ namespace PeakCSR
         // 那些场景下我的进度点可能一个都没点, 却会被显示成 100%。
         private static bool HasSelfClimbedToPeak()
         {
+            int frame = UnityEngine.Time.frameCount;
+            if (frame == _finishedFrame) return _finishedCached;
+
+            bool result;
             try
             {
                 RaceService svc = RaceService.Instance;
-                if (svc == null) return false;
-                RaceParticipant self = svc.Self;
-                if (self == null) return false;
-                return self.State == "finished";
+                if (svc == null)
+                {
+                    result = false;
+                }
+                else
+                {
+                    RaceParticipant self = svc.Self;
+                    result = self != null && self.State == "finished";
+                }
             }
             catch
             {
-                return false;
+                result = false;
             }
+
+            _finishedFrame = frame;
+            _finishedCached = result;
+            return result;
         }
 
         // 按沿路线加权弧长算连续进度; 任何前提不满足都返回 -1 让调用方回退到 raw
@@ -125,24 +169,27 @@ namespace PeakCSR
 
                 UnityEngine.Vector3 center = local.Center;
 
+                // 天底标志只读一次
+                bool inNadir = ReadInNadir();
+
                 // 天底阶段: 主山锚点链与天底不共享坐标, 必须整体接管进度
                 float nadir;
-                if (TryComputeNadirProgress(gateway, center, out nadir))
+                if (TryComputeNadirProgress(gateway, center, inNadir, out nadir))
                 {
-                    LogNadirProbe(center, nadir, true);
+                    LogNadirProbe(center, nadir, true, inNadir);
                     return nadir;
                 }
 
-                LogNadirProbe(center, -1f, false);
+                LogNadirProbe(center, -1f, false, inNadir);
 
-                ProgressSample sample = ProgressProjection.ComputeByAnchors(
-                    anchors, center.x, center.y, center.z);
+                ProgressSample sample = ComputeByPrepared(anchors, center);
                 if (!sample.Valid) return -1f;
 
                 LogAnchorChain(route, anchors);
 
                 float norm = NormalizeByBaseline(sample.Progress);
-                norm = ClampUntilFinish(norm, gateway, route, center);
+                // 终点钳制直接复用已拿到的锚点
+                norm = ClampUntilFinish(norm, anchors, center);
                 LogSegmentChange(sample, center, norm);
                 return norm;
             }
@@ -150,6 +197,13 @@ namespace PeakCSR
             {
                 return -1f;
             }
+        }
+
+        // 天底标志的统一读取口 (带异常兜底, 供调用链复用)
+        private static bool ReadInNadir()
+        {
+            try { return MapHandler.Instance != null && MapHandler.Instance.inNadir; }
+            catch { return false; }
         }
 
         // ===== 天底阶段 (天阶 8 等强制登天底的局) =====
@@ -167,13 +221,11 @@ namespace PeakCSR
         }
 
         // 天底阶段进度: 只做 Y 轴爬升比
+        // inNadir 由调用方传入
         private static bool TryComputeNadirProgress(
-            IRankedPeakGateway gateway, UnityEngine.Vector3 center, out float progress)
+            IRankedPeakGateway gateway, UnityEngine.Vector3 center, bool inNadir, out float progress)
         {
             progress = 0f;
-            bool inNadir;
-            try { inNadir = MapHandler.Instance != null && MapHandler.Instance.inNadir; }
-            catch { inNadir = false; }
 
             // 没进天底且从未进过: 交给主山口径, 天阶 < 8 的局永远走这条
             if (!inNadir && !_nadirEntered) return false;
@@ -240,29 +292,19 @@ namespace PeakCSR
         //
         // 只钳"已达终点"的情形, 不影响正常爬升途中的任何数值。
         private const float PreFinishCap = 0.99f;
-        private static float ClampUntilFinish(float norm, IRankedPeakGateway gateway, int route, UnityEngine.Vector3 center)
+
+        // 终点钳制直接复用调用方已经拿到的锚点链
+        private static float ClampUntilFinish(float norm, ProgressAnchor[] anchors, UnityEngine.Vector3 center)
         {
             if (norm < PreFinishCap) return norm;
             try
             {
-                // 只有真的贴近终点才钳制, 避免把"几何分母偏小"导致的虚高也一起放过
-                bool nearFinish = false;
+                if (anchors == null || anchors.Length == 0) return norm;
 
-                float exitZ;
-                if (gateway.TryGetRouteExitCampfireZ(route, out exitZ))
-                {
-                    // 有终点篝火的路线 (单群系 海岸/雨林/森蕈/雪山/方山): 以篝火为准
-                    nearFinish = center.z >= exitZ - 6f;
-                }
-                else
-                {
-                    // 全山与火山/雾沼: 终点是顶峰, 用锚点链最后一点判定
-                    ProgressAnchor[] anchors;
-                    if (gateway.TryGetRouteAnchors(route, out anchors) && anchors != null && anchors.Length > 0)
-                    {
-                        nearFinish = center.z >= anchors[anchors.Length - 1].Z - 6f;
-                    }
-                }
+                // 锚点链末点就是本局的终点: 单群系是出口篝火, 顶峰路线是顶点点位
+                // 两者都以末点 Z 作为"贴近终点"的判据
+                ProgressAnchor end = anchors[anchors.Length - 1];
+                bool nearFinish = center.z >= end.Z - 6f;
 
                 return nearFinish ? PreFinishCap : norm;
             }
@@ -313,14 +355,11 @@ namespace PeakCSR
         private static bool _probeInit;
         private static bool _lastProbeInNadir;
 
-        private static void LogNadirProbe(UnityEngine.Vector3 center, float progress, bool nadirActive)
+        // inNadir 由调用方传入: 探针只负责"状态变了才打日志", 不再重复读外部属性
+        private static void LogNadirProbe(UnityEngine.Vector3 center, float progress, bool nadirActive, bool inNadir)
         {
             try
             {
-                bool inNadir;
-                try { inNadir = MapHandler.Instance != null && MapHandler.Instance.inNadir; }
-                catch { inNadir = false; }
-
                 // 只在进/出天底那一刻打, 其余帧直接返回
                 if (_probeInit && inNadir == _lastProbeInNadir) return;
                 _probeInit = true;
@@ -351,11 +390,24 @@ namespace PeakCSR
         }
 
         // 锚点链每张图只打一次, 输出真实计算口径供校准
-        private static string _lastChainKey;
+        //
+        // 去重必须放在构造字符串之前: 本函数每帧被调用,
+        // 原先先拼完整条链再比较, 每帧都白分配一个 StringBuilder 与若干字符串
+        //
+        // 判同用数组引用: 锚点链由 Gateway 缓存持有, 换图时整条重建 (新数组),
+        // 内容从不原地修改。所以引用相同 <=> 链完全相同, 比按字段比对更精确也更快
+        private static int _lastChainRoute = int.MinValue;
+        private static ProgressAnchor[] _lastChainAnchors;
+
         private static void LogAnchorChain(int route, ProgressAnchor[] anchors)
         {
             try
             {
+                if (route == _lastChainRoute && ReferenceEquals(anchors, _lastChainAnchors)) return;
+                _lastChainRoute = route;
+                _lastChainAnchors = anchors;
+
+                // 确认要打日志之后才构造字符串
                 System.Text.StringBuilder sb = new System.Text.StringBuilder();
                 for (int i = 0; i < anchors.Length; i++)
                 {
@@ -367,11 +419,9 @@ namespace PeakCSR
                 {
                     if (anchors[i].IsSummit) { summit = true; break; }
                 }
-                string key = route + "|" + sb;
-                if (key == _lastChainKey) return;
-                _lastChainKey = key;
 
-                PcsrLog.LogInfo("[PeakCSR] 进度锚点链: route=" + route
+                // route 同样能反查群系, 日志窗口对玩家开放, 结算前一律打码
+                PcsrLog.LogInfo("[PeakCSR] 进度锚点链: route=" + MapRevealGate.Mask(route.ToString())
                     + " 到顶峰=" + (summit ? "是" : "否")
                     + " 锚点数=" + anchors.Length
                     + " 总长(3D)=" + ProgressProjection.RawLength(anchors).ToString("F0")
@@ -511,6 +561,7 @@ namespace PeakCSR
                 ProgressMonotonicState.Reset();
                 // 几何零点必须与单调缓存同步重置: 否则上一局的零点会带进新的一局
                 ProgressMonotonicPatch.ResetGeometryBaseline();
+                ProgressMonotonicPatch.ResetPreparedChain();
             }
             catch (Exception ex)
             {
