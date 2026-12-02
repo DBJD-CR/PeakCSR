@@ -9,9 +9,11 @@ namespace PeakCSR
     public static class LobbyFilter
     {
         // PCSR 专属可加入房间的通用形态: 2 人房且当前 1 人, 关闭复活/幽灵, 盲打种子
+        // 另外必须没有自定义规则: 房主能在 lobby 阶段改写 items/settings 而保持魔数不变
         public static bool IsJoinableCsrWaitingRoom(RaceLobbyEntry e)
         {
             if (e == null) return false;
+            if (CustomRuleGuard.IsDirtyLobbyEntry(e)) return false;
             return e.MaxPlayers == 2 && e.Players == 1 && !e.ReviveDead && !e.GhostsVisible && e.SecretSeed;
         }
 
@@ -29,6 +31,8 @@ namespace PeakCSR
             if (item.MaxPlayers != 2 || item.Players != 1) return false;
             if (item.ReviveDead || item.GhostsVisible || !item.SecretSeed) return false;
             if (string.IsNullOrEmpty(item.InviteCode)) return false;
+            // 带自定义规则的房间不进匹配池: 魔数合法不代表规则合法
+            if (CustomRuleGuard.IsDirtyLobbyEntry(item)) return false;
             if (!string.IsNullOrEmpty(lastOwnedRaceCode)
                 && string.Equals(item.InviteCode, lastOwnedRaceCode, StringComparison.OrdinalIgnoreCase))
             {
@@ -74,6 +78,8 @@ namespace PeakCSR
                 if (e.Status != "lobby" || e.IsFull) continue;
                 if (e.MaxPlayers != 2 || e.Players != 1) continue;
                 if (e.ReviveDead || e.GhostsVisible || !e.SecretSeed) continue;
+                // 收敛目标同样必须是原版规则, 否则等于主动搬进脏房
+                if (CustomRuleGuard.IsDirtyLobbyEntry(e)) continue;
 
                 // 谁搬家: 房号字典序更大的一方迁移, 双方结论一致
                 bool myRoomKnown = !string.IsNullOrEmpty(myRoomCode);

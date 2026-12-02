@@ -23,6 +23,11 @@ namespace PeakCSR
         Died,
         // 存活探测: 开赛前双方每 2 秒互发一次
         Ping,
+        // 主动退出宣告: 玩家用 ESC -> 返回主菜单离开对局时由本机主动广播
+        // 与 Forfeit 的区别是"意图来源"不同: Forfeit 是玩家在 PCSR 菜单里点投降,
+        // Leave 是玩家走游戏本体的退出流程。语义上等同认输, 所以按判负处理
+        // 关键价值: 拔线/断网/崩溃不会走到这里, 因此它能把"主动退出"和"掉线"彻底区分开
+        Leave,
         Unknown
     }
 
@@ -37,6 +42,11 @@ namespace PeakCSR
         public bool HasRatedFlag;
         public bool RatedFlag;
         public PcsrRuleFormat Format;
+        // 对端自报的"本机违规模组 GUID"紧凑列表 (逗号分隔, 空串表示合规)
+        // 仅作对端自述, 本端仍要用自己的白名单复核, 见 ModSetGuard
+        public string ModViolations;
+        // 是否真的从对手包里读到过违规模组段
+        public bool HasModViolations;
         // VOTE_REQ / VOTE_YES / REROLL_ROOM 载荷
         public int Seed;
         public int LevelIndex;
@@ -49,6 +59,15 @@ namespace PeakCSR
         public int Deaths;
         // 握手能力位: 对端是否支持 PING 存活探测 (旧客户端没有这一位)
         public bool HasPingCap;
+        // 本端观测到的房间是否带自定义规则 (0/1)
+        public bool HasDirtyRulesFlag;
+        public bool DirtyRulesFlag;
+        // 协议版本: 只有 wire 格式变化时才递增, 与模组版本号无关
+        public int ProtocolVersion;
+        public bool HasProtocolVersion;
+        // 对手自报的云端最低版本下限
+        // 用途: 本机云端不可达时, 由已连上云端的对手把全局下限转发过来
+        public string MinSupported;
     }
 
     // __PCSR1V1| 协议编解码统一收口 (取代散落各处的字符串拼接与 Split('|') 分支链)
@@ -59,16 +78,33 @@ namespace PeakCSR
         // 能力位: p = 支持 PING 存活探测
         public const string CapPing = "p";
 
-        public static string EncodeSyn(int elo, string version, PcsrRuleFormat format, bool rated)
+        // 当前协议版本
+        //
+        // 只描述 wire 格式 (包结构/字段语义), 与 manifest 的模组版本解耦
+        // 握手双方协议版本不一致时直接阻断开赛
+        public const int CurrentProtocolVersion = 2;
+
+        // 旧客户端 (没有第 8 段) 的隐含协议版本
+        public const int LegacyProtocolVersion = 1;
+
+        // "尚未收到握手包"的占位值
+        public const int UnknownProtocolVersion = -1;
+
+        // 协议版本；云端最低版本下限；本机违规模组 GUID 列表；本端观测到的房间是否带自定义规则
+        public static string EncodeSyn(int elo, string version, PcsrRuleFormat format, bool rated,
+            string minSupported, string modViolations, bool dirtyRules)
         {
             return PacketPrefix + "SYN|" + elo + "|" + version + "|" + (int)format + "|" + (rated ? "1" : "0")
-                + "|" + CapPing;
+                + "|" + CapPing + "|" + CurrentProtocolVersion + "|" + (minSupported ?? "")
+                + "|" + (modViolations ?? "") + "|" + (dirtyRules ? "1" : "0");
         }
 
-        public static string EncodeAck(int elo, string version, PcsrRuleFormat format, bool rated)
+        public static string EncodeAck(int elo, string version, PcsrRuleFormat format, bool rated,
+            string minSupported, string modViolations, bool dirtyRules)
         {
             return PacketPrefix + "ACK|" + elo + "|" + version + "|" + (int)format + "|" + (rated ? "1" : "0")
-                + "|" + CapPing;
+                + "|" + CapPing + "|" + CurrentProtocolVersion + "|" + (minSupported ?? "")
+                + "|" + (modViolations ?? "") + "|" + (dirtyRules ? "1" : "0");
         }
 
         // 存活探测包: 无载荷, 只为刷新对端的"最近一次收到包"时间
@@ -119,6 +155,12 @@ namespace PeakCSR
         public static string EncodeForfeit()
         {
             return PacketPrefix + "FORFEIT";
+        }
+
+        // 主动退出宣告 (ESC -> 返回主菜单)。无载荷: 语义固定为"我方主动离场, 等同认输"
+        public static string EncodeLeave()
+        {
+            return PacketPrefix + "LEAVE";
         }
 
         // 解码规则与旧 OnLiveChatReceived 分支链严格对齐:
@@ -197,6 +239,11 @@ namespace PeakCSR
                 packet.Kind = PcsrPacketKind.Forfeit;
                 return true;
             }
+            if (cmd == "LEAVE")
+            {
+                packet.Kind = PcsrPacketKind.Leave;
+                return true;
+            }
 
             // SYN/ACK/未知命令: elo 与 rated 为可选同步字段 (旧协议向后兼容)
             if (parts.Length < 4) return false;
@@ -228,6 +275,37 @@ namespace PeakCSR
             if (parts.Length >= 7 && !string.IsNullOrEmpty(parts[6]))
             {
                 packet.HasPingCap = parts[6].IndexOf(CapPing[0]) >= 0;
+            }
+            // 第 8 段是协议版本
+            if (parts.Length >= 8 && !string.IsNullOrEmpty(parts[7]))
+            {
+                int proto = ParseInt(parts[7]);
+                if (proto > 0)
+                {
+                    packet.HasProtocolVersion = true;
+                    packet.ProtocolVersion = proto;
+                }
+            }
+            // 第 9 段是对手转发的云端下限 (旧客户端没有这一段)
+            if (parts.Length >= 9 && !string.IsNullOrEmpty(parts[8]))
+            {
+                packet.MinSupported = PcsrVersionGate.Sanitize(parts[8]);
+            }
+            // 第 10 段是对手自报的违规模组 GUID 列表
+            if (parts.Length >= 10)
+            {
+                packet.HasModViolations = true;
+                packet.ModViolations = parts[9] ?? "";
+            }
+            // 第 11 段是对手观测到的"房间带自定义规则"标志
+            if (parts.Length >= 11 && !string.IsNullOrEmpty(parts[10]))
+            {
+                packet.HasDirtyRulesFlag = true;
+                packet.DirtyRulesFlag = parts[10] != "0";
+            }
+            if (!packet.HasProtocolVersion)
+            {
+                packet.ProtocolVersion = LegacyProtocolVersion;
             }
             return true;
         }
