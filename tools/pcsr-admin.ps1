@@ -22,8 +22,8 @@ param(
     [ValidateSet("recent", "void", "set-elo", "list-pbs", "delete-pb", "reset", "wipe")]
     [string]$Action,
 
-    # Worker root URL, e.g. https://peakcsr-ladder.xxx.workers.dev
-    [string]$BaseUrl = "https://peakcsr-ladder.3405689090.workers.dev",
+    # Worker root URL (official priority relay by default)
+    [string]$BaseUrl = "https://pcsr.dbjd.cafenya.top",
 
     # Admin token; falls back to env var PCSR_ADMIN_TOKEN
     [string]$Token = $env:PCSR_ADMIN_TOKEN,

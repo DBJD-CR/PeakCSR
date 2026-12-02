@@ -1,7 +1,8 @@
 // 管理员后门: 人工处理恶意拔线 / 误判纠正
 // 需要请求头 X-Admin-Token 与 env.ADMIN_TOKEN 一致
 import { jsonResp, matchKey } from "../lib/http.js";
-import { modeRollbackColumns } from "../db/players.js";
+import { constantTimeEqual } from "../lib/crypto.js";
+import { modeRollbackColumns, isPlaceholderName } from "../db/players.js";
 import rules from "../../../shared/rating-rules.json";
 
 // 与 handlers/pbs.js 保持一致的 PB 物理下限, 避免两处漂移
@@ -19,18 +20,27 @@ export async function handleAdmin(request, body, env) {
     return jsonResp({ ok: false, error: "Admin API disabled (ADMIN_TOKEN not configured)" }, 403);
   }
   const provided = request.headers.get("X-Admin-Token") || String(body.token || "");
-  if (provided !== expected) {
+  // 常量时间比较: token 是最强的单点凭据, 不能用会提前返回的 !==
+  if (!constantTimeEqual(provided, String(expected))) {
     return jsonResp({ ok: false, error: "Forbidden" }, 403);
   }
 
   const action = String(body.action || "").trim();
-  const note = String(body.note || "").trim().slice(0, 200);
+  const note = String(body.note || "")
+    .trim()
+    .slice(0, 200);
   const now = Date.now();
 
   if (action === "void") {
     // 作废某场对局并回滚双方分数
-    const key = String(body.matchKey || "").trim() ||
-      matchKey(String(body.inviteCode || "").trim().toUpperCase(), parseInt(body.seed || "0", 10));
+    const key =
+      String(body.matchKey || "").trim() ||
+      matchKey(
+        String(body.inviteCode || "")
+          .trim()
+          .toUpperCase(),
+        parseInt(body.seed || "0", 10),
+      );
     const row = await env.DB.prepare("SELECT * FROM settled_matches WHERE match_key = ?").bind(key).first();
     if (!row) return jsonResp({ ok: false, error: "Match not found" }, 404);
     if (row.is_void) return jsonResp({ ok: true, status: "already_void" }, 200);
@@ -48,18 +58,16 @@ export async function handleAdmin(request, body, env) {
       env.DB.prepare(
         `UPDATE players SET elo = MAX(${rulesFloor()}, elo - ?),
           wins = MAX(0, wins - 1), streak = CASE WHEN streak > 0 THEN streak - 1 ELSE 0 END,
-          ${winMode}, updated_at = ? WHERE steam_id = ? AND ${guardSql}`
+          ${winMode}, updated_at = ? WHERE steam_id = ? AND ${guardSql}`,
       ).bind(winGain, now, row.winner_steam_id, key),
       env.DB.prepare(
         `UPDATE players SET elo = MAX(${rulesFloor()}, elo - ?),
           losses = MAX(0, losses - 1), streak = CASE WHEN streak < 0 THEN streak + 1 ELSE 0 END,
-          ${loseMode}, updated_at = ? WHERE steam_id = ? AND ${guardSql}`
+          ${loseMode}, updated_at = ? WHERE steam_id = ? AND ${guardSql}`,
       ).bind(loseGain, now, row.loser_steam_id, key),
-      env.DB.prepare(
-        "UPDATE settled_matches SET is_void = 1 WHERE match_key = ? AND is_void = 0"
-      ).bind(key),
+      env.DB.prepare("UPDATE settled_matches SET is_void = 1 WHERE match_key = ? AND is_void = 0").bind(key),
       // 作废局的分段一并清掉: 否则会出现"已作废但战报还能点开"的鬼数据
-      env.DB.prepare("DELETE FROM match_splits WHERE match_key = ?").bind(key)
+      env.DB.prepare("DELETE FROM match_splits WHERE match_key = ?").bind(key),
     ]);
 
     // 最后一条的 changes 就是"本次是否真的抢到了作废权"
@@ -81,19 +89,33 @@ export async function handleAdmin(request, body, env) {
     // verifyMethod 可选过滤: 传 "unverified" 之类可快速筛出无佐证结算的局
     const limit = Math.min(50, Math.max(1, parseInt(body.limit || "20", 10)));
     const verifyMethod = String(body.verifyMethod || "").trim();
-    const sql = verifyMethod
+    // verifyMethod 支持两种形式:
+    //   精确值 (如 reporter_self_win_unverified): 老行为
+    //   以 ":" 开头的后缀式 (如 ":flagged_integrity"): 按后缀通配, 一次筛出所有
+    //   被完整性标记过的局 —— 这些行的 verify_method 是 "<原方法>:flagged_integrity"
+    const useSuffix = verifyMethod && verifyMethod.charAt(0) === ":";
+    const sql = useSuffix
       ? `SELECT match_key, invite_code, seed, winner_steam_id, loser_steam_id,
                 winner_delta, loser_delta, level_index, ascent, format,
                 verify_method, is_void, settled_at
-         FROM settled_matches WHERE verify_method = ? ORDER BY settled_at DESC LIMIT ?`
-      : `SELECT match_key, invite_code, seed, winner_steam_id, loser_steam_id,
-                winner_delta, loser_delta, level_index, ascent, format,
-                verify_method, is_void, settled_at
-         FROM settled_matches ORDER BY settled_at DESC LIMIT ?`;
+         FROM settled_matches WHERE verify_method LIKE ? ORDER BY settled_at DESC LIMIT ?`
+      : verifyMethod
+        ? `SELECT match_key, invite_code, seed, winner_steam_id, loser_steam_id,
+                  winner_delta, loser_delta, level_index, ascent, format,
+                  verify_method, is_void, settled_at
+           FROM settled_matches WHERE verify_method = ? ORDER BY settled_at DESC LIMIT ?`
+        : `SELECT match_key, invite_code, seed, winner_steam_id, loser_steam_id,
+                  winner_delta, loser_delta, level_index, ascent, format,
+                  verify_method, is_void, settled_at
+           FROM settled_matches ORDER BY settled_at DESC LIMIT ?`;
     const stmt = env.DB.prepare(sql);
-    const { results } = await (verifyMethod
-      ? stmt.bind(verifyMethod, limit)
-      : stmt.bind(limit)).all();
+    const { results } = await (
+      useSuffix
+        ? stmt.bind("%" + verifyMethod, limit)
+        : verifyMethod
+          ? stmt.bind(verifyMethod, limit)
+          : stmt.bind(limit)
+    ).all();
 
     const rows = (results || []).map(function (r) {
       return {
@@ -109,10 +131,113 @@ export async function handleAdmin(request, body, env) {
         format: r.format,
         verifyMethod: r.verify_method,
         isVoid: !!r.is_void,
-        settledAt: r.settled_at
+        settledAt: r.settled_at,
       };
     });
     return jsonResp({ ok: true, count: rows.length, matches: rows }, 200);
+  }
+
+  if (action === "exploits") {
+    // 按漏洞特征筛选 PCSR 封堵补丁的命中记录
+    // kind 为空则列出全部命中 (exploit_kinds <> '' 走部分索引)
+    const kind = String(body.kind || "").trim();
+    const limit = Math.min(100, Math.max(1, parseInt(body.limit || "50", 10)));
+    const sql = kind
+      ? `SELECT match_key, submitter_steam_id, exploit_kinds, blocking, reason, created_at
+         FROM match_integrity WHERE exploit_kinds LIKE ? ORDER BY created_at DESC LIMIT ?`
+      : `SELECT match_key, submitter_steam_id, exploit_kinds, blocking, reason, created_at
+         FROM match_integrity WHERE exploit_kinds <> '' ORDER BY created_at DESC LIMIT ?`;
+    const stmt = env.DB.prepare(sql);
+    const { results } = await (kind ? stmt.bind("%" + kind + "%", limit) : stmt.bind(limit)).all();
+
+    const rows = (results || []).map(function (r) {
+      return {
+        matchKey: r.match_key,
+        submitter: r.submitter_steam_id,
+        kinds: r.exploit_kinds,
+        blocking: !!r.blocking,
+        reason: r.reason,
+        createdAt: r.created_at,
+      };
+    });
+
+    // 累犯判定必须基于全表计数, 不能拿上面这一页 (limit 条) 去聚合
+    const stats = await env.DB.prepare(
+      `SELECT submitter_steam_id AS steamId, COUNT(*) AS hits, MAX(created_at) AS lastAt
+       FROM match_integrity WHERE exploit_kinds <> ''
+       GROUP BY submitter_steam_id ORDER BY hits DESC LIMIT 200`,
+    ).all();
+
+    return jsonResp(
+      {
+        ok: true,
+        count: rows.length,
+        byPlayer: stats.results || [],
+        records: rows,
+      },
+      200,
+    );
+  }
+
+  // 查玩家当前档案 + 战报表里所有声称过的名字
+  // 用于判断"名字被写成 Player"到底还能不能救回真名
+  if (action === "player") {
+    const steamId = String(body.steamId || "").trim();
+    if (!steamId) return jsonResp({ ok: false, error: "Missing steamId" }, 400);
+
+    const player = await env.DB.prepare(
+      "SELECT steam_id, player_name, nickname, elo, wins, losses FROM players WHERE steam_id = ?",
+    )
+      .bind(steamId)
+      .first();
+
+    // 作为上报方时, 战报表里的 reporter_name 就是他自己填的名字
+    const asReporter = await env.DB.prepare(
+      `SELECT invite_code, seed, reporter_name AS name, created_at FROM match_reports
+       WHERE reporter_steam_id = ? ORDER BY created_at DESC LIMIT 20`,
+    )
+      .bind(steamId)
+      .all();
+
+    // 作为对手时, 别人上报里记录的 opponent_name 是别人看到他的名字
+    const asOpponent = await env.DB.prepare(
+      `SELECT invite_code, seed, reporter_steam_id, opponent_name AS name, created_at FROM match_reports
+       WHERE opponent_steam_id = ? ORDER BY created_at DESC LIMIT 20`,
+    )
+      .bind(steamId)
+      .all();
+
+    return jsonResp(
+      {
+        ok: true,
+        player: player || null,
+        asReporter: (asReporter && asReporter.results) || [],
+        asOpponent: (asOpponent && asOpponent.results) || [],
+      },
+      200,
+    );
+  }
+
+  // 直接修正 player_name: 占位名污染的唯一确定性修复手段
+  if (action === "set-player-name") {
+    const steamId = String(body.steamId || "").trim();
+    const name = String(body.name || "")
+      .trim()
+      .slice(0, 32);
+    if (!steamId || !name) {
+      return jsonResp({ ok: false, error: "Missing steamId or name" }, 400);
+    }
+    if (isPlaceholderName(name)) {
+      return jsonResp({ ok: false, error: "Refusing to write a placeholder name" }, 400);
+    }
+    const p = await env.DB.prepare("SELECT player_name FROM players WHERE steam_id = ?").bind(steamId).first();
+    if (!p) return jsonResp({ ok: false, error: "Player not found" }, 404);
+
+    await env.DB.prepare("UPDATE players SET player_name = ?, updated_at = ? WHERE steam_id = ?")
+      .bind(name, now, steamId)
+      .run();
+    await audit(env, action, JSON.stringify({ steamId, before: p.player_name, after: name }), note, now);
+    return jsonResp({ ok: true, status: "updated", before: p.player_name, after: name }, 200);
   }
 
   if (action === "set-elo") {
@@ -125,9 +250,9 @@ export async function handleAdmin(request, body, env) {
     const p = await env.DB.prepare("SELECT * FROM players WHERE steam_id = ?").bind(steamId).first();
     if (!p) return jsonResp({ ok: false, error: "Player not found" }, 404);
 
-    await env.DB.prepare(
-      "UPDATE players SET elo = ?, peak_elo = MAX(peak_elo, ?), updated_at = ? WHERE steam_id = ?"
-    ).bind(clamped, clamped, now, steamId).run();
+    await env.DB.prepare("UPDATE players SET elo = ?, peak_elo = MAX(peak_elo, ?), updated_at = ? WHERE steam_id = ?")
+      .bind(clamped, clamped, now, steamId)
+      .run();
 
     await audit(env, action, JSON.stringify({ steamId, before: p.elo, after: clamped }), note, now);
     return jsonResp({ ok: true, status: "updated", before: p.elo, after: clamped }, 200);
@@ -141,7 +266,7 @@ export async function handleAdmin(request, body, env) {
         env.DB.prepare("DELETE FROM match_reports"),
         env.DB.prepare("DELETE FROM match_splits"),
         env.DB.prepare("DELETE FROM player_pbs"),
-        env.DB.prepare("DELETE FROM players")
+        env.DB.prepare("DELETE FROM players"),
       ]);
     } else {
       // reset = 清空对局与战绩, 与 wipe 保持同一清理范围 (玩家档案本身保留)
@@ -155,8 +280,8 @@ export async function handleAdmin(request, body, env) {
             peak_elo = elo,
             wins_all_peak = 0, losses_all_peak = 0, wins_hardcore = 0, losses_hardcore = 0,
             wins_sprint = 0, losses_sprint = 0, games_all_peak = 0, games_hardcore = 0, games_sprint = 0,
-            updated_at = ?`
-        ).bind(now)
+            updated_at = ?`,
+        ).bind(now),
       ]);
     }
     await audit(env, action, "{}", note, now);
@@ -169,8 +294,10 @@ export async function handleAdmin(request, body, env) {
     if (!steamId) return jsonResp({ ok: false, error: "Missing steamId" }, 400);
     const { results } = await env.DB.prepare(
       `SELECT category, sub_key, time_ms, level_index, seed, ascent, format, achieved_at
-       FROM player_pbs WHERE steam_id = ? ORDER BY category, sub_key`
-    ).bind(steamId).all();
+       FROM player_pbs WHERE steam_id = ? ORDER BY category, sub_key`,
+    )
+      .bind(steamId)
+      .all();
     return jsonResp({ ok: true, steamId, count: (results || []).length, pbs: results || [] }, 200);
   }
 
@@ -186,20 +313,29 @@ export async function handleAdmin(request, body, env) {
     }
     let result;
     if (body.subKey === undefined || body.subKey === null || body.subKey === "") {
-      result = await env.DB.prepare(
-        "DELETE FROM player_pbs WHERE steam_id = ? AND category = ?"
-      ).bind(steamId, category).run();
+      result = await env.DB.prepare("DELETE FROM player_pbs WHERE steam_id = ? AND category = ?")
+        .bind(steamId, category)
+        .run();
     } else {
       const subKey = parseInt(body.subKey, 10);
       if (isNaN(subKey)) return jsonResp({ ok: false, error: "Invalid subKey" }, 400);
-      result = await env.DB.prepare(
-        "DELETE FROM player_pbs WHERE steam_id = ? AND category = ? AND sub_key = ?"
-      ).bind(steamId, category, subKey).run();
+      result = await env.DB.prepare("DELETE FROM player_pbs WHERE steam_id = ? AND category = ? AND sub_key = ?")
+        .bind(steamId, category, subKey)
+        .run();
     }
     const deleted = Number(result && result.meta ? result.meta.changes : 0) || 0;
-    await audit(env, action,
-      JSON.stringify({ steamId, category, subKey: body.subKey === undefined ? "*" : body.subKey, deleted }),
-      note, now);
+    await audit(
+      env,
+      action,
+      JSON.stringify({
+        steamId,
+        category,
+        subKey: body.subKey === undefined ? "*" : body.subKey,
+        deleted,
+      }),
+      note,
+      now,
+    );
     return jsonResp({ ok: true, status: "deleted", deleted }, 200);
   }
 
@@ -217,9 +353,9 @@ export async function handleAdmin(request, body, env) {
       : `DELETE FROM player_pbs
          WHERE (category = 0 AND time_ms < ?) OR (category = 1 AND time_ms < ?)`;
     const stmt = env.DB.prepare(sql);
-    const result = await (steamId
-      ? stmt.bind(steamId, MIN_ALLPEAK_MS, MIN_ASCENT_MS)
-      : stmt.bind(MIN_ALLPEAK_MS, MIN_ASCENT_MS)).run();
+    const result = await (
+      steamId ? stmt.bind(steamId, MIN_ALLPEAK_MS, MIN_ASCENT_MS) : stmt.bind(MIN_ALLPEAK_MS, MIN_ASCENT_MS)
+    ).run();
 
     const deleted = Number(result && result.meta ? result.meta.changes : 0) || 0;
     await audit(env, action, JSON.stringify({ steamId: steamId || "*", deleted }), note, now);
@@ -231,9 +367,9 @@ export async function handleAdmin(request, body, env) {
 
 async function audit(env, action, payload, note, now) {
   try {
-    await env.DB.prepare(
-      "INSERT INTO admin_audit (action, payload, note, created_at) VALUES (?, ?, ?, ?)"
-    ).bind(action, payload, note || "", now).run();
+    await env.DB.prepare("INSERT INTO admin_audit (action, payload, note, created_at) VALUES (?, ?, ?, ?)")
+      .bind(action, payload, note || "", now)
+      .run();
   } catch (e) {
     // 留痕失败不影响主流程
   }
