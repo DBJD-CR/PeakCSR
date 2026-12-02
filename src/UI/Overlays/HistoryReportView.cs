@@ -79,9 +79,11 @@ namespace PeakCSR
             if (_root == null) BuildUi();
             if (_root == null) return;
 
+            bool wasOpen = _open;
             _root.gameObject.SetActive(true);
             _root.SetAsLastSibling();
             _open = true;
+            PcsrSfxUi.Opened(wasOpen);
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
 
@@ -95,7 +97,7 @@ namespace PeakCSR
             LadderSyncService svc = LadderSyncService.Instance;
             if (svc != null)
             {
-                svc.RequestReportDetail(entry, delegate(CsrPostMatchData data, string source)
+                svc.RequestReportDetail(entry, delegate (CsrPostMatchData data, string source)
                 {
                     if (!_open || data == null) return;
                     if (token != _requestToken) return;
@@ -112,8 +114,10 @@ namespace PeakCSR
 
         private void Close()
         {
+            bool wasOpen = _open;
             if (_root != null) _root.gameObject.SetActive(false);
             _open = false;
+            PcsrSfxUi.Closed(wasOpen);
             _requestToken++;
         }
 

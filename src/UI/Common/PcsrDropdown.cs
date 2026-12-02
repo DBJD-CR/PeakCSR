@@ -320,8 +320,10 @@ namespace PeakCSR
             Vector3 bl = corners[0];
             Vector3 tl = corners[1];
 
-            float spaceBelow = GetCanvasBottomY() - bl.y;
-            bool openUp = spaceBelow < listH;
+            // 必须用"按钮到画布边界"的距离来比, 之前写反成 canvasY - btnY 恒为负, 于是永远上翻
+            float spaceBelow = bl.y - GetCanvasBottomY();
+            float spaceAbove = GetCanvasTopY() - tl.y;
+            bool openUp = spaceBelow < listH && spaceAbove > spaceBelow;
 
             _listRoot.sizeDelta = new Vector2(minW, listH);
             _listRoot.anchorMin = new Vector2(0.5f, 0.5f);
@@ -335,8 +337,9 @@ namespace PeakCSR
             }
             else
             {
+                // 以顶边对齐按钮底边, 往下长 (不能用 tl.y, 否则会盖住按钮本身)
                 _listRoot.pivot = new Vector2(0f, 1f);
-                _listRoot.position = new Vector3(bl.x, tl.y, bl.z);
+                _listRoot.position = new Vector3(bl.x, bl.y, bl.z);
             }
 
             // 视口尺寸要等 listRoot 排好才准, 这里显式刷一次
@@ -350,13 +353,27 @@ namespace PeakCSR
         // 画布底边的世界 y (画布是 Screen Space Overlay, 世界坐标即屏幕像素)
         private float GetCanvasBottomY()
         {
-            Canvas canvas = GetComponentInParent<Canvas>();
-            if (canvas == null) return 0f;
-            RectTransform canvasRt = canvas.transform as RectTransform;
+            RectTransform canvasRt = CanvasRect();
             if (canvasRt == null) return 0f;
             Vector3[] corners = new Vector3[4];
             canvasRt.GetWorldCorners(corners);
             return corners[0].y;
+        }
+
+        // 画布顶边的世界 y
+        private float GetCanvasTopY()
+        {
+            RectTransform canvasRt = CanvasRect();
+            if (canvasRt == null) return 0f;
+            Vector3[] corners = new Vector3[4];
+            canvasRt.GetWorldCorners(corners);
+            return corners[1].y;
+        }
+
+        private RectTransform CanvasRect()
+        {
+            Canvas canvas = GetComponentInParent<Canvas>();
+            return canvas != null ? canvas.transform as RectTransform : null;
         }
 
         private void Update()
