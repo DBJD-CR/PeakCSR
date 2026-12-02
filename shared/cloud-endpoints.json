@@ -1,0 +1,21 @@
+{
+  "_说明": "PeakCSR 云端接入点远程配置。模组启动时会拉取此文件的 GitHub Raw 版本，用于在不需要发布新版本的情况下调整接入地址。",
+  "_更新方式": "修改 primary 后直接 push 到 main 分支即可，玩家下次启动游戏自动生效。",
+  "_注意": "本文件是公开的，不要写入任何密钥。",
+
+  "version": 2,
+
+  "_relays说明": "自动模式的优先通道列表（按顺序尝试）。新客户端读这里；旧客户端忽略本字段，只看 primary / fallback。",
+  "relays": [
+    "https://pcsr.dbjd.cafenya.top"
+  ],
+
+  "_primary说明": "主用接入地址（兼容旧客户端）。留空则使用模组内置默认值。",
+  "primary": "https://pcsr.dbjd.cafenya.top",
+
+  "_fallback说明": "备用接入地址。主用连接层失败时自动切换。留空则使用 Cloudflare 官方域名。",
+  "fallback": "https://peakcsr-ladder.3405689090.workers.dev",
+
+  "_note说明": "显示给玩家的说明文字，可为空。",
+  "note": "模组官方优先中转，国内可直连。"
+}

@@ -1,3 +1,4 @@
+using System;
 using BepInEx.Configuration;
 using UnityEngine;
 
@@ -6,27 +7,142 @@ namespace PeakCSR
     // 强类型配置项封装 (原 Plugin 内直接 Bind 的字段集中管理)
     public sealed class ModConfig
     {
+        // 新建本地档案的初始分: 新版首次建档会走原版 RANKED 软折算,
+        // 这个值只在完全没有原版成绩时兜底, 因此固定为常量, 不开放配置
+        public const int DefaultInitialElo = 1000;
+
+        // ===== 云端地址 =====
+        // 官方优先中转: 国内可直连, 同时承载模组门面网站。
+        // 不可达时客户端自动切换到 Cloudflare 官方直连, 不会卡死对局。
+        public const string DefaultRelayUrl = "https://pcsr.dbjd.cafenya.top";
+
+        // 旧版自建樱花隧道: 已不再是默认通道, 仅保留为手册里的高级手动选项
+        public const string LegacySelfHostUrl = "https://api.u3676236.nyat.app:41339";
+
+        // 模组内置默认值 (官方优先中转)
+        public const string DefaultCloudApiUrl = DefaultRelayUrl;
+
+        // Cloudflare 官方域名: 国内直连被 DNS 污染, 仅作自动链末级兜底或手动直连
+        public const string LegacyWorkersDevUrl = "https://peakcsr-ladder.3405689090.workers.dev";
+
+        // 迁移标记: 保证只覆盖一次, 避免玩家手动改回旧地址后被反复刷掉
+        private const string CloudUrlMigratedKey = "CloudApiUrlMigratedToRelay";
+
+        // 排查开关复位标记: 旧版本调中转时留下的 VerboseHttpLog=true 会一直刷日志
+        private const string VerboseLogResetKey = "VerboseHttpLogResetToQuiet";
+
         public readonly ConfigEntry<KeyCode> ToggleMenuKey;
-        public readonly ConfigEntry<int> InitialElo;
         public readonly ConfigEntry<bool> PreferChineseUi;
         public readonly ConfigEntry<string> CloudApiUrl;
+        // 排查期打开: 每次云端 GET/POST 都打一行耗时与字节数
+        public readonly ConfigEntry<bool> VerboseHttpLog;
+
+        // ===== 云端接入点策略 =====
+        // 0 = 自动 (官方优先中转 -> Cloudflare 直连, 默认)
+        // 1 = 直连 Cloudflare Workers (需自备代理, 国内裸连必超时)
+        // 2 = 旧版自建樱花隧道 (高级, 手动)
+        // 运行时读取, 改完立即生效, 不需要重启游戏或模组
+        public const int EndpointAuto = 0;
+        public const int EndpointDirectCf = 1;
+        public const int EndpointLegacySelfHost = 2;
+        // 兼容旧引用: 原 EndpointRelay 即现在的自动模式
+        public const int EndpointRelay = EndpointAuto;
+        public readonly ConfigEntry<int> CloudEndpointMode;
 
         // 日志窗口: 启动游戏时自动拉一个独立终端实时 tail BepInEx/LogOutput.log
         public readonly ConfigEntry<bool> LogWindowAutoOpen;
         public readonly ConfigEntry<bool> LogWindowFilterPeakCsr;
         public readonly ConfigEntry<KeyCode> LogWindowHotkey;
 
+        // ===== 音效 =====
+        // 总开关: 关掉后 PcsrSfx.Play 一律直接返回, 连加载都省了
+        public readonly ConfigEntry<bool> EnableSfx;
+        // 0~1 的全局音量系数, 与游戏自身的音效滑条相乘
+        public readonly ConfigEntry<float> SfxVolume;
+        // PB 突破 toast (关掉只影响 HUD 显示, 音效仍受 EnableSfx 控制)
+        public readonly ConfigEntry<bool> EnablePbToast;
+
+        // ===== 开赛冷知识 =====
+        // 开赛倒计时开始时在聊天框播一条游戏本体冷知识
+        public readonly ConfigEntry<bool> EnableTips;
+
         public ModConfig(ConfigFile file)
         {
             ToggleMenuKey = file.Bind("General", "ToggleMenuKey", KeyCode.F10, "开关 PeakCSR 1v1 排位面板快捷键");
             PreferChineseUi = file.Bind("General", "PreferChineseUi", true, "默认使用简体中文界面文案 (i18n)");
-            InitialElo = file.Bind("Rating", "InitialElo", 1000, "初始 ELO 分数");
-            CloudApiUrl = file.Bind("Cloud", "CloudApiUrl", "https://peakcsr-ladder.3405689090.workers.dev", "Cloudflare Worker 全服天梯 API 地址 (例如 https://peakcsr-ladder.xxx.workers.dev)");
+            // 自建部署/开发调试直接改文件; 界面不提供入口, 避免成绩被导向无法验证的后端
+            CloudApiUrl = file.Bind("Cloud", "CloudApiUrl", DefaultCloudApiUrl,
+                "全服天梯 API 地址。留空或保持默认即自动跟随官方远程配置; 只有自建后端才需要手动填写");
+
+            VerboseHttpLog = file.Bind("Cloud", "VerboseHttpLog", false,
+                "true = 每次云端请求都打印耗时/状态码/字节数 (排查中转问题时才开, 平时保持 false 免得刷屏)");
+
+            CloudEndpointMode = file.Bind("Cloud", "EndpointMode", EndpointAuto,
+                new ConfigDescription(
+                    "云端接入点: 0=自动(官方优先中转 -> Cloudflare 直连) 1=直连 Cloudflare(需自备代理) 2=旧版自建隧道(高级)",
+                    new AcceptableValueRange<int>(EndpointAuto, EndpointLegacySelfHost)));
+
+            // ===== 旧配置归一 =====
+            // 老玩家的 cfg 里还写着旧版默认的 workers.dev。
+            // 这里把"出厂值"统一抹成空字符串, 让 CloudLadderClient 走远程配置分支;
+            // 玩家自己填过的地址一律原样保留, 不动
+            try
+            {
+                ConfigEntry<bool> migrated = file.Bind("Cloud", CloudUrlMigratedKey, false,
+                    "内部迁移标记, 请勿手动修改");
+                if (!migrated.Value)
+                {
+                    string current = (CloudApiUrl.Value ?? "").Trim().TrimEnd('/');
+                    bool isStock = string.IsNullOrEmpty(current)
+                        || string.Equals(current, LegacyWorkersDevUrl, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(current, LegacySelfHostUrl, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(current, DefaultCloudApiUrl, StringComparison.OrdinalIgnoreCase);
+                    if (isStock)
+                    {
+                        CloudApiUrl.Value = "";
+                        PcsrLog.LogInfo("[PeakCSR] 云端地址已交由远程配置管理 (cfg 置空)");
+                    }
+                    migrated.Value = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                // 迁移失败绝不能影响启动: 保持原有地址继续跑
+                PcsrLog.LogWarning("[PeakCSR] 云端地址迁移失败: " + ex.Message);
+            }
+
+            // 一次性复位: 排查期打开的详细请求日志不再对老玩家生效
+            // 这里只抹"还停在 true"的状态, 玩家之后主动再开不会被反复覆盖
+            try
+            {
+                ConfigEntry<bool> reset = file.Bind("Cloud", VerboseLogResetKey, false,
+                    "内部迁移标记, 请勿手动修改");
+                if (!reset.Value && VerboseHttpLog.Value)
+                {
+                    VerboseHttpLog.Value = false;
+                    PcsrLog.LogInfo("[PeakCSR] 详细请求日志已复位为关闭 (不再刷屏)");
+                }
+                reset.Value = true;
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 详细请求日志复位失败: " + ex.Message);
+            }
 
             LogWindowAutoOpen = file.Bind("Logging", "AutoOpenLogWindow", true, "启动游戏时自动打开一个实时日志终端窗口 (tail BepInEx/LogOutput.log)");
             LogWindowFilterPeakCsr = file.Bind("Logging", "LogWindowFilterPeakCsr", true, "日志窗口只显示含 [PeakCSR] 的行, 关掉则显示完整日志");
             // 组合键需在代码里判定 Ctrl 修饰, 这里只存主键
             LogWindowHotkey = file.Bind("Logging", "LogWindowHotkey", KeyCode.F9, "手动开关实时日志窗口的快捷键 (需同时按住 Ctrl, 即 Ctrl + 该键)");
+
+            EnableSfx = file.Bind("Audio", "EnableSfx", true, "true = 启用 PCSR 音效 (倒计时/胜负/投票/断线/PB/UI 点击等)");
+            SfxVolume = file.Bind("Audio", "SfxVolume", 0.8f,
+                new ConfigDescription("PCSR 音效音量系数 (0~1), 与游戏自身的音效音量滑条相乘",
+                    new AcceptableValueRange<float>(0f, 1f)));
+            EnablePbToast = file.Bind("Audio", "EnablePbToast", true,
+                "true = 完赛突破 PB 时在屏幕上方弹出 toast 提示 (产品语义上始终开启, 非排障请勿关闭)");
+
+            EnableTips = file.Bind("Tips", "EnableTips", true,
+                "true = 开赛倒计时开始时在聊天框播一条游戏本体冷知识 (产品语义上始终开启, 非排障请勿关闭)");
         }
     }
 }
