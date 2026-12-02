@@ -25,6 +25,9 @@ namespace PeakCSR
                 session.OppRerollVoteActive = false;
                 session.StatusMessage = CsrLoc.T("status.reroll_timeout");
                 PcsrLog.LogInfo("[PeakCSR] 换图投票超时（30秒），继续当前比赛。");
+                // 状态栏之外也要在左下角聊天室留一条, 与发起/拒绝/成功对齐
+                _gw.PushSystemChat(CsrLoc.T("chat.reroll.timeout"));
+                PcsrSfx.Play(PcsrSfxId.VoteTimeout);
                 session.Notify();
             }
 
@@ -47,27 +50,32 @@ namespace PeakCSR
         }
 
         // 赛中发起 30 秒双人投票换图
+        // 门槛由 MatchSession.CanInitiateReroll 统一判定: 双方进图 + 开赛满 60 秒
         public void InitiateVote(MatchSession session)
         {
-            if (session.State != CsMatchState.Running && session.State != CsMatchState.Countdown
-                && session.State != CsMatchState.LoadingLevel && session.State != CsMatchState.WaitingOpponent) return;
+            if (!session.CanInitiateReroll) return;
             if (session.MyRerollVoteActive || session.OppRerollVoteActive) return;
 
             System.Random rng = new System.Random(System.Guid.NewGuid().GetHashCode());
             session.ProposedSeed = rng.Next(100000000, 999999999);
             session.ProposedLevelIndex = _gw.PickRandomAuthenticLevel(session.LevelIndex);
-            session.ProposedRoute = session.Format == PcsrRuleFormat.BiomeSprint ? rng.Next(1, Mathf.Max(2, _gw.SprintBiomeCount())) : 0;
+            // 与建房同一口径: 天阶 8 不掷出没有出口篝火的 route 4
+            session.ProposedRoute = session.Format == PcsrRuleFormat.BiomeSprint
+                ? SprintRoutePool.Roll(session.Ascent, Mathf.Max(2, _gw.SprintBiomeCount()), rng)
+                : 0;
 
             session.MyRerollVoteActive = true;
             session.RerollVoteDeadline = Time.realtimeSinceStartup + MatchSession.RerollVoteTimeoutSeconds;
             session.StatusMessage = CsrLoc.T("status.reroll_sent");
 
             _gw.SendChat(PcsrProtocol.EncodeVoteReq(session.ProposedSeed, session.ProposedLevelIndex, session.ProposedRoute));
-            PcsrLog.LogInfo("[PeakCSR] 已发起 30s 换图投票，目标新地图: #" + session.ProposedLevelIndex);
+            PcsrLog.LogInfo("[PeakCSR] 已发起 30s 换图投票，目标新地图: #" + MapRevealGate.Mask(session.ProposedLevelIndex.ToString()));
+            PcsrSfx.Play(PcsrSfxId.VoteStart);
 
             // 同步在左下角聊天框提示自己
             _gw.PushSystemChat(CsrLoc.T("chat.reroll.req_sent",
-                session.ProposedLevelIndex, _gw.GetBiomeLabel(session.ProposedLevelIndex)));
+                MapRevealGate.Mask(session.ProposedLevelIndex.ToString()),
+                MapRevealGate.Mask(_gw.GetBiomeLabel(session.ProposedLevelIndex))));
             session.Notify();
         }
 
@@ -80,6 +88,9 @@ namespace PeakCSR
                 session.OppRerollVoteActive = false;
                 session.MyRerollVoteActive = false;
                 session.StatusMessage = CsrLoc.T("status.reroll_timeout");
+                PcsrLog.LogInfo("[PeakCSR] 换图投票已到期，本次回应按超时处理。");
+                _gw.PushSystemChat(CsrLoc.T("chat.reroll.timeout"));
+                PcsrSfx.Play(PcsrSfxId.VoteTimeout);
                 session.Notify();
                 return;
             }
@@ -90,6 +101,7 @@ namespace PeakCSR
                 _gw.SendChat(PcsrProtocol.EncodeVoteNo());
                 session.StatusMessage = CsrLoc.T("status.reroll_declined");
                 _gw.PushSystemChat(CsrLoc.T("chat.reroll.declined"));
+                PcsrSfx.Play(PcsrSfxId.VoteReject);
                 session.Notify();
                 return;
             }
@@ -122,10 +134,15 @@ namespace PeakCSR
             session.LevelIndex = newLevelIndex;
             session.Route = newRoute;
 
+            // 日志窗口玩家可自行打开, 这里同样打码, 不给"看日志提前知道地图"的旁路
             string biomeLabel = _gw.GetBiomeLabel(session.LevelIndex);
-            session.StatusMessage = CsrLoc.T("status.reroll_passed", session.LevelIndex, biomeLabel);
-            PcsrLog.LogInfo("[PeakCSR] 双方同意换图！新地图: #" + session.LevelIndex + " (" + biomeLabel + "), 新种子: " + session.Seed);
-            _gw.PushSystemChat(CsrLoc.T("chat.reroll.accepted", session.LevelIndex, biomeLabel));
+            session.StatusMessage = CsrLoc.T("status.reroll_passed",
+                MapRevealGate.Mask(session.LevelIndex.ToString()), MapRevealGate.Mask(biomeLabel));
+            PcsrLog.LogInfo("[PeakCSR] 双方同意换图！新地图: #" + MapRevealGate.Mask(session.LevelIndex.ToString())
+                + " (" + MapRevealGate.Mask(biomeLabel) + "), 新种子: " + MapRevealGate.Mask(session.Seed.ToString()));
+            _gw.PushSystemChat(CsrLoc.T("chat.reroll.accepted",
+                MapRevealGate.Mask(session.LevelIndex.ToString()), MapRevealGate.Mask(biomeLabel)));
+            PcsrSfx.Play(PcsrSfxId.VotePass);
 
             if (current.Status == "lobby")
             {

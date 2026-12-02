@@ -544,6 +544,8 @@ namespace PeakCSR
             PcsrLog.LogWarning("[PeakCSR] 观察窗到期仍未恢复，本局作废（双方不计分、不计胜负）。");
             // 作废播报放在这里: 只有真正到期才播, 避免抖动期误报
             _gw.PushSystemChat(CsrLoc.T("chat.void.announced"));
+            // 本机掉线导致的作废也要有声音
+            PcsrSfx.Play(PcsrSfxId.Disconnect);
             _owner.Settlement.ConcludeVoid(session, CsrLoc.T("status.void_disconnect", session.DisconnectReason));
         }
         private bool IsRecoveryEvidenced(MatchSession session)

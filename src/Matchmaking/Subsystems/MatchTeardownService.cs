@@ -240,6 +240,8 @@ namespace PeakCSR
                 {
                     // 本局已经把最常玩难度/模式的统计推进了一格, 先把它推上去再拉
                     ladder.PushDerivedPreferences();
+                    // 回主菜单是玩家主动触发的高频时机: 顺手把积压的 PB 推一次
+                    ladder.SyncPendingPbs();
                     ladder.RefreshLeaderboard(true);
                     ladder.RefreshHistory(true);
                     ladder.SyncMyCloudProfile();

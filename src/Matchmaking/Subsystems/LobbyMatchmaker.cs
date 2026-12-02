@@ -137,9 +137,11 @@ namespace PeakCSR
                     RaceLobbyEntry item = entries[i];
                     if (item == null) continue;
 
+                    // 路线号能直接反查群系, 日志窗口对玩家开放, 结算前同样打码
                     PcsrLog.LogInfo("[PeakCSR] 大厅候选 [" + item.InviteCode + "] 状态=" + item.Status
                         + " 玩家=" + item.Players + "/" + item.MaxPlayers
-                        + " 天阶=" + item.Ascent + " 路线=" + item.Route
+                        + " 天阶=" + item.Ascent
+                        + " 路线=" + MapRevealGate.Mask(item.Route.ToString())
                         + " autoEnd=" + item.AutoEndMs + " 版本=" + item.GameVersion
                         + " 复活=" + item.ReviveDead + " 幽灵=" + item.GhostsVisible
                         + " 盲种=" + item.SecretSeed + " 兼容=" + item.Compatible);
@@ -401,11 +403,16 @@ namespace PeakCSR
             session.Ascent = session.PendingAscent >= 0 || session.PendingAscent == RoomMagicCodec.MinAscent
                 ? session.PendingAscent
                 : session.Ascent;
-            session.Route = session.Format == PcsrRuleFormat.BiomeSprint ? rng.Next(1, Mathf.Max(2, _gw.SprintBiomeCount())) : 0;
+            // 取路口径统一走 SprintRoutePool: 天阶 8 会剔除没有出口篝火的 route 4
+            session.Route = session.Format == PcsrRuleFormat.BiomeSprint
+                ? SprintRoutePool.Roll(session.Ascent, Mathf.Max(2, _gw.SprintBiomeCount()), rng)
+                : 0;
 
             string biomeLabel = _gw.GetBiomeLabel(session.LevelIndex);
-            session.StatusMessage = CsrLoc.T(isPublicLobby ? "status.creating" : "status.creating_private", biomeLabel);
-            PcsrLog.LogInfo("[PeakCSR] 正在创建 PCSR 1v1 房间 (公开=" + isPublicLobby + ", 地图=#" + session.LevelIndex + " " + biomeLabel + ", 难度=" + MatchNaming.GetAscentDisplayName(session.Ascent) + ")...");
+            // 开打前不透露群系
+            session.StatusMessage = CsrLoc.T(isPublicLobby ? "status.creating" : "status.creating_private",
+                MapRevealGate.Mask(biomeLabel));
+            PcsrLog.LogInfo("[PeakCSR] 正在创建 PCSR 1v1 房间 (公开=" + isPublicLobby + ", 地图=#" + MapRevealGate.Mask(session.LevelIndex.ToString()) + " " + MapRevealGate.Mask(biomeLabel) + ", 难度=" + MatchNaming.GetAscentDisplayName(session.Ascent) + ")...");
             session.Notify();
 
             int gen = BeginRoomOp(session, "create");
@@ -560,9 +567,14 @@ namespace PeakCSR
             {
                 PcsrRuleFormat fmt;
                 int asc;
-                RoomMagicCodec.ParseMagicAutoEndMs(race.AutoEndMs, out fmt, out asc);
+                bool rated;
+                RoomMagicCodec.ParseMagicAutoEndMs(race.AutoEndMs, out fmt, out asc, out rated);
                 session.Format = fmt;
                 session.Ascent = asc;
+                // rated 只允许降级, 绝不升级:
+                //   加入非计分房 (如私房) 时本机必须跟着不计分, 否则握手会误报"计分设置不一致"
+                //   但玩家明确选了不计分却加入了计分房时, 保留本机的 false
+                session.IsRatedMatch = session.IsRatedMatch && rated;
             }
             else
             {

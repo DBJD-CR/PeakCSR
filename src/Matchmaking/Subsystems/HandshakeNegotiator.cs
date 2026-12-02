@@ -103,12 +103,25 @@ namespace PeakCSR
 
         public void SendHandshakePacket(MatchSession session, string kind)
         {
-            string ratedFlag = session.IsRatedMatch ? "1" : "0";
             int myElo = 1000;
             MatchCoordinator coord = MatchCoordinator.Instance;
             if (coord != null && coord.Profile != null) myElo = coord.Profile.CurrentElo;
-            string msg = PcsrProtocol.PacketPrefix + kind + "|" + myElo + "|"
-                + Plugin.PluginVersion + "|" + (int)session.Format + "|" + ratedFlag;
+
+            // 顺带把云端下限转发给对手: 对手云端不可达时靠这一份兜底
+            string minSupported = "";
+            if (coord != null && coord.Ladder != null) minSupported = coord.Ladder.MinSupported;
+
+            // 本机违规模组清单: 白名单未到货时返回空串, 不会误伤对端
+            string myViolations = ModGateService.EncodeLocalViolations();
+
+            // 本机已知的房间规则是否为非原版
+            bool dirtyRules = session.RuleDowngraded || CustomRuleGuard.IsDirtyRace(_gw.CurrentRace);
+
+            // 走统一的编码器
+            string msg = kind == "ACK"
+                ? PcsrProtocol.EncodeAck(myElo, Plugin.PluginVersion, session.Format, session.IsRatedMatch, minSupported, myViolations, dirtyRules)
+                : PcsrProtocol.EncodeSyn(myElo, Plugin.PluginVersion, session.Format, session.IsRatedMatch, minSupported, myViolations, dirtyRules);
+
             session.HandshakeSendCount++;
             if (_gw.SendChat(msg))
             {
