@@ -73,6 +73,28 @@ namespace PeakCSR
             return result;
         }
 
+        // 失败保底基数
+        // 注意: 它不乘天阶倍率, 与胜方保底不同
+        public static int GetMinLoseDelta(PcsrRuleFormat format)
+        {
+            int baseMin = format == PcsrRuleFormat.BiomeSprint
+                ? R.LoseFloorSection.BiomeSprint
+                : R.LoseFloorSection.FullPeak;
+            if (baseMin < 1) baseMin = 1;
+            return baseMin;
+        }
+
+        // 失败保底按防刷分权重缩放
+        // 与云端 scaleMinLoseDelta 严格一致: 权重过低时不施加 (返回 0)
+        public static int ScaleMinLoseDelta(int minLoseDelta, double antiBoostWeight)
+        {
+            if (!(antiBoostWeight > 0.01)) return 0;
+            // 与 JS Math.round 对齐
+            int scaled = JsRound(minLoseDelta * antiBoostWeight);
+            if (scaled < 1) scaled = 1;
+            return scaled;
+        }
+
         public static int GetBaseKFactor(int totalGames, int currentElo)
         {
             if (totalGames < R.PlacementMatches) return R.K.Placement;
@@ -142,9 +164,9 @@ namespace PeakCSR
         //   weightFactor    : antiBoostWeight * modeMultiplier, 只作用于基础分 (不污染保底)
         //   antiBoostWeight : 仅用于判断是否应当施加保底 (练习模式、自建小号、防刷分时不施加)
         //   minWinDelta     : GetMinWinDelta 预先算好的绝对保底下限 (只对胜方生效)
+        //   minLoseDelta    : ScaleMinLoseDelta 预先算好的败方保底基数 (扣分绝不少于它)
         //
-        // 败方不做任何扣分兜底: 公式算出多少就扣多少。
-        // 唯一保留的败方守卫生效于"因分差过大反而算出加分"这种荒谬情况, 见 rawBase >= 0 分支。
+        // 双边保底都在进度补偿之后判断, 权重过低时双边保底都不施加
         public static int ComputeDelta(
             int myElo,
             int opponentElo,
@@ -153,6 +175,7 @@ namespace PeakCSR
             double weightFactor,
             double antiBoostWeight,
             int minWinDelta,
+            int minLoseDelta,
             int progressBonus,
             out int baseDeltaOut)
         {
@@ -168,7 +191,7 @@ namespace PeakCSR
                 }
                 else if (actualScore < 0.25 && rawBase >= 0)
                 {
-                    // 输了却算出加分: 钳成 -1。这不是"扣分兜底", 只是禁止败方加分
+                    // 输了却算出加分: 钳成 -1。这不是扣分兜底, 只是禁止败方加分
                     rawBase = -1;
                 }
             }
@@ -176,15 +199,18 @@ namespace PeakCSR
             baseDeltaOut = rawBase;
             int total = rawBase + progressBonus;
 
-            // 保底只给胜方, 且是绝对下限: 进度补偿为负也不能低于它
-            if (antiBoostWeight > 0.01 && actualScore > 0.75 && total < minWinDelta)
+            if (antiBoostWeight > 0.01)
             {
-                total = minWinDelta;
-            }
-            else if (antiBoostWeight > 0.01 && actualScore < 0.25 && total > 0)
-            {
-                // 败方不得因进度补偿而净加分 (这不是扣分兜底, 只是禁止输着加分)
-                total = 0;
+                if (actualScore > 0.75)
+                {
+                    // 胜方保底: 绝对下限, 进度补偿为负也不能低于它
+                    if (total < minWinDelta) total = minWinDelta;
+                }
+                else if (actualScore < 0.25)
+                {
+                    // 败方保底: 扣分绝不少于 minLoseDelta (进度补偿也补不回这个下限)
+                    if (minLoseDelta > 0 && total > -minLoseDelta) total = -minLoseDelta;
+                }
             }
 
             return total;

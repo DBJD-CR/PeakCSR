@@ -2,14 +2,21 @@ using System;
 
 namespace PeakCSR
 {
-    // 表驱动段位定义 (取代原 EloCalculator 中 8 个方法重复手写的 if (elo >= 1800) 阶梯)
+    // 表驱动段位定义 (阈值与配色为 MCSR 风格)
+    // 小段位语义: I 最低 -> III 最高 (分数越高数字越大), 顶级段位不再细分
     public static class TierCatalog
     {
+        // 未定级段位预留: 目前只按 Elo 查表, 无法判定"还没打完定级赛",
+        // 待接入 TotalGames 判定后再启用
+        // public const string UnratedNameKey = "tier.unrated";
+        // public const string UnratedHex = "AAAAAA";
+
         public struct TierDef
         {
-            public int Floor;          // 段位下限 (tenderfoot 用 0 表示 -inf)
-            public int SubDivFloor;    // 细分 I/II/III 的基准分
-            public int SubDivSpan;     // 细分区间宽度
+            public int Floor;          // 段位下限
+            public int Div2Floor;      // Division II 起点
+            public int Div3Floor;      // Division III 起点
+            public bool NoDivision;    // 顶级段位不细分
             public int ProgFloor;      // 进度条下限
             public int ProgCeil;       // 进度条上限
             public string NameKey;     // 完整段位名 locKey
@@ -19,30 +26,31 @@ namespace PeakCSR
             public string LightHex;    // 浅色羊皮纸高对比色
         }
 
+        // 从高到低排列, GetDef 取第一个 elo >= Floor 的项
         private static readonly TierDef[] Table = new TierDef[]
         {
-            new TierDef { Floor = 1800, SubDivFloor = 1800, SubDivSpan = 300, ProgFloor = 1800, ProgCeil = 2100,
+            new TierDef { Floor = 2000, Div2Floor = 2000, Div3Floor = 2000, NoDivision = true, ProgFloor = 2000, ProgCeil = 2200,
                 NameKey = "tier.sherpa", ShortKey = "tier.short.sherpa", VanillaKey = "SHERPA",
-                DarkHex = "33E6FF", LightHex = "006B8F" },   // 夏尔巴: 璀璨青蓝 / 深邃青蓝
-            new TierDef { Floor = 1550, SubDivFloor = 1550, SubDivSpan = 250, ProgFloor = 1550, ProgCeil = 1800,
+                DarkHex = "9A30C7", LightHex = "6A1B8F" },   // 夏尔巴: 下界合金紫罗兰
+            new TierDef { Floor = 1500, Div2Floor = 1650, Div3Floor = 1800, ProgFloor = 1500, ProgCeil = 2000,
                 NameKey = "tier.alpinist", ShortKey = "tier.short.alpinist", VanillaKey = "ALPINIST",
-                DarkHex = "FFD933", LightHex = "B87700" },   // 登山家: 耀眼钻金 / 皇家暗金
-            new TierDef { Floor = 1350, SubDivFloor = 1350, SubDivSpan = 200, ProgFloor = 1350, ProgCeil = 1550,
+                DarkHex = "55FFFF", LightHex = "007A7A" },   // 登山家: 钻石青
+            new TierDef { Floor = 1200, Div2Floor = 1300, Div3Floor = 1400, ProgFloor = 1200, ProgCeil = 1500,
                 NameKey = "tier.climber", ShortKey = "tier.short.climber", VanillaKey = "CLIMBER",
-                DarkHex = "45E680", LightHex = "1E7E45" },   // 攀岩者: 翡翠绿 / 祖母深绿
-            new TierDef { Floor = 1150, SubDivFloor = 1150, SubDivSpan = 200, ProgFloor = 1150, ProgCeil = 1350,
+                DarkHex = "55FF55", LightHex = "1E7E1E" },   // 攀岩者: 绿宝石绿
+            new TierDef { Floor = 900, Div2Floor = 1000, Div3Floor = 1100, ProgFloor = 900, ProgCeil = 1200,
                 NameKey = "tier.hiker", ShortKey = "tier.short.hiker", VanillaKey = "HIKER",
-                DarkHex = "FF9E44", LightHex = "B85414" },   // 徒步者: 琥珀金橙 / 暖铜赤橙
-            new TierDef { Floor = 950, SubDivFloor = 950, SubDivSpan = 200, ProgFloor = 950, ProgCeil = 1150,
+                DarkHex = "FFAA00", LightHex = "A86A00" },   // 徒步者: 金黄
+            new TierDef { Floor = 600, Div2Floor = 700, Div3Floor = 800, ProgFloor = 600, ProgCeil = 900,
                 NameKey = "tier.scout", ShortKey = "tier.short.scout", VanillaKey = "SCOUT",
-                DarkHex = "8CC8FF", LightHex = "2E5C8A" },   // 侦察兵: 精钢冰蓝 / 钢青色
-            new TierDef { Floor = 0, SubDivFloor = 650, SubDivSpan = 300, ProgFloor = 750, ProgCeil = 950,
+                DarkHex = "FFFFFF", LightHex = "555555" },   // 侦察兵: 纯白 / 钢灰
+            new TierDef { Floor = 0, Div2Floor = 400, Div3Floor = 500, ProgFloor = 0, ProgCeil = 600,
                 NameKey = "tier.tenderfoot", ShortKey = "tier.short.tenderfoot", VanillaKey = "SCOUT",
-                DarkHex = "A6ADB8", LightHex = "5A6270" }    // 初学者: 黑煤岩灰 / 炭灰色
+                DarkHex = "AAAAAA", LightHex = "5A5A5A" }    // 初学者: 浅灰 / 深灰
         };
 
         // 本地化解析器由 Boot 层注入 (绑定 CsrLoc.T), Core 不直接依赖 UI 词典
-        private static Func<string, string> _localizer = delegate(string key) { return key; };
+        private static Func<string, string> _localizer = delegate (string key) { return key; };
 
         public static void SetLocalizer(Func<string, string> localizer)
         {
@@ -64,29 +72,32 @@ namespace PeakCSR
             return _localizer(GetDef(elo).NameKey);
         }
 
-        // 计算段位内 I / II / III 级细分 (1 为最高小段，3 为初入小段)
+        // 小段位罗马数字: I 最低, III 最高; 顶级段位返回空串
         public static string GetTierSubDivisionRoman(int elo)
         {
             TierDef def = GetDef(elo);
-            double ratio = (double)(Math.Max(def.SubDivFloor, elo) - def.SubDivFloor) / def.SubDivSpan;
-            if (ratio >= 0.666) return "I";
-            if (ratio >= 0.333) return "II";
-            return "III";
+            if (def.NoDivision) return "";
+            if (elo >= def.Div3Floor) return "III";
+            if (elo >= def.Div2Floor) return "II";
+            return "I";
         }
 
-        // 获取带 I / II / III 细分的完整段位名称
+        // 获取带小段位的完整段位名称 (无细分时只有大段位名)
         public static string GetTierName(int elo)
         {
-            return GetTierBaseName(elo) + " " + GetTierSubDivisionRoman(elo);
+            string sub = GetTierSubDivisionRoman(elo);
+            return string.IsNullOrEmpty(sub) ? GetTierBaseName(elo) : GetTierBaseName(elo) + " " + sub;
         }
 
         // 获取简短段位+小段位名称，用于天梯列表紧凑展示
         public static string GetTierShortLabel(int elo)
         {
-            return _localizer(GetDef(elo).ShortKey) + " " + GetTierSubDivisionRoman(elo);
+            string sub = GetTierSubDivisionRoman(elo);
+            string baseName = _localizer(GetDef(elo).ShortKey);
+            return string.IsNullOrEmpty(sub) ? baseName : baseName + " " + sub;
         }
 
-        // 获取当前小段位内部进度 (0.0 ~ 1.0)，用于赛后动画进度条
+        // 获取当前段位内部进度 (0.0 ~ 1.0)，用于赛后动画进度条
         public static float GetTierProgress01(int elo, out int tierFloor, out int tierCeil)
         {
             TierDef def = GetDef(elo);
