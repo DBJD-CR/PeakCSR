@@ -29,7 +29,7 @@ namespace PeakCSR
             if (PcsrInternalAction.IsActive) return true;
 
             // 非 PCSR 房: 原版功能, 一律不动
-            if (!RoomMagicCodec.IsCsrMagicMs(race.AutoEndMs)) return true;
+            if (!RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs)) return true;
 
             // PCSR 排位房: 玩家无权移除任何人, 也不看房间处于什么状态
             return false;
@@ -95,7 +95,7 @@ namespace PeakCSR
                 if (race == null) return true;
 
                 // 只处理 PCSR 排位房
-                isPcsrRace = RoomMagicCodec.IsCsrMagicMs(race.AutoEndMs);
+                isPcsrRace = RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs);
                 if (!isPcsrRace) return true;
 
                 bool ban = __2;
@@ -242,7 +242,7 @@ namespace PeakCSR
                 if (race == null) return;
 
                 // 只关心 PCSR 排位房
-                if (!RoomMagicCodec.IsCsrMagicMs(race.AutoEndMs)) return;
+                if (!RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs)) return;
 
                 bool isBan = __0 == "ban";
                 PcsrLog.LogWarning("[PeakCSR] 本机被移出了 PCSR 对局: 方式=" + (isBan ? "拉黑" : "移出")

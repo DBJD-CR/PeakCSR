@@ -23,6 +23,9 @@ namespace PeakCSR
             MatchSession s = mc != null ? mc.CurrentSession : null;
             if (s != null) return IsSessionRevealed(s);
 
+            // 会话缺失不等于"可以看地图"
+            if (mc != null && mc.IsWithinQueueIntentWindow) return false;
+
             // 会话缺失: 用房级状态兜底
             return IsRaceRevealed();
         }
@@ -65,7 +68,7 @@ namespace PeakCSR
 
                 RankedPeak.Services.RaceInfo race = PcsrLiveRaceGate.CurrentRace;
                 if (race == null) return true;
-                if (!RoomMagicCodec.IsCsrMagicMs(race.AutoEndMs)) return true;
+                if (!RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs)) return true;
 
                 // 房级状态与 RANKED 一致: 只有 finished 才算本局打完
                 return string.Equals(race.Status, "finished", System.StringComparison.Ordinal);

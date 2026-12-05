@@ -22,7 +22,8 @@ namespace PeakCSR
             for (int i = 0; i < entries.Count; i++)
             {
                 RaceLobbyEntry entry = entries[i];
-                if (entry != null && RoomMagicCodec.IsCsrMagicMs(entry.AutoEndMs))
+                // 只给本版本写入的 PCSR 房打标签, 避免把原版房误标成排位房
+                if (entry != null && RoomMagicCodec.IsCurrentCsrMagicMs(entry.AutoEndMs))
                 {
                     if (!string.IsNullOrEmpty(entry.HostName) && !entry.HostName.StartsWith("[PCSR 1v1] ", StringComparison.Ordinal))
                     {
@@ -53,7 +54,7 @@ namespace PeakCSR
 
                 RaceLobbyEntry entry = _rowEntry.GetValue(row) as RaceLobbyEntry;
                 if (entry == null) return;
-                if (!RoomMagicCodec.IsCsrMagicMs(entry.AutoEndMs)) return;
+                if (!RoomMagicCodec.IsCurrentCsrMagicMs(entry.AutoEndMs)) return;
 
                 PcsrRuleFormat format;
                 int ascent;

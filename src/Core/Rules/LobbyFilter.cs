@@ -14,7 +14,7 @@ namespace PeakCSR
         {
             if (e == null) return false;
             if (CustomRuleGuard.IsDirtyLobbyEntry(e)) return false;
-            return e.MaxPlayers == 2 && e.Players == 1 && !e.ReviveDead && !e.GhostsVisible && e.SecretSeed;
+            return e.MaxPlayers == 2 && e.Players == 1 && !e.ReviveDead && e.SecretSeed;
         }
 
         // 排队主轮询的房间匹配判定
@@ -29,21 +29,29 @@ namespace PeakCSR
             // 掉线残留的公开房正是靠这一条挡在门外
             if (item.Status != "lobby") return false;
             if (item.MaxPlayers != 2 || item.Players != 1) return false;
-            if (item.ReviveDead || item.GhostsVisible || !item.SecretSeed) return false;
+            // ghostsVisible 不参与判定: PCSR 房建房时恒为 true, 参赛者侧的防透视
+            // 由 SpectatorVisibilityPatch 本地压制, 与房级开关无关
+            if (item.ReviveDead || !item.SecretSeed) return false;
             if (string.IsNullOrEmpty(item.InviteCode)) return false;
             // 带自定义规则的房间不进匹配池: 魔数合法不代表规则合法
             if (CustomRuleGuard.IsDirtyLobbyEntry(item)) return false;
+            // 旧基址房 (老客户端建) 与原生实时竞速房无法区分, 一律不进匹配池
+            if (RoomMagicCodec.IsLegacyCsrMagicMs(item.AutoEndMs)) return false;
             if (!string.IsNullOrEmpty(lastOwnedRaceCode)
                 && string.Equals(item.InviteCode, lastOwnedRaceCode, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
 
-            // 精确匹配必须 rated 也一致
-            if (item.AutoEndMs == RoomMagicCodec.GetMagicAutoEndMs(wantFormat, wantAscent, wantRated)) return true;
+            // 精确匹配必须 rated 也一致 (严格版: 只认新基址 + 结构自洽)
+            if (RoomMagicCodec.IsCurrentCsrMagicMs(item.AutoEndMs)
+                && item.AutoEndMs == RoomMagicCodec.GetMagicAutoEndMs(wantFormat, wantAscent, wantRated))
+            {
+                return true;
+            }
 
-            // 是 PCSR 房但不是我们要的那一池 (含赛制/难度/计分任一不符): 一律不匹配
-            if (RoomMagicCodec.IsCsrMagicMs(item.AutoEndMs)) return false;
+            // 是本版本的 PCSR 房但不是我们要的那一池 (含赛制/难度/计分任一不符): 一律不匹配
+            if (RoomMagicCodec.IsCurrentCsrMagicMs(item.AutoEndMs)) return false;
 
             // 无魔数房的兜底
             if (wantRated) return false;
@@ -71,13 +79,14 @@ namespace PeakCSR
                 RaceLobbyEntry e = entries[i];
                 if (e == null) continue;
                 if (string.Equals(e.InviteCode, myRoomCode, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!RoomMagicCodec.IsCsrMagicMs(e.AutoEndMs)) continue;
+                if (!RoomMagicCodec.IsCurrentCsrMagicMs(e.AutoEndMs)) continue;
                 // 收敛也只在同一 rated 池内进行
                 if (e.AutoEndMs != wantMagic) continue;
                 if (!e.Compatible) continue;
                 if (e.Status != "lobby" || e.IsFull) continue;
                 if (e.MaxPlayers != 2 || e.Players != 1) continue;
-                if (e.ReviveDead || e.GhostsVisible || !e.SecretSeed) continue;
+                // 同 MatchesQueue: 收敛目标也不能用 ghostsVisible 筛选
+                if (e.ReviveDead || !e.SecretSeed) continue;
                 // 收敛目标同样必须是原版规则, 否则等于主动搬进脏房
                 if (CustomRuleGuard.IsDirtyLobbyEntry(e)) continue;
 

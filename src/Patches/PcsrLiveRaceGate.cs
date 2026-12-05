@@ -26,13 +26,13 @@ namespace PeakCSR
             }
         }
 
-        // 房间是不是 PCSR 房: AutoEndMs 编了赛制魔数
+        // 房间是不是本版本的 PCSR 房: AutoEndMs 编了赛制魔数
         public static bool IsPcsrRoom()
         {
             try
             {
                 RaceInfo race = CurrentRace;
-                return race != null && RoomMagicCodec.IsCsrMagicMs(race.AutoEndMs);
+                return race != null && RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs);
             }
             catch
             {

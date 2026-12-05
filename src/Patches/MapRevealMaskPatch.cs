@@ -329,7 +329,7 @@ namespace PeakCSR
             try
             {
                 if (entry == null || string.IsNullOrEmpty(__result)) return;
-                if (!RoomMagicCodec.IsCsrMagicMs(entry.AutoEndMs)) return;
+                if (!RoomMagicCodec.IsCurrentCsrMagicMs(entry.AutoEndMs)) return;
                 if (!IsRated(entry.AutoEndMs)) return;
 
                 string masked = __result;
