@@ -8,6 +8,7 @@ import { matchFeed } from "./domains/match/view.js";
 import { searchPanel, searchResults } from "./domains/player/search.js";
 import { historyCard, modeGrid, profileCells, profileHero } from "./domains/player/profile.js";
 import { mountEloChart } from "./domains/player/chart.js";
+import { presenceCard, presenceTrend, mountPresenceChart } from "./domains/presence/view.js";
 
 const app = document.getElementById("app");
 const tabs = document.getElementById("tabs");
@@ -61,15 +62,17 @@ async function renderHome() {
   const version = beginPage("home", "总览");
   loadingPage();
   try {
-    const [stats, recent, leaders] = await Promise.all([
+    // presence 失败不能拖垮首页: 单独吞掉, 用空聚合兜底
+    const [stats, recent, leaders, presence] = await Promise.all([
       api("/stats"),
       api("/matches/recent?limit=5"),
-      api("/leaderboard?limit=3&offset=0")
+      api("/leaderboard?limit=3&offset=0"),
+      api("/presence/summary").catch(() => ({ online: 0, waiting: 0, active: 0, empty: true, byFormat: [], ascents: [] }))
     ]);
     if (isStale(version)) return;
     const matches = Array.isArray(recent.matches) ? recent.matches : [];
     const entries = Array.isArray(leaders.entries) ? leaders.entries : [];
-    app.innerHTML = `${hero(stats, entries[0])}${statsGrid(stats)}
+    app.innerHTML = `${hero(stats, entries[0])}${presenceCard(presence)}${statsGrid(stats)}
       <div class="home-grid">
         <section class="home-feed notice-sheet enter" aria-labelledby="recent-title">
           <div class="sheet-head"><div class="section-heading section-compact"><div><div class="eyebrow">LATEST FIELD REPORTS</div><h2 id="recent-title">山脚下的最新战报</h2></div><a class="text-link" href="#/matches">全部对局 ${icon("arrow")}</a></div></div>
@@ -204,6 +207,25 @@ async function renderProfile(steamId) {
   } catch (error) { if (!isStale(version)) showError(error); }
 }
 
+async function renderPresence() {
+  const version = beginPage("presence", "实时在线");
+  loadingPage(4);
+  try {
+    const [summary, trend] = await Promise.all([
+      api("/presence/summary"),
+      api("/presence/trend?hours=24").catch(() => ({ hours: 24, points: [] }))
+    ]);
+    if (isStale(version)) return;
+    const points = Array.isArray(trend.points) ? trend.points : [];
+    app.innerHTML = `<div class="page-masthead enter"><div><div class="eyebrow">LIVE PRESENCE</div><h1>实时在线</h1><p>当前有多少攀登者正在 PeakCSR 里排队或对战，以及他们的天阶分布。</p></div><div class="page-total"><strong>${integer(summary.online)}</strong><span>人在线</span></div></div>
+      ${presenceCard(summary)}
+      ${presenceTrend(trend)}`;
+    if (points.length) cleanup = mountPresenceChart(document.getElementById("presence-chart"), points);
+    footStats.textContent = `在线 ${integer(summary.online)} · 匹配中 ${integer(summary.waiting)} · 激战中 ${integer(summary.active)}`;
+    setRefreshed(summary.refreshedAt);
+  } catch (error) { if (!isStale(version)) showError(error); }
+}
+
 function notFound() {
   beginPage("", "页面不存在");
   app.innerHTML = `<div class="page-masthead"><div><div class="eyebrow">OFF THE TRAIL</div><h1>走到了地图外</h1><p>这条山路不存在，回到大本营重新出发吧。</p></div></div><a class="button button-primary" href="#/">返回总览 ${icon("arrow")}</a>`;
@@ -215,6 +237,7 @@ function route() {
   if (parts[0] === "leaderboard" && parts.length === 1) return renderLeaderboard();
   if (parts[0] === "matches" && parts.length === 1) return renderMatches();
   if (parts[0] === "players" && parts.length === 1) return renderPlayers();
+  if (parts[0] === "presence" && parts.length === 1) return renderPresence();
   if (parts[0] === "player" && parts[1] && parts.length === 2) return renderProfile(parts[1]);
   notFound();
 }

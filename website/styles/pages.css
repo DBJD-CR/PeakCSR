@@ -143,6 +143,49 @@
 .chart-change { font-family: var(--font-mono); font-size: 14px; font-weight: 800; }
 .chart-change.up { color: var(--live); }
 .chart-change.down { color: var(--loss); }
+/* ===== 实时在线 ===== */
+.presence-sheet { margin-top: 28px; }
+.presence-refresh { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.presence-refresh small { color: var(--text-tertiary); font-size: 11px; }
+.presence-state { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 12px; letter-spacing: .4px; }
+.presence-state.is-live { color: var(--live); }
+.presence-state.is-idle { color: var(--text-tertiary); }
+.presence-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 3px rgba(74,222,128,.16); }
+.presence-state.is-idle .presence-dot { box-shadow: none; opacity: .55; }
+
+.presence-total { display: flex; align-items: baseline; gap: 10px; padding: 18px 24px 6px; flex-wrap: wrap; }
+.presence-number { font-family: var(--font-mono); font-size: 46px; line-height: 1; color: var(--ink); font-variant-numeric: tabular-nums; }
+.presence-unit { font-family: var(--font-hand); font-size: 17px; color: var(--text-secondary); }
+.presence-split { margin-left: auto; color: var(--text-tertiary); font-family: var(--font-mono); font-size: 12px; }
+
+.presence-formats { display: grid; gap: 8px; padding: 12px 24px 4px; margin: 0; list-style: none; }
+.presence-format { display: grid; grid-template-columns: 96px 1fr 132px; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px dashed var(--rule); }
+.presence-format:first-child { border-top: 0; }
+.presence-format.is-empty { opacity: .58; }
+.presence-format-name { font-size: 13px; color: var(--text-secondary); }
+.presence-format-count { font-size: 12px; color: var(--text-tertiary); }
+.presence-format-count strong { font-family: var(--font-mono); font-size: 17px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.presence-format-count small { margin-left: 6px; color: var(--text-tertiary); }
+.presence-format-bar { height: 6px; border-radius: 999px; background: var(--inset); overflow: hidden; }
+.presence-format-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--band), var(--band-hi)); }
+
+.presence-ascent-head { display: flex; justify-content: space-between; align-items: baseline; padding: 14px 24px 6px; border-top: 1px dashed var(--rule); color: var(--text-secondary); font-family: var(--font-hand); font-size: 15px; }
+.presence-ascent-head small { color: var(--text-tertiary); font-family: var(--font-body); font-size: 11px; }
+.presence-ascents { display: grid; gap: 2px; padding: 0 24px 20px; margin: 0; list-style: none; max-height: 260px; overflow-y: auto; }
+.presence-ascent { display: grid; grid-template-columns: 92px 1fr auto; align-items: baseline; gap: 10px; padding: 5px 0; font-size: 12px; }
+.presence-ascent.is-empty { color: var(--text-tertiary); display: block; padding: 10px 0; }
+.presence-ascent-format { color: var(--text-tertiary); }
+.presence-ascent-name { color: var(--ink); font-family: var(--font-hand); font-size: 14px; }
+.presence-ascent-count { color: var(--text-secondary); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.presence-ascent-count small { color: var(--text-tertiary); }
+
+.presence-trend { margin-top: 28px; }
+.presence-trend-peak { display: flex; flex-direction: column; align-items: flex-end; }
+.presence-trend-peak span { color: var(--text-tertiary); font-size: 11px; }
+.presence-trend-peak strong { font-family: var(--font-mono); font-size: 22px; color: var(--live); font-variant-numeric: tabular-nums; }
+.presence-trend-empty { padding: 20px 24px 26px; color: var(--text-tertiary); font-size: 13px; }
+.presence-chart { height: 240px; }
+
 .chart-wrap { position: relative; height: 258px; margin-top: 20px; }
 .chart-wrap canvas { width: 100%; height: 100%; cursor: crosshair; touch-action: pan-y; }
 .chart-tooltip { position: absolute; z-index: 2; width: 186px; padding: 7px 10px; border: 1px solid rgba(255,154,69,.35); border-radius: var(--radius-xs); background: var(--inset-hi); color: var(--ink); box-shadow: var(--shadow-soft); font-family: var(--font-mono); font-size: 10px; line-height: 1.5; pointer-events: none; white-space: nowrap; }
