@@ -11,6 +11,8 @@ namespace PeakCSR
         VoteYes,
         VoteNo,
         RerollRoom,
+        // 换图四段握手第 3 步: 加入方确认"我已就绪, 房主可以建房了"
+        RerollReady,
         Void,
         Forfeit,
         // 我方登顶完赛宣告, 携带真实完赛用时。
@@ -133,6 +135,12 @@ namespace PeakCSR
             return PacketPrefix + "REROLL_ROOM|" + roomCode + "|" + seed + "|" + levelIndex + "|" + route;
         }
 
+        // 加入方就绪确认: 房主见到它才建新房
+        public static string EncodeRerollReady()
+        {
+            return PacketPrefix + "REROLL_READY";
+        }
+
         // 登顶宣告: 只带用时, 不带名次 (名次由双方用时比较得出, 不信任单方自述)
         public static string EncodePeak(long elapsedMs)
         {
@@ -196,6 +204,11 @@ namespace PeakCSR
                 packet.Seed = ParseInt(parts[2]);
                 packet.LevelIndex = ParseInt(parts[3]);
                 packet.Route = ParseInt(parts[4]);
+                return true;
+            }
+            if (cmd == "REROLL_READY")
+            {
+                packet.Kind = PcsrPacketKind.RerollReady;
                 return true;
             }
             if (cmd == "REROLL_ROOM" && parts.Length >= 6)

@@ -108,6 +108,9 @@ namespace PeakCSR
         public int HandshakeSendCount;
         public int HandshakeSendOkCount;
 
+        // 收包链路未就绪的诊断只打一次
+        public bool SilentChannelDiagLogged;
+
         // ===== 被移出对手冷却 =====
         // 服务端移除玩家后短期内仍返回残留快照, 同一个人会被重新登记成"新对手",
         // 宽限期随之重新起算, 于是出现 踢 -> 重进 -> 再踢 的死循环。
@@ -234,6 +237,26 @@ namespace PeakCSR
         // 那个瞬间绝不能把"不在 Level_* 场景"当成"已离开地图", 否则开局第一帧就误作废。
         public bool EnteredMatchSceneOnce;
         public float EnteredMatchSceneAt = -1f;
+        // 进图时本地场景的实际名字 (Level_*)
+        public string EnteredMatchSceneName = "";
+
+        // ===== 地图一致性 =====
+        // 双方必须跑同一张图才有可比性。以下任一不成立就说明本机根本没有加载本局的图:
+        //   1) 进了图, 且场景名属于本局 (Level_* 与地图身份对得上)
+        //   2) 场景里的进度点表与本局路线区间解析得出来
+        // 只在"地图确实不一致"时才置位, 不做任何猜测
+        public bool MapIdentityMismatch;
+        public string MapIdentityMismatchReason = "";
+
+        // 标记"本机加载的图与房间不一致", 只记录第一次
+        public void FlagMapIdentityMismatch(string reason)
+        {
+            if (MapIdentityMismatch) return;
+            MapIdentityMismatch = true;
+            MapIdentityMismatchReason = reason ?? "";
+            PcsrLog.LogWarning("[PeakCSR] 本局地图身份不一致: " + MapIdentityMismatchReason
+                + " (房间=" + InviteCode + " seed=" + Seed + " level=" + LevelIndex + ")");
+        }
 
         // ===== 作废 / 断线 =====
         public bool MatchVoided;
@@ -308,6 +331,17 @@ namespace PeakCSR
         // 主动清理迟到房间时置位
         public bool SuppressRaceClosedTeardown;
 
+        // ===== 服务端提前收尾 =====
+        public bool RaceRetiredByServer;
+        public float RaceRetiredAt = -1f;
+        // 该播报每局只推一次
+        public bool RaceRetiredAnnounced;
+        // 退房/换房后的一段时间内, RaceUpdated(null) 属于预期内的关闭
+        public float SuppressRaceClosedUntil = -1f;
+        public const float SuppressRaceClosedWindowSeconds = 5f;
+        // 排队/建房意图窗口: 会话对象可能在中途被销毁, 地图遮蔽闸门靠它兜底
+        public const float QueueIntentHideSeconds = 30f;
+
         // ===== 赛中 30s 投票换图 =====
         public bool MyRerollVoteActive;
         public bool OppRerollVoteActive;
@@ -315,14 +349,85 @@ namespace PeakCSR
         public int ProposedSeed;
         public int ProposedLevelIndex;
         public int ProposedRoute;
-        // 换图三步握手: 房主建好新房后把新房号下发给加入方
+        // 换图四段握手: 房主建好新房后把新房号下发给加入方
+        // 房主侧同样写入 (作为"目标房号"标记), 连接延迟闸门与迁移判定都靠它比对
         public string PendingRerollJoinCode = "";
         public int PendingRerollSeed;
         public int PendingRerollLevel;
         public int PendingRerollRoute;
         public float PendingRerollJoinDeadline;
-        // 换图新房加入失败的重试次数 (超过上限就回搜索队列)
+        // 换图新房加入失败的重试次数 (超过上限就回原房重开)
         public int RerollJoinAttempts;
+
+        // 迁移期硬闸门 (墙钟毫秒意义上的"截止时刻")
+        //
+        // 由一个只增不减的时间戳守着, 快照回调无权提前解除它
+        public float RerollMigratingUntil = -1f;
+        // 地图身份最近一次变化的时刻, 用于推迟赛段区间登记
+        public float MapIdentityChangedAt = -1f;
+        // 房主等待加入方 REROLL_READY 的截止时刻 (超时则放弃等待直接建房, 兼容旧客户端)
+        public float RerollHostWaitUntil = -1f;
+        // 收到对手就绪确认的时刻
+        public float RerollPeerReadyAt = -1f;
+        // 新房号重发窗口
+        public string PendingRerollRoomCode = "";
+        public float RerollRoomResendAt = -1f;
+        public float RerollRoomResendUntil = -1f;
+        public int RerollRoomResendCount;
+
+        // 房主等就绪确认的上限
+        public const float RerollReadyWaitSeconds = 1.2f;
+        // 迁移窗口上限
+        public const float RerollMigrationSeconds = 8f;
+        // 新房号重发节奏与时长 (旧 socket 会在切房时被 RANKED 强制断开, 必须抢在这个窗口内送达)
+        public const float RerollRoomResendIntervalSeconds = 0.4f;
+        public const float RerollRoomResendWindowSeconds = 2.4f;
+        public const int RerollRoomMaxResends = 6;
+
+        // 是否正处在迁移窗口内 (期间禁止心跳判定与掉线结算)
+        public bool RerollMigrating
+        {
+            get { return RerollMigratingUntil > 0f && Now() < RerollMigratingUntil; }
+        }
+
+        // 决定换图的那一刻先把旧地图参数留底: 迁移失败时原局要能原样继续
+        public int RerollBackupSeed = -1;
+        public int RerollBackupLevel = -1;
+        public int RerollBackupRoute;
+        // 换图前的房号: 判断"旧房是否还在"必须用房号比对, 不能只看 CurrentRace 是否为空
+        public string RerollBackupRoom = "";
+
+        // 标记迁移开始: 时间戳只延长不缩短, 避免多条入口互相覆盖
+        public void BeginRerollMigration()
+        {
+            SwitchingRerollRoom = true;
+            RerollBackupSeed = Seed;
+            RerollBackupLevel = LevelIndex;
+            RerollBackupRoute = Route;
+            RerollBackupRoom = InviteCode ?? "";
+            float until = Now() + RerollMigrationSeconds;
+            if (until > RerollMigratingUntil) RerollMigratingUntil = until;
+        }
+
+        // 迁移失败: 把地图参数与进度基准还原成换图前的样子
+        public void RollbackRerollMap()
+        {
+            if (RerollBackupSeed >= 0 && RerollBackupLevel >= 0)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 撤销换图参数, 恢复为原对局地图 #"
+                    + MapRevealGate.Mask(RerollBackupLevel.ToString()) + "。");
+                Seed = RerollBackupSeed;
+                LevelIndex = RerollBackupLevel;
+                Route = RerollBackupRoute;
+            }
+            RerollBackupSeed = -1;
+            RerollBackupLevel = -1;
+            RerollBackupRoute = 0;
+            // 进度/分段/登顶状态按"重新开始统计当前这局"处理
+            ResetForNewRace();
+            Splits.Clear();
+            Splits.SetRoute(-1, -1);
+        }
 
         // ===== 作废延迟退房 =====
         public float RetireLobbyAt = -1f;
@@ -396,6 +501,9 @@ namespace PeakCSR
         // 换图投票解锁门槛: 双方都已进图且开赛满 60 秒
         public const float RerollVoteMinElapsedSeconds = 60f;
 
+        // 地图身份变化后等多久才允许登记赛段区间 (留出读图/切场景时间)
+        public const float MapReloadSettleSeconds = 20f;
+
         public bool CanInitiateReroll
         {
             get
@@ -463,6 +571,8 @@ namespace PeakCSR
             NextPingSendAt = 0f;
             HandshakeSendCount = 0;
             HandshakeSendOkCount = 0;
+            // 诊断限流标记同样按对手隔离, 否则第二个对手的链路故障会被吞掉
+            SilentChannelDiagLogged = false;
             // 换人后协议版本必须重新协商, 否则新对手会继承上一任的版本判定
             // 用 -1 表示"未知"
             OpponentProtocolVersion = PcsrProtocol.UnknownProtocolVersion;
@@ -547,6 +657,10 @@ namespace PeakCSR
         // 换图/重开一局时的运行态重置 (单局对象复用但地图换了, 进度基准必须重新起算)
         public void ResetForNewRace()
         {
+            // 保留迁移闸门: 本函数在迁移刚发起时就会被调用, 清掉会让 8 秒保护窗立刻失效
+            float migratingUntil = RerollMigratingUntil;
+            bool switching = SwitchingRerollRoom;
+
             MyBestProgress = 0f;
             OppBestProgress = 0f;
             SelfProgress = 0f;
@@ -585,12 +699,37 @@ namespace PeakCSR
             StartAttemptAt = -1f;
             StartAttempts = 0;
             SweepProgressState();
+
+            // 还原迁移闸门
+            RerollMigratingUntil = migratingUntil;
+            SwitchingRerollRoom = switching;
         }
 
         // 进度基准只在这里 (换局) 与开新会话时重置, 不做静态直调, 避免跨会话串味
         private static void SweepProgressState()
         {
             ProgressMonotonicState.Reset();
+        }
+
+        // 迁移落地判定: 只有快照房号与本次换图的目标房号一致时, 才允许解除迁移拦截
+        private void EndRerollMigrationIfLanded(RaceInfo race)
+        {
+            if (!SwitchingRerollRoom) return;
+            if (race == null || string.IsNullOrEmpty(race.InviteCode)) return;
+
+            // 房主侧一律交给 RerollVoteManager.FinishResend 收尾
+            if (_gw.IsHost) return;
+            if (string.IsNullOrEmpty(PendingRerollJoinCode)) return;
+            if (!string.Equals(race.InviteCode, PendingRerollJoinCode, StringComparison.OrdinalIgnoreCase)) return;
+
+            SwitchingRerollRoom = false;
+            RerollMigratingUntil = -1f;
+            PendingRerollJoinCode = "";
+            PendingRerollJoinDeadline = -1f;
+            RerollHostWaitUntil = -1f;
+            RerollPeerReadyAt = -1f;
+            RerollJoinAttempts = 0;
+            PcsrLog.LogInfo("[PeakCSR] 换图迁移已落地 [" + race.InviteCode + "]，解除换房期拦截。");
         }
 
         // 当前这次 join 是不是恢复到"我自己刚才那局" (换图/重试/观察窗恢复都会走到这里)
@@ -611,13 +750,22 @@ namespace PeakCSR
         {
             if (race == null) return;
 
-            // 换房/重进期的旧房快照整体丢弃
-            if (SwitchingRerollRoom
-                && !string.IsNullOrEmpty(InviteCode)
-                && !string.IsNullOrEmpty(race.InviteCode)
-                && !string.Equals(race.InviteCode, InviteCode, StringComparison.OrdinalIgnoreCase))
+            // 迁移期只接受"本次换图的目标房间"快照, 其余一律丢弃
+            if (SwitchingRerollRoom)
             {
-                return;
+                string target = !string.IsNullOrEmpty(PendingRerollJoinCode)
+                    ? PendingRerollJoinCode
+                    : PendingRerollRoomCode;
+                bool isTarget = !string.IsNullOrEmpty(target)
+                    && !string.IsNullOrEmpty(race.InviteCode)
+                    && string.Equals(race.InviteCode, target, StringComparison.OrdinalIgnoreCase);
+                if (!isTarget) return;
+            }
+
+            // 地图身份变了就记一笔时刻
+            if (race.LevelIndex != LevelIndex || race.Seed != Seed)
+            {
+                MapIdentityChangedAt = Now();
             }
 
             if (race.InviteCode != null) InviteCode = race.InviteCode;
@@ -765,7 +913,7 @@ namespace PeakCSR
 
             if (race.Status == "loading" && State != CsMatchState.Finished)
             {
-                SwitchingRerollRoom = false;
+                EndRerollMigrationIfLanded(race);
                 // 每次进入加载阶段都重新计时
                 if (State != CsMatchState.LoadingLevel) LoadingSince = -1f;
                 State = CsMatchState.LoadingLevel;
@@ -773,7 +921,7 @@ namespace PeakCSR
             }
             else if (race.Status == "countdown" && State != CsMatchState.Finished)
             {
-                SwitchingRerollRoom = false;
+                EndRerollMigrationIfLanded(race);
                 State = CsMatchState.Countdown;
                 long ms = _gw.MsUntilStart.HasValue ? _gw.MsUntilStart.Value : 0;
                 if (ms > 0)
@@ -795,7 +943,7 @@ namespace PeakCSR
             }
             else if (race.Status == "running" && State != CsMatchState.Finished)
             {
-                SwitchingRerollRoom = false;
+                EndRerollMigrationIfLanded(race);
                 State = CsMatchState.Running;
                 if (MatchStartTime < 0f) MatchStartTime = Now();
 
@@ -829,7 +977,9 @@ namespace PeakCSR
                 }
             }
 
+            // 迁移期冻结胜负判定
             if (!SwitchingRerollRoom
+                && !RerollMigrating
                 && (State == CsMatchState.Running || State == CsMatchState.Countdown || State == CsMatchState.LoadingLevel || race.Status == "finished")
                 && State != CsMatchState.Finished
                 && _settlement != null)
@@ -842,6 +992,37 @@ namespace PeakCSR
 
         // ===== 对局状态广播 (每局每条只推一次) =====
 
+        // 计时器篡改的容差窗口
+        //
+        // MatchStartTime 取的是 Time.realtimeSinceStartup (墙钟, 不受 timeScale 影响),
+        // 且 RaceService 开赛时会调 ResyncStart 把计时起点对齐到同一时刻,
+        // 所以 (当前墙钟 - MatchStartTime) 是本机真实经过的时间, 可信度高于 RaceTimer
+        private const long TimerTamperToleranceMs = 10000L;
+
+        // 本机从开赛到现在实际经过的墙钟毫秒; 尚未开赛返回 0
+        public long WallClockElapsedMs()
+        {
+            if (MatchStartTime < 0f) return 0L;
+            long ms = (long)((Time.realtimeSinceStartup - MatchStartTime) * 1000f);
+            return ms > 0L ? ms : 0L;
+        }
+
+        // 用时下限校正: 明显短于墙钟经过时间的用时一律抬到墙钟值
+        //
+        // 统一出口, 因为完赛用时有三条写入路径 (stats.won 信号 / 终点篝火 / RANKED 权威记录),
+        // 每条各自读计时器, 只在其中一处校验会被绕过。all 三条都走这里
+        public long SanitizePeakMs(long elapsedMs)
+        {
+            if (elapsedMs <= 0) return elapsedMs;
+            long wallMs = WallClockElapsedMs();
+            if (wallMs <= 0) return elapsedMs;
+            if (elapsedMs + TimerTamperToleranceMs >= wallMs) return elapsedMs;
+
+            PcsrLog.LogWarning("[PeakCSR] 完赛用时 " + elapsedMs + "ms 明显短于墙钟经过的 "
+                + wallMs + "ms，判定计时器被篡改，改用墙钟值。");
+            return wallMs;
+        }
+
         // 我方登顶: 记录用时并广播 PEAK 包给对手
         public void AnnounceSelfPeak(long elapsedMs)
         {
@@ -851,6 +1032,10 @@ namespace PeakCSR
                 PcsrLog.LogWarning("[PeakCSR] 忽略非正的我方完赛用时 (" + elapsedMs + "ms)，不广播 PEAK。");
                 return;
             }
+
+            // 墙钟下限校验: 命中说明计时器被重置或被外部改写, 不让篡改换来减时
+            elapsedMs = SanitizePeakMs(elapsedMs);
+
             if (SelfPeakMs <= 0) SelfPeakMs = elapsedMs;
             if (!SelfPeakAnnounced)
             {
@@ -988,6 +1173,9 @@ namespace PeakCSR
                 // 路线区间登记: 段收集与导出都要按本局路线裁剪
                 EnsureRouteSpanRegistered();
 
+                // 地图一致性兜底
+                TryDetectMapMismatchByPoints();
+
                 // 对手: Flags >> 4 = maxProgressPointReached (钳到 0~15), 是 0-based 索引。
                 // 用进度值解 "索引 0 + 进度 0" 的歧义; 跳帧的段用帧时间回填并标 Estimated。
                 if (opp != null && !string.IsNullOrEmpty(opp.SteamId))
@@ -1032,12 +1220,58 @@ namespace PeakCSR
             }
         }
 
+        // 用进度点表反查"本机是否加载了本局的图"
+        private bool _mapPointProbeDone;
+        private void TryDetectMapMismatchByPoints()
+        {
+            if (MapIdentityMismatch) return;
+            if (_mapPointProbeDone) return;
+            if (State != CsMatchState.Running && State != CsMatchState.Countdown) return;
+            // 还没进过图时场景里的进度点可能仍属于上一张图, 不能作为判据
+            if (!EnteredMatchSceneOnce) return;
+            IRankedPeakGateway gw = _gw;
+            if (gw == null) return;
+
+            _mapPointProbeDone = true;
+            try
+            {
+                ProgressPointInfo[] pts = gw.GetProgressPoints();
+                if (pts == null || pts.Length < 2) return;
+
+                int start;
+                int end;
+                if (gw.TryResolveRouteSpanFor(Route, out start, out end)) return;
+
+                // 单群系路线 (Route >= 1) 解析不出来 = 这张图里没有本局的群系
+                // 全山 (Route 0) 对任何图都成立, 不做判定, 交给场景名校验
+                if (Route <= 0) return;
+
+                FlagMapIdentityMismatch("进度点表不含路线 " + Route + " 的群系 (进度点数=" + pts.Length + ")");
+            }
+            catch
+            {
+            }
+        }
+
+        // 本局是否属于"地图不一致"状态: 结算侧必须在任何计分之前调用
+        public bool IsMapIdentityBroken()
+        {
+            if (MapIdentityMismatch) return true;
+            TryDetectMapMismatchByPoints();
+            return MapIdentityMismatch;
+        }
+
         // 把本局路线的进度点区间登记进 SplitTracker (每张地图只需一次)
+        //
+        // 迁移期不登记, 等真正进图(场景切换完成)再登记
         public void EnsureRouteSpanRegistered()
         {
             bool sameMap = Splits.RouteStartIndex >= 0
                 && _routeSpanSeed == Seed && _routeSpanLevel == LevelIndex;
             if (sameMap) return;
+            if (SwitchingRerollRoom || RerollMigrating) return;
+            // 地图身份刚变过: 场景里的进度点很可能还是上一张图的, 等加载完再登记
+            if (MapIdentityChangedAt > 0f && Now() - MapIdentityChangedAt < MapReloadSettleSeconds) return;
             IRankedPeakGateway gw = _gw;
             if (gw == null) return;
             int start;
@@ -1064,8 +1298,9 @@ namespace PeakCSR
                 BiomeSegment last = segs[segs.Count - 1];
                 int preBoundary = segs.Count >= 2 ? segs[segs.Count - 2].LastPointIdx : -1;
                 Splits.SetFinalBoundary(last.LastPointIdx, preBoundary, last.Key);
+                // 段名就是群系名, 结算前同样打码
                 PcsrLog.LogInfo("[PeakCSR] 终段边界: idx=" + last.LastPointIdx
-                    + " key=" + last.Key + " 前段边界=" + preBoundary);
+                    + " key=" + MapRevealGate.Mask(last.Key) + " 前段边界=" + preBoundary);
             }
             catch (Exception ex)
             {
@@ -1087,11 +1322,13 @@ namespace PeakCSR
                     return;
                 }
 
+                // 标题即群系名, 逐项过闸门: 点数与序号保留, 名字在结算前打成占位符
                 System.Text.StringBuilder titles = new System.Text.StringBuilder();
                 for (int i = 0; i < pts.Length; i++)
                 {
                     if (i > 0) titles.Append(',');
-                    titles.Append(i).Append('=').Append(BiomeSegmenter.NormalizeTitle(pts[i].Title));
+                    titles.Append(i).Append('=').Append(
+                        MapRevealGate.Mask(BiomeSegmenter.NormalizeTitle(pts[i].Title)));
                 }
 
                 string segNum = "?";

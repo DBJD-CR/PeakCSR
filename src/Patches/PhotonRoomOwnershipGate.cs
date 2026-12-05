@@ -254,6 +254,7 @@ namespace PeakCSR
                 MatchSession s = mc.CurrentSession;
                 if (!IsMatchPhaseSession(s)) return;
                 if (s.SwitchingRerollRoom) return;
+                if (s.RerollMigrating) return;
                 if (s.VoidSubmitted) return;
 
                 // 跑图期间排位保护必然已生效, 用严格档
