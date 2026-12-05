@@ -180,6 +180,35 @@ namespace PeakCSR
         public long SettledAtMs;
     }
 
+    // 全服在线聚合 (来自 /api/presence)
+    public sealed class PresenceSnapshot
+    {
+        public int Online;
+        public int Waiting;
+        public int Active;
+        public long RefreshedAtMs;
+        public bool Empty;
+        public readonly List<PresenceFormatRow> Formats = new List<PresenceFormatRow>();
+        public readonly List<PresenceCellRow> Cells = new List<PresenceCellRow>();
+    }
+
+    public sealed class PresenceFormatRow
+    {
+        public int Format;
+        public int Waiting;
+        public int Active;
+        public int Players;
+    }
+
+    public sealed class PresenceCellRow
+    {
+        public int Format;
+        public int Ascent;
+        public int Waiting;
+        public int Active;
+        public int Players;
+    }
+
     // 纯 HTTP/JSON API 客户端与请求签名 (原 CloudLeaderboardService 通信部分收口)
     // 只负责"发请求 + 解 DTO", 不产出本地化文案; 文案由 LadderSyncService 转 ViewModel 状态
     public sealed class CloudLadderClient
@@ -819,34 +848,45 @@ namespace PeakCSR
 
         public IEnumerator FetchProfile(string steamId, Action<CloudProfile, int> onDone)
         {
+            yield return FetchProfileEx(steamId, delegate (CloudProfile p, int rank, bool requestFailed)
+            {
+                if (onDone != null) onDone(p, rank);
+            });
+        }
+
+        // 三态版本: 额外告诉调用方"这次是请求失败, 还是云端确实没有该档案"
+        public IEnumerator FetchProfileEx(string steamId, Action<CloudProfile, int, bool> onDone)
+        {
             HttpResult res = null;
             yield return GetWithFailover("/api/profile?steamId=" + UnityWebRequest.EscapeURL(steamId), r => res = r);
             if (res == null || !res.Ok)
             {
-                if (onDone != null) onDone(null, 0);
+                if (onDone != null) onDone(null, 0, true);
                 yield break;
             }
+            try
             {
-                try
+                JObject root = JObject.Parse(res.Text);
+                JToken prof = root["profile"];
+                if (prof != null && prof.Type == JTokenType.Object)
                 {
-                    JObject root = JObject.Parse(res.Text);
-                    JToken prof = root["profile"];
-                    if (prof != null && prof.Type == JTokenType.Object)
-                    {
-                        CloudProfile p = ParseProfile(prof);
-                        p.GlobalRank = root["rank"] != null && root["rank"].Type != JTokenType.Null
-                            ? root["rank"].Value<int>() : 0;
-                        p.Loaded = true;
-                        if (onDone != null) onDone(p, p.GlobalRank);
-                        yield break;
-                    }
+                    CloudProfile p = ParseProfile(prof);
+                    p.GlobalRank = root["rank"] != null && root["rank"].Type != JTokenType.Null
+                        ? root["rank"].Value<int>() : 0;
+                    p.Loaded = true;
+                    if (onDone != null) onDone(p, p.GlobalRank, false);
+                    yield break;
                 }
-                catch (Exception ex)
-                {
-                    PcsrLog.LogWarning("[PeakCSR] 解析玩家档案失败: " + ex.Message);
-                }
-                if (onDone != null) onDone(null, 0);
+                // HTTP 成功 + profile 为空 = 云端确实没有这个玩家
+                if (onDone != null) onDone(null, 0, false);
+                yield break;
             }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 解析玩家档案失败: " + ex.Message);
+            }
+            // 响应无法解析: 按请求失败处理, 不给调用方"云端无档案"的错误信号
+            if (onDone != null) onDone(null, 0, true);
         }
 
         // ===== PB 同步 =====
@@ -1021,6 +1061,103 @@ namespace PeakCSR
                     PcsrLog.LogWarning("[PeakCSR] 解析版本公告失败: " + ex.Message);
                 }
                 if (onDone != null) onDone(info);
+            }
+        }
+
+        // ===== 实时在线状态 (presence) =====
+        public IEnumerator PushPresence(string steamId, string phase, int format, int ascent,
+            string roomCode, Action<bool, PresenceSnapshot> onDone)
+        {
+            if (string.IsNullOrEmpty(steamId))
+            {
+                if (onDone != null) onDone(false, null);
+                yield break;
+            }
+
+            JObject payload = new JObject();
+            payload["steamId"] = steamId;
+            payload["phase"] = phase ?? "queued";
+            payload["format"] = format;
+            payload["ascent"] = ascent;
+            payload["roomCode"] = roomCode ?? "";
+            payload["clientVer"] = Plugin.PluginVersion;
+
+            bool ok = false;
+            string body = "";
+            yield return PostWithFailover("/api/presence", payload,
+                delegate (bool success, string b, string e) { ok = success; body = b; });
+
+            PresenceSnapshot snap = null;
+            if (ok) snap = ParsePresence(body);
+            if (onDone != null) onDone(ok && snap != null, snap);
+        }
+
+        // 只读聚合: 面板不排队时也能看到当前在线数
+        public IEnumerator FetchPresenceSummary(Action<PresenceSnapshot> onDone)
+        {
+            HttpResult res = null;
+            yield return GetWithFailover("/api/presence/summary", r => res = r);
+            PresenceSnapshot snap = (res != null && res.Ok) ? ParsePresence(res.Text) : null;
+            if (onDone != null) onDone(snap);
+        }
+
+        // 解析 { stats: { online, waiting, active, byFormat[], ascents[] } }
+        // 兼容两种包裹: POST 回 { ok, stats } 与 GET 回扁平的 { ok, online, ... }
+        private static PresenceSnapshot ParsePresence(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            try
+            {
+                JObject root = JObject.Parse(json);
+                if (!Bool(root, "ok")) return null;
+                JToken stats = root["stats"];
+                JToken src = (stats != null && stats.Type == JTokenType.Object) ? stats : root;
+
+                PresenceSnapshot snap = new PresenceSnapshot();
+                snap.Online = Int(src, "online", 0);
+                snap.Waiting = Int(src, "waiting", 0);
+                snap.Active = Int(src, "active", 0);
+                snap.RefreshedAtMs = Long(src, "refreshedAt", 0);
+                snap.Empty = Bool(src, "empty");
+
+                JArray byFormat = src["byFormat"] as JArray;
+                if (byFormat != null)
+                {
+                    for (int i = 0; i < byFormat.Count; i++)
+                    {
+                        JToken row = byFormat[i];
+                        if (row == null) continue;
+                        PresenceFormatRow f = new PresenceFormatRow();
+                        f.Format = Int(row, "format", -1);
+                        f.Waiting = Int(row, "waiting", 0);
+                        f.Active = Int(row, "active", 0);
+                        f.Players = Int(row, "players", f.Waiting + f.Active);
+                        snap.Formats.Add(f);
+                    }
+                }
+
+                JArray ascents = src["ascents"] as JArray;
+                if (ascents != null)
+                {
+                    for (int i = 0; i < ascents.Count; i++)
+                    {
+                        JToken row = ascents[i];
+                        if (row == null) continue;
+                        PresenceCellRow c = new PresenceCellRow();
+                        c.Format = Int(row, "format", -1);
+                        c.Ascent = Int(row, "ascent", -1);
+                        c.Waiting = Int(row, "waiting", 0);
+                        c.Active = Int(row, "active", 0);
+                        c.Players = Int(row, "players", c.Waiting + c.Active);
+                        snap.Cells.Add(c);
+                    }
+                }
+                return snap;
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 解析在线聚合失败: " + ex.Message);
+                return null;
             }
         }
 
@@ -1555,10 +1692,19 @@ namespace PeakCSR
             // 服务器根本没有给出可用响应 (网络失败/无法解析): 与"已受理但等对手"必须区分开
             public bool Failed;
 
+            // 云端顺带回带的权威档案快照 (分数 + 胜负统计)
+            public CloudProfile Profile;
+
             // 只有"已结算 + 拿到合法权威分"才允许覆盖本地档案
             public bool HasAuthoritativeElo
             {
                 get { return Settled && AuthElo > 0; }
+            }
+
+            // 拿到完整权威档案才算"可整份收敛"
+            public bool HasAuthoritativeProfile
+            {
+                get { return HasAuthoritativeElo && Profile != null; }
             }
         }
 
@@ -1581,6 +1727,23 @@ namespace PeakCSR
                 }
                 r.VerifyMethod = resp["verifyMethod"] != null ? resp["verifyMethod"].ToString() : "cloud";
                 r.UpstreamReason = resp["upstreamReason"] != null ? resp["upstreamReason"].ToString() : "";
+
+                // 权威档案快照: 老云端没有该字段时保持 null, 调用方退化处理
+                JToken prof = resp["profile"];
+                if (prof != null && prof.Type == JTokenType.Object)
+                {
+                    try
+                    {
+                        CloudProfile p = ParseProfile(prof);
+                        p.Loaded = true;
+                        r.Profile = p;
+                    }
+                    catch (Exception ex)
+                    {
+                        PcsrLog.LogWarning("[PeakCSR] 解析结算应答档案快照失败: " + ex.Message);
+                        r.Profile = null;
+                    }
+                }
                 return r;
             }
             catch

@@ -137,6 +137,10 @@ namespace PeakCSR
             UiKit.EnsureEventSystem();
             NativeUiFactory.GetCanvas();
 
+            // 面板打开切到高频心跳
+            CloudPresenceService presence = CloudPresenceService.Instance;
+            if (presence != null) presence.SetPanelOpen(true);
+
             bool wasOpen = _open;
 
             if (_built && _root == null)
@@ -161,6 +165,9 @@ namespace PeakCSR
             if (_root != null) _root.gameObject.SetActive(false);
             _open = false;
             PcsrSfxUi.Closed(wasOpen);
+            // 面板关闭降频: 只保留"不让别人看到我消失"的最低上报频率
+            CloudPresenceService presence = CloudPresenceService.Instance;
+            if (presence != null) presence.SetPanelOpen(false);
         }
 
         public void Toggle()
