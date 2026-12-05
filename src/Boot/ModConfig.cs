@@ -66,6 +66,10 @@ namespace PeakCSR
         // 开赛倒计时开始时在聊天框播一条游戏本体冷知识
         public readonly ConfigEntry<bool> EnableTips;
 
+        // ===== 主播模式 =====
+        // 只改本地 HUD 显示: 对手 ID 一律换成随机化名, 数据本体与战报上报完全不动
+        public readonly ConfigEntry<bool> StreamerMode;
+
         public ModConfig(ConfigFile file)
         {
             ToggleMenuKey = file.Bind("General", "ToggleMenuKey", KeyCode.F10, "开关 PeakCSR 1v1 排位面板快捷键");
@@ -143,6 +147,9 @@ namespace PeakCSR
 
             EnableTips = file.Bind("Tips", "EnableTips", true,
                 "true = 开赛倒计时开始时在聊天框播一条游戏本体冷知识 (产品语义上始终开启, 非排障请勿关闭)");
+
+            StreamerMode = file.Bind("Privacy", "StreamerMode", false,
+                "true = 主播模式: 游戏内 HUD 里对手的 ID 一律替换成随机化名 (童子军#XXXX), 只影响本地显示, 不影响战绩与上报");
         }
     }
 }
