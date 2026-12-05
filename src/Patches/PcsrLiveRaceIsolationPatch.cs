@@ -140,16 +140,65 @@ namespace PeakCSR
     [HarmonyPatch(typeof(RaceService), "UpdateRaceConfig")]
     public static class PcsrUpdateRaceConfigIsolationPatch
     {
-        public static bool Prefix(Action<string> __13)
+        // 签名: (seed, levelIndex, ascent, route, maxPlayers, autoStart,
+        //        ghostsVisible, secretSeed, spectatorsAllowed, autoEndMs, rules, voiceChat, isPublic, onError)
+        public static bool Prefix(int __0, int __1, int __2, int __3, bool __5, int __9, Action<string> __13)
         {
             try
             {
-                if (!PcsrLiveRaceIsolation.ShouldBlock("修改房间配置")) return true;
-                PcsrLiveRaceIsolation.ReportBlocked("UpdateRaceConfig", false);
-                PcsrLiveRaceIsolation.NotifyBlocked();
+                if (PcsrInternalAction.IsActive) return true;
+
+                // 匹配期间: 一律不放行 (原有行为)
+                if (PcsrLiveRaceIsolation.ShouldBlock("修改房间配置"))
+                {
+                    PcsrLiveRaceIsolation.ReportBlocked("UpdateRaceConfig", false);
+                    PcsrLiveRaceIsolation.NotifyBlocked();
+                    if (__13 != null)
+                    {
+                        try { __13(CsrLoc.T("status.start_blocked_outside_pcsr")); } catch { }
+                    }
+                    return false;
+                }
+
+                // 不在匹配, 但当前房是本版本 PCSR 房: 外部调用同样不能改
+                RaceInfo race = PcsrLiveRaceGate.CurrentRace;
+                if (race == null || !RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs)) return true;
+
+                // 参数与房间现值完全一致时放行: 原版某些路径会原样回写一次, 不必拦
+                bool sameAsCurrent = __0 == race.Seed
+                    && __1 == race.LevelIndex
+                    && __2 == race.Ascent
+                    && __3 == race.Route
+                    && __5 == race.AutoStart
+                    && __9 == race.AutoEndMs;
+                if (sameAsCurrent) return true;
+
+                string reason = CsrLoc.T("status.room_config_locked");
+                PcsrLog.LogWarning("[PeakCSR] 已拦截对 PCSR 房 [" + race.InviteCode + "] 的配置改写"
+                    + " (seed " + race.Seed + "->" + __0
+                    + ", level " + race.LevelIndex + "->" + __1
+                    + ", ascent " + race.Ascent + "->" + __2
+                    + ", route " + race.Route + "->" + __3
+                    + ", autoStart " + race.AutoStart + "->" + __5
+                    + ", autoEnd " + race.AutoEndMs + "->" + __9 + ")。");
+                PcsrLiveRaceIsolation.ReportBlocked("UpdateRaceConfig@pcsr-room", false);
+                try
+                {
+                    MatchCoordinator mc = MatchCoordinator.Instance;
+                    if (mc != null)
+                    {
+                        MatchSession s = mc.CurrentSession;
+                        if (s != null) s.StatusMessage = reason;
+                        mc.Gateway.PushSystemChat(reason);
+                        mc.NotifyStateChanged();
+                    }
+                }
+                catch
+                {
+                }
                 if (__13 != null)
                 {
-                    try { __13(CsrLoc.T("status.start_blocked_outside_pcsr")); } catch { }
+                    try { __13(reason); } catch { }
                 }
                 return false;
             }
@@ -173,8 +222,8 @@ namespace PeakCSR
             {
                 if (PcsrInternalAction.IsActive) return true;
                 if (!PcsrMatchGuard.IsSessionActive) return true;
-                // 目标就是 PCSR 房: 正常进图
-                if (__0 != null && RoomMagicCodec.IsCsrMagicMs(__0.AutoEndMs)) return true;
+                // 目标就是本版本的 PCSR 房: 正常进图
+                if (__0 != null && RoomMagicCodec.IsCurrentCsrMagicMs(__0.AutoEndMs)) return true;
 
                 PcsrLog.LogWarning("[PeakCSR] 匹配期间拒绝对非 PCSR 房间进图"
                     + " (目标房=" + (__0 != null ? __0.InviteCode : "?")

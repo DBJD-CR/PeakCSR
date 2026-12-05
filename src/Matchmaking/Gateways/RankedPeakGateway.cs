@@ -90,7 +90,7 @@ namespace PeakCSR
                     int ms = race.AutoEndMs;
                     if (ms <= 0) return 30;
                     // 编码过的魔数不是真实毫秒, 统一按默认 30 秒播报
-                    if (RoomMagicCodec.IsCsrMagicMs(ms)) return 30;
+                    if (RoomMagicCodec.IsCurrentCsrMagicMs(ms)) return 30;
                     int seconds = (int)System.Math.Round(ms / 1000.0);
                     if (seconds < 1) seconds = 1;
                     if (seconds > 120) seconds = 120;
@@ -443,9 +443,13 @@ namespace PeakCSR
             rules.ReviveDead = false;
             RunInternalCreate(delegate
             {
+                // ghostsVisible 设为 true:
+                // RANKED 服务端在该开关为 false 时直接丢弃下行流里的 Position/Pose/Anim,
+                // 观战端拿不到位置就永远只能自由视角 (实测: 观战看不见人 + F 无法附着)
+                // 参赛者侧的防透视由 SpectatorVisibilityPatch 的本地压制负责, 与房级开关互不影响
                 RaceService.Instance.CreateRace(
                     seed, levelIndex, ascent, route, 2,
-                    false, false, true, true,
+                    false, true, true, true,
                     RoomMagicCodec.GetMagicAutoEndMs(ResolveCoordinatorFormat(), ascent, ResolveCoordinatorRated()),
                     rules, false, isPublic, onSuccess, onError);
             });
@@ -456,9 +460,10 @@ namespace PeakCSR
             RaceRules rules = new RaceRules { ReviveDead = false };
             RunInternal(delegate
             {
+                // 与 CreateRace 保持一致, 换图/改配置时同样不能把 ghostsVisible 关掉
                 RaceService.Instance.UpdateRaceConfig(
                     seed, levelIndex, ascent, route, 2,
-                    false, false, true, true,
+                    false, true, true, true,
                     RoomMagicCodec.GetMagicAutoEndMs(ResolveCoordinatorFormat(), ascent, ResolveCoordinatorRated()),
                     rules, false, isPublic, onError);
             });
@@ -497,6 +502,17 @@ namespace PeakCSR
 
         public void LeaveRace()
         {
+            // 先断 PCSR 自己的实时连接
+            try
+            {
+                RaceLiveConnection conn = RaceLiveConnection.Instance;
+                if (conn != null) conn.Disconnect("PCSR 离开房间");
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 断开实时连接失败 (可忽略): " + ex.Message);
+            }
+
             RunInternal(delegate
             {
                 try { RaceService.Instance.LeaveRace(); }
@@ -529,13 +545,28 @@ namespace PeakCSR
         }
 
         // 返回 true 仅当包真的交给实时连接; socket 未就绪/发送异常一律 false
+        //
+        // 失败静默是握手卡死的最大排查障碍: 调用方只看到计数不增长,
+        // 日志里却什么都没有。这里补一条限流 warning, 把两种失败原因分开
+        private float _nextSendFailLogAt;
+        private const float SendFailLogIntervalSeconds = 10f;
+
         public bool SendChat(string text)
         {
             if (string.IsNullOrEmpty(text)) return false;
             try
             {
                 RaceLiveConnection conn = RaceLiveConnection.Instance;
-                if (conn == null || !conn.IsConnected) return false;
+                if (conn == null)
+                {
+                    LogSendFail("实时连接实例不存在");
+                    return false;
+                }
+                if (!conn.IsConnected)
+                {
+                    LogSendFail("实时 socket 未连接 (IsConnected=false)");
+                    return false;
+                }
                 conn.SendChat(text);
                 return true;
             }
@@ -544,6 +575,16 @@ namespace PeakCSR
                 PcsrLog.LogWarning("[PeakCSR] 发送实时聊天失败: " + ex.Message);
                 return false;
             }
+        }
+
+        // 发送失败限流: 握手每秒重发一次, 不加限制会刷屏
+        private void LogSendFail(string reason)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextSendFailLogAt) return;
+            _nextSendFailLogAt = now + SendFailLogIntervalSeconds;
+            PcsrLog.LogWarning("[PeakCSR] 实时包发送失败: " + reason
+                + "。握手/心跳将无法送达对手, 请检查系统代理或 TUN 是否接管了 WebSocket。");
         }
 
         // 找不到聊天框时最多缓存这么多条, 避免长时间离线练习把内存撑大

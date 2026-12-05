@@ -313,6 +313,21 @@ namespace PeakCSR
             EventBus.PublishRatingChanged();
             return true;
         }
+        // 只合并偏好类字段 (云端快照的分数已过期时用)
+        // 偏好与战绩无关, 不该因为"期间结算过"就跟着一起丢掉
+        public bool ApplyCloudPreferences(
+            int favoriteMap, int dislikedMap, int favoriteAscent, int favoriteFormat,
+            string country)
+        {
+            if (!_record.ApplyCloudPreferences(favoriteMap, dislikedMap, favoriteAscent, favoriteFormat,
+                PcsrBiomes.Count, country))
+            {
+                return false;
+            }
+            _store.Save(_record);
+            return true;
+        }
+
         public void Save()
         {
             _store.Save(_record);
@@ -426,7 +441,7 @@ namespace PeakCSR
                     // 已结算后回主菜单时不拿它冒充在局
                     race = mc.Gateway.LastFinishedRace;
                 }
-                if (race != null && RoomMagicCodec.IsCsrMagicMs(race.AutoEndMs)) return true;
+                if (race != null && RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs)) return true;
             }
             catch
             {
@@ -558,6 +573,9 @@ namespace PeakCSR
         }
 
         public CsrQueueStats QueueStats { get { return Matchmaker.QueueStats; } }
+
+        // 在线状态上报服务 (由 Boot 注入; 未注入时面板走本地兜底)
+        public CloudPresenceService Presence { get; set; }
 
         public string GetCurrentFormatDisplayName()
         {
@@ -820,7 +838,13 @@ namespace PeakCSR
         public void AnnounceVoluntaryLeave()
         {
             MatchSession s = _currentSession;
-            if (s == null) return;
+            // 没有会话时人可能仍在 PCSR 房里 (旧版客户端的房/本机丢会话)
+            // 对手同样在等同一条 LEAVE, 必须照样广播
+            if (s == null)
+            {
+                AnnounceLeaveWithoutSession();
+                return;
+            }
             if (s.State == CsMatchState.Finished) return;
             if (s.MatchVoided || s.VoidSubmitted || s.OutcomeDecided) return;
             if (s.SelfPeakMs > 0) return;   // 我已登顶: 正常完赛, 不是认输
@@ -842,6 +866,26 @@ namespace PeakCSR
             if (Settlement.ConcludeLocalLoss(s, CsrLoc.T("status.loss.quit")))
             {
                 PcsrLog.LogInfo("[PeakCSR] 主动退出已按判负结算。");
+            }
+        }
+
+        // 无会话下的退出宣告: 只广播, 不结算
+        private void AnnounceLeaveWithoutSession()
+        {
+            try
+            {
+                RaceInfo race = Gateway.CurrentRace;
+                if (race == null) return;
+                if (!RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs)) return;
+                string st = race.Status ?? "";
+                if (st != "running" && st != "countdown" && st != "loading") return;
+
+                bool sent = Gateway.SendChat(PcsrProtocol.EncodeLeave());
+                PcsrLog.LogInfo("[PeakCSR] 无会话但在 PCSR 房内退出, 已广播 LEAVE: "
+                    + (sent ? "成功" : "未送达"));
+            }
+            catch
+            {
             }
         }
 
@@ -936,6 +980,7 @@ namespace PeakCSR
             // 每次开启新匹配直接 new 会话, 旧会话对象整个丢弃 (零残留风险)
             // 难度按赛制区间收敛: 防止外部调用方 (存档/旧版本兼容) 带进非法组合
             ClearIdleStatus();
+            MarkQueueIntent();
             int safeAscent = AscentBounds.IsKnownFormat(format)
                 ? AscentBounds.Clamp(format, ascent)
                 : AscentBounds.GetDefault(format);
@@ -992,7 +1037,8 @@ namespace PeakCSR
                     if (s.EnteredMatchSceneOnce
                         && s.State != CsMatchState.Finished
                         && !s.VoidSubmitted
-                        && !s.SwitchingRerollRoom)
+                        && !s.SwitchingRerollRoom
+                        && !s.RerollMigrating)
                     {
                         PcsrLog.LogWarning("[PeakCSR] 销毁会话前检测到未结算对局 (" + reason + ")，先补做结算。");
                         // 只有确定阵亡才判负, 其余一律作废 (不计分)
@@ -1019,6 +1065,8 @@ namespace PeakCSR
                 s.Splits.Clear();
             }
             _currentSession = null;
+            // 会话销毁 = 不再排队/不再对局: 立刻主动下线
+            if (Presence != null) Presence.ReportOffline();
         }
 
         // 排队前置版本拦截: 版本过低时给出提示并返回 true
@@ -1052,6 +1100,26 @@ namespace PeakCSR
         // Idle 状态下的最后一次可见文案 (错误提示/幽灵房跳过提示等)
         private string _idleStatusMessage = "";
 
+        // 排队/建房意图窗口截止时刻
+        private float _queueIntentUntil = -1f;
+
+        public bool IsWithinQueueIntentWindow
+        {
+            get
+            {
+                if (_queueIntentUntil > 0f && Time.realtimeSinceStartup < _queueIntentUntil) return true;
+                MatchSession cur = _currentSession;
+                if (cur == null) return false;
+                return cur.State == CsMatchState.SearchingLobby || cur.State == CsMatchState.WaitingOpponent;
+            }
+        }
+
+        // 只要发起了排队/建房/进房, 就刷新一次意图窗口
+        private void MarkQueueIntent()
+        {
+            _queueIntentUntil = Time.realtimeSinceStartup + MatchSession.QueueIntentHideSeconds;
+        }
+
         private void PublishIdleStatus(string msg)
         {
             // Idle 状态没有会话容器: 文案存本层, StatusMessage 属性读取时兜底展示
@@ -1067,6 +1135,8 @@ namespace PeakCSR
 
         public void NotifyStateChanged()
         {
+            // 状态跳变立刻补报一次在线状态, 不等心跳周期
+            if (Presence != null) Presence.SyncWithState();
             EventBus.PublishMatchStateChanged();
         }
 
@@ -1113,7 +1183,23 @@ namespace PeakCSR
             }
             session.StrictRulesetJoin = false;
 
-            // 自定义规则闸门 (进房第一道): 房间规则不是原版时立刻把本局降为不计分
+            // 房间身份闸门: 非本版本 PCSR 房一律不进
+            // 覆盖三条路径: 大厅匹配 / 邀请码 / 练习交棒
+            if (!RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs))
+            {
+                bool legacy = RoomMagicCodec.IsLegacyCsrMagicMs(race.AutoEndMs);
+                PcsrLog.LogWarning("[PeakCSR] 拒绝加入非本版本 PCSR 房 [" + race.InviteCode + "] autoEnd="
+                    + race.AutoEndMs + (legacy ? " (旧版魔数)" : " (非 PCSR 房)") + "，立即退出。");
+                session.StatusMessage = legacy
+                    ? CsrLoc.T("status.legacy_room_skipped")
+                    : CsrLoc.T("status.non_pcsr_room_skipped");
+                try { Gateway.LeaveRace(); } catch { }
+                TearDownSession("non_pcsr_room");
+                NotifyStateChanged();
+                return;
+            }
+
+            // 自定义规则闸门: 房间规则不是原版时立刻把本局降为不计分
             ApplyCustomRuleGate(session, race);
 
             Matchmaker.RegisterRoomEntry(session, race);
@@ -1203,6 +1289,7 @@ namespace PeakCSR
             if (s == null) return;
             if (s.State != CsMatchState.Finished) return;
             if (s.SwitchingRerollRoom) return;
+            if (s.RerollMigrating) return;
             if (MatchTeardownService.AutoReturnRequested) return;
 
             // 还没离开房间时不抢跑: LeaveRace 走完 (InRace/RaceIsOver 都为 false) 才切场景
@@ -1220,7 +1307,8 @@ namespace PeakCSR
 
             if (race == null)
             {
-                if (s.SwitchingRerollRoom)
+                // 迁移期旧房被丢弃是预期的, 不能当成房间消失去收尾
+                if (s.SwitchingRerollRoom || s.RerollMigrating)
                 {
                     return;
                 }
@@ -1234,6 +1322,13 @@ namespace PeakCSR
                 if (IsTransitionBusy(s))
                 {
                     PcsrLog.LogInfo("[PeakCSR] 过渡期收到旧房关闭回调，忽略。");
+                    return;
+                }
+                // 建房/换房前的主动退房同样是预期内的关闭
+                if (s.SuppressRaceClosedUntil > 0f
+                    && Time.realtimeSinceStartup < s.SuppressRaceClosedUntil)
+                {
+                    PcsrLog.LogInfo("[PeakCSR] 预期内的退房回调 (建房/换房前清理)，忽略。");
                     return;
                 }
                 // 关键修正: race 消失绝不等于判负。
@@ -1261,6 +1356,11 @@ namespace PeakCSR
                 // 恢复被拒: 观察窗仍有效, 这份快照不参与结算
                 return;
             }
+
+            // 房间真的回来了: 之前的退房抑制到此为止。
+            // 这里不能刷新排队意图窗口: 房间快照每秒都在更新,
+            // 一直延长会让结算后的地图遮蔽白白多持续一整个窗口。
+            s.SuppressRaceClosedUntil = -1f;
 
             TrackOpponentKickOutcome(s, race);
             s.SyncFromRaceInfo(race);
@@ -1350,6 +1450,7 @@ namespace PeakCSR
                 && !string.IsNullOrEmpty(entry.SteamId)
                 && !string.IsNullOrEmpty(s.OpponentSteamId)
                 && !s.SwitchingRerollRoom
+                && !s.RerollMigrating
                 && !string.Equals(entry.SteamId, s.OpponentSteamId, System.StringComparison.Ordinal))
             {
                 PcsrLog.LogWarning("[PeakCSR] 丢弃来源不符的协议包: 类型=" + packet.Kind
@@ -1395,7 +1496,16 @@ namespace PeakCSR
                 return;
             }
 
-            // 换图三步握手第 3 步: 房主下发新房号, 加入方主动进新房
+            // 换图四段握手第 3 步: 加入方确认就绪, 房主收到后才建房
+            // 这一段是"新房号能在旧 socket 被掐断前送达"的前提
+            if (packet.Kind == PcsrPacketKind.RerollReady)
+            {
+                PcsrLog.LogInfo("[PeakCSR] 收到对手的换图就绪确认。");
+                Reroll.HandlePeerReady(s);
+                return;
+            }
+
+            // 换图四段握手第 4 步: 房主下发新房号, 加入方主动进新房
             if (packet.Kind == PcsrPacketKind.RerollRoom)
             {
                 if (!string.IsNullOrEmpty(packet.RoomCode))
@@ -2072,16 +2182,7 @@ namespace PeakCSR
 
             // 聊天框晚就绪时补推积压的系统消息
             Gateway.TickPendingSystemChat();
-
-            // 队列情报心跳: 主菜单干看着、等对手、刚打完都要继续刷新, 但对局进行中停掉。
-            bool inMatch = s != null
-                && (s.State == CsMatchState.Running
-                    || s.State == CsMatchState.Countdown
-                    || s.State == CsMatchState.LoadingLevel);
-            if (!inMatch)
-            {
-                Matchmaker.TickQueueHeartbeat();
-            }
+            Matchmaker.TickQueueHeartbeat();
 
             // 在途请求看门狗: 回调丢失时必须能自己解锁, 否则匹配会永久静默
             Matchmaker.TickInFlightWatchdog();
@@ -2179,6 +2280,10 @@ namespace PeakCSR
                 s.SelfPeakBroadcastAt = -1f;
                 s.AnnounceSelfPeak(s.SelfPeakMs);
             }
+
+            // 服务端提前收尾 race 后, RANKED 自己的 UpdateCore 会因 RaceIsOver 停摆,
+            // 右上角状态面板与双端进度上报都会冻结。这里每帧补驱动一次, 直到本局真正结算
+            RaceAbortGuard.PumpLiveWhileRetired();
 
             // 本机阵亡信号: 本局禁止复活时阵亡即判负
             if (s.State == CsMatchState.Running
