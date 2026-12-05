@@ -1,10 +1,10 @@
 using System.Collections.Generic;
+using RankedPeak.Services;
 using RankedPeak.Ui.Native;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.UI;
-using RankedPeak.Services;
 
 namespace PeakCSR
 {
@@ -208,6 +208,9 @@ namespace PeakCSR
                 bool loading = svc != null && svc.HistoryLoading;
                 CsrLanguage lang = CsrLoc.Current;
 
+                // 空缓存兜底
+                if (count == 0 && svc != null) svc.EnsureHistoryLoaded();
+
                 // 面板被 0.2s 高频拉起: 指纹没变就不重排富文本
                 if (count == _boundCount && loading == _boundLoading && lang == _boundLang) return;
                 _boundCount = count;
@@ -381,12 +384,13 @@ namespace PeakCSR
                 Object.Destroy(_chartLayer.GetChild(i).gameObject);
             }
 
-            // 历史是倒序 (最新在前), 折线要按时间正序画
+            // 历史是倒序 (index 0 最新), 折线要按时间正序画
             List<int> values = new List<int>();
             if (svc != null && svc.History != null)
             {
-                int start = Mathf.Max(0, count - ChartMaxPoints);
-                for (int i = count - 1; i >= start; i--)
+                // 只画"最近的" ChartMaxPoints 局: 从头部取前 limit 条再倒着走回正序
+                int limit = Mathf.Min(count, ChartMaxPoints);
+                for (int i = limit - 1; i >= 0; i--)
                 {
                     CsrHistoryEntry h = svc.History[i];
                     if (h == null) continue;

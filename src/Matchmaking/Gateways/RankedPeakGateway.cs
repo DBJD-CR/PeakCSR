@@ -90,7 +90,7 @@ namespace PeakCSR
                     int ms = race.AutoEndMs;
                     if (ms <= 0) return 30;
                     // 编码过的魔数不是真实毫秒, 统一按默认 30 秒播报
-                    if (RoomMagicCodec.IsCsrMagicMs(ms)) return 30;
+                    if (RoomMagicCodec.IsCurrentCsrMagicMs(ms)) return 30;
                     int seconds = (int)System.Math.Round(ms / 1000.0);
                     if (seconds < 1) seconds = 1;
                     if (seconds > 120) seconds = 120;
@@ -226,6 +226,178 @@ namespace PeakCSR
             return result;
         }
 
+        // RANKED RunSentinel 反作弊摘要
+        public MatchIntegritySummary AuthoritativeRunIntegrity(int seed, int levelIndex)
+        {
+            MatchIntegritySummary summary = new MatchIntegritySummary();
+
+            // PCSR 封堵补丁的命中先落进摘要, 与 RANKED 是否有数据无关
+            try
+            {
+                // IReadOnlyList 没有 CopyTo, 手工搬一次
+                // 只搬硬证据: 软观察项上送会让云端误判成作弊
+                IReadOnlyList<string> kinds = ExploitGuard.HardKinds;
+                if (kinds != null && kinds.Count > 0)
+                {
+                    string[] arr = new string[kinds.Count];
+                    for (int i = 0; i < kinds.Count; i++) arr[i] = kinds[i];
+                    summary.ExploitKinds = arr;
+                }
+            }
+            catch
+            {
+            }
+
+            // 道具观测样本: 只收"外来程序集生成 + 不在基线"的组合
+            // 另有旁观视角收到的一批: 那不是本机的生成链路, 但正是
+            // "有人在对局里把东西刷进来"的直接痕迹, 单独带标记合进去
+            try
+            {
+                List<string> merged = new List<string>();
+                if (ItemSpawnAudit.HasEvidence)
+                {
+                    string[] samples = ItemSpawnAudit.GetSamples();
+                    if (samples != null) merged.AddRange(samples);
+                }
+                if (ItemSpawnAudit.HasPeerAnomaly)
+                {
+                    string[] peers = ItemSpawnAudit.GetPeerSamples();
+                    if (peers != null)
+                    {
+                        for (int i = 0; i < peers.Length; i++)
+                        {
+                            merged.Add("peer:" + peers[i]);
+                        }
+                    }
+                }
+                if (merged.Count > 0) summary.ForeignItemSamples = merged.ToArray();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                RunRecord rec = GetAuthoritativeRun(seed, levelIndex);
+                if (rec == null || rec.Integrity == null)
+                {
+                    // 没有任何硬证据也没有道具样本才返回 null
+                    if (summary.ExploitKinds.Length == 0
+                        && (summary.ForeignItemSamples == null || summary.ForeignItemSamples.Length == 0))
+                    {
+                        return null;
+                    }
+                    summary.Evaluate(null);
+                    return summary;
+                }
+
+                // 物理下限与赛制有关: 冲刺局本来就比全山短得多,
+                // 用全山的 5 分钟门槛会把合法冲刺全部标成可疑
+                PcsrRuleFormat? format = null;
+                try
+                {
+                    Func<PcsrRuleFormat> f = CoordinatorFormat;
+                    if (f != null) format = f();
+                }
+                catch
+                {
+                }
+
+                RankedPeak.Tracking.IntegrityReport r = rec.Integrity;
+                summary.Present = true;
+                summary.GameElapsedMs = r.gameElapsedMs;
+                summary.RealElapsedMs = r.realElapsedMs;
+                summary.ClockRatio = r.clockRatio;
+                summary.SampleCount = r.sampleCount;
+                summary.CensusHash = r.censusHash ?? "";
+                summary.CensusCount = r.census == null ? 0 : r.census.Count;
+                summary.MissingAnchors = r.missingAnchors == null ? 0 : r.missingAnchors.Count;
+                summary.GuardedCommands = r.guardedCommands;
+                summary.MinTimeScale = r.minTimeScale;
+                summary.MaxTimeScale = r.maxTimeScale;
+                summary.TimeScaleFrames = r.timeScaleFrames;
+                summary.PausedFrames = r.pausedFrames;
+
+                // tick 位图: 按 IntegrityFlags 逐位统计命中帧数
+                List<ushort> ticks = RankedPeak.Tracking.IntegrityReport.DecodeTicks(r.ticks);
+                if (ticks != null)
+                {
+                    summary.TotalTicks = ticks.Count;
+                    for (int i = 0; i < ticks.Count; i++)
+                    {
+                        ushort t = ticks[i];
+                        if (t == 0) continue;
+                        // NoObservation 只代表"当帧读不到角色"(加载/死亡/切场景),
+                        // 本身没有任何作弊含义, 不能计入可疑 tick
+                        if ((t & ~NoObservationMask) == 0) continue;
+                        summary.FlaggedTicks++;
+                        CountFlag(t, IntegrityFlag.Teleport, ref summary.TeleportTicks);
+                        CountFlag(t, IntegrityFlag.Flight, ref summary.FlightTicks);
+                        CountFlag(t, IntegrityFlag.KinematicNoCause, ref summary.KinematicTicks);
+                        CountFlag(t, IntegrityFlag.SpeedImpossible, ref summary.SpeedImpossibleTicks);
+                        CountFlag(t, IntegrityFlag.SpeedModNoCause, ref summary.SpeedModTicks);
+                        CountFlag(t, IntegrityFlag.StaminaNoDrain, ref summary.StaminaNoDrainTicks);
+                        CountFlag(t, IntegrityFlag.StaminaOverMax, ref summary.StaminaOverMaxTicks);
+                        CountFlag(t, IntegrityFlag.StatusFrozen, ref summary.StatusFrozenTicks);
+                        CountFlag(t, IntegrityFlag.TimeScale, ref summary.TimeScaleTicks);
+                        CountFlag(t, IntegrityFlag.ClockMismatch, ref summary.ClockMismatchTicks);
+                        CountFlag(t, IntegrityFlag.GroundedNoGround, ref summary.GroundedNoGroundTicks);
+                    }
+                }
+
+                // 事件计数: 只关心几类强信号, 其余不细分
+                if (r.events != null)
+                {
+                    for (int i = 0; i < r.events.Count; i++)
+                    {
+                        RankedPeak.Tracking.IntegrityEvent e = r.events[i];
+                        if (e == null || string.IsNullOrEmpty(e.type)) continue;
+                        switch (e.type)
+                        {
+                            case "forceWin": summary.ForceWinEvents++; break;
+                            case "warp": summary.WarpEvents++; break;
+                            case "warpRpc": summary.WarpRpcEvents++; break;
+                            case "itemSpawn": summary.ItemSpawnEvents++; break;
+                            case "console": summary.ConsoleEvents++; break;
+                            case "revive": summary.ReviveEvents++; break;
+                        }
+                    }
+                }
+
+                summary.Evaluate(format);
+                return summary;
+            }
+            catch (Exception ex)
+            {
+                // 结构变化/反射失败都不该影响结算: 返回 null 表示"无数据"
+                PcsrLog.LogWarning("[PeakCSR] 读取 RANKED 完整性报告失败 (不影响结算): " + ex.Message);
+                return null;
+            }
+        }
+
+        // RANKED IntegrityFlags 的位值 (与 RankedPeak.Tracking.IntegrityFlags 一一对应)
+        private const ushort NoObservationMask = 0x1000;
+
+        private enum IntegrityFlag
+        {
+            StaminaNoDrain = 0x02,
+            StaminaOverMax = 0x04,
+            StatusFrozen = 0x10,
+            SpeedModNoCause = 0x20,
+            SpeedImpossible = 0x40,
+            Teleport = 0x80,
+            Flight = 0x100,
+            KinematicNoCause = 0x200,
+            TimeScale = 0x400,
+            ClockMismatch = 0x800,
+            GroundedNoGround = 0x2000
+        }
+
+        private static void CountFlag(ushort tick, IntegrityFlag flag, ref int counter)
+        {
+            if ((tick & (ushort)flag) != 0) counter++;
+        }
+
         public event Action<RaceInfo> RaceUpdated
         {
             add { RaceService.RaceUpdated += value; }
@@ -243,26 +415,58 @@ namespace PeakCSR
             RaceService.Instance.FetchLobbies(onDone, onError);
         }
 
+        // PCSR 自己发起的房间动作: 让补丁层能识别来源
+        private static void RunInternal(Action action)
+        {
+            PcsrInternalAction.Begin();
+            try { action(); }
+            finally { PcsrInternalAction.End(); }
+        }
+
+        // 建房专用: 顺带屏蔽 bannedIds 上报
+        private static void RunInternalCreate(Action action)
+        {
+            PcsrInternalAction.Begin();
+            RankedBanUploadShield.Begin();
+            try { action(); }
+            finally
+            {
+                RankedBanUploadShield.End();
+                PcsrInternalAction.End();
+            }
+        }
+
         public void CreateRace(int seed, int levelIndex, int ascent, int route, bool isPublic,
             Action<RaceInfo> onSuccess, Action<string> onError)
         {
             RaceRules rules = new RaceRules();
             rules.ReviveDead = false;
-            RaceService.Instance.CreateRace(
-                seed, levelIndex, ascent, route, 2,
-                false, false, true, true,
-                RoomMagicCodec.GetMagicAutoEndMs(ResolveCoordinatorFormat(), ascent, ResolveCoordinatorRated()),
-                rules, false, isPublic, onSuccess, onError);
+            RunInternalCreate(delegate
+            {
+                // ghostsVisible 设为 true:
+                // RANKED 服务端在该开关为 false 时直接丢弃下行流里的 Position/Pose/Anim,
+                // 观战端拿不到位置就永远只能自由视角 (实测: 观战看不见人 + F 无法附着)
+                // 参赛者侧的防透视由 SpectatorVisibilityPatch 的本地压制负责, 与房级开关互不影响
+                RaceService.Instance.CreateRace(
+                    seed, levelIndex, ascent, route, 2,
+                    false, true, true, true,
+                    RoomMagicCodec.GetMagicAutoEndMs(ResolveCoordinatorFormat(), ascent, ResolveCoordinatorRated()),
+                    rules, false, isPublic, onSuccess, onError);
+            });
         }
 
         public void UpdateRaceConfig(int seed, int levelIndex, int ascent, int route, bool isPublic, Action<string> onError)
         {
             RaceRules rules = new RaceRules { ReviveDead = false };
-            RaceService.Instance.UpdateRaceConfig(
-                seed, levelIndex, ascent, route, 2,
-                false, false, true, true,
-                RoomMagicCodec.GetMagicAutoEndMs(ResolveCoordinatorFormat(), ascent, ResolveCoordinatorRated()),
-                rules, false, isPublic, onError);
+            RunInternal(delegate
+            {
+                // 与 CreateRace 保持一致, 换图/改配置时同样不能把 ghostsVisible 关掉
+                RaceService.Instance.UpdateRaceConfig(
+                    seed, levelIndex, ascent, route, 2,
+                    false, true, true, true,
+                    RoomMagicCodec.GetMagicAutoEndMs(ResolveCoordinatorFormat(), ascent, ResolveCoordinatorRated()),
+                    rules, false, isPublic, onError);
+            });
         }
 
         private bool ResolveCoordinatorRated()
@@ -293,45 +497,76 @@ namespace PeakCSR
 
         public void JoinRace(string code, Action<RaceInfo> onSuccess, Action<string> onError)
         {
-            RaceService.Instance.JoinRace(code, onSuccess, onError);
+            RunInternal(delegate { RaceService.Instance.JoinRace(code, onSuccess, onError); });
         }
 
         public void LeaveRace()
         {
-            try { RaceService.Instance.LeaveRace(); } catch (Exception ex)
+            // 先断 PCSR 自己的实时连接
+            try
             {
-                PcsrLog.LogWarning("[PeakCSR] LeaveRace 异常: " + ex.Message);
+                RaceLiveConnection conn = RaceLiveConnection.Instance;
+                if (conn != null) conn.Disconnect("PCSR 离开房间");
             }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 断开实时连接失败 (可忽略): " + ex.Message);
+            }
+
+            RunInternal(delegate
+            {
+                try { RaceService.Instance.LeaveRace(); }
+                catch (Exception ex)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] LeaveRace 异常: " + ex.Message);
+                }
+            });
         }
 
         public void StartRace(Action<string> onError)
         {
-            RaceService.Instance.StartRace(onError);
+            RunInternal(delegate { RaceService.Instance.StartRace(onError); });
         }
 
         public void SetPublic(bool isPublic, Action<string> onError)
         {
-            RaceService.Instance.SetPublic(isPublic, onError);
+            RunInternal(delegate { RaceService.Instance.SetPublic(isPublic, onError); });
         }
 
+        // 只有 PCSR 内部的反幽灵清理会走到这里 (玩家点按钮的路径已被补丁拒绝)
         public void RemoveParticipant(string steamId, string name, Action<string> onError)
         {
-            RaceService.Instance.RemoveParticipant(steamId, name, false, onError);
+            RunInternal(delegate { RaceService.Instance.RemoveParticipant(steamId, name, false, onError); });
         }
 
         public void Forfeit()
         {
-            RaceService.Instance.Forfeit();
+            RunInternal(delegate { RaceService.Instance.Forfeit(); });
         }
 
         // 返回 true 仅当包真的交给实时连接; socket 未就绪/发送异常一律 false
+        //
+        // 失败静默是握手卡死的最大排查障碍: 调用方只看到计数不增长,
+        // 日志里却什么都没有。这里补一条限流 warning, 把两种失败原因分开
+        private float _nextSendFailLogAt;
+        private const float SendFailLogIntervalSeconds = 10f;
+
         public bool SendChat(string text)
         {
             if (string.IsNullOrEmpty(text)) return false;
             try
             {
                 RaceLiveConnection conn = RaceLiveConnection.Instance;
-                if (conn == null || !conn.IsConnected) return false;
+                if (conn == null)
+                {
+                    LogSendFail("实时连接实例不存在");
+                    return false;
+                }
+                if (!conn.IsConnected)
+                {
+                    LogSendFail("实时 socket 未连接 (IsConnected=false)");
+                    return false;
+                }
                 conn.SendChat(text);
                 return true;
             }
@@ -340,6 +575,16 @@ namespace PeakCSR
                 PcsrLog.LogWarning("[PeakCSR] 发送实时聊天失败: " + ex.Message);
                 return false;
             }
+        }
+
+        // 发送失败限流: 握手每秒重发一次, 不加限制会刷屏
+        private void LogSendFail(string reason)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextSendFailLogAt) return;
+            _nextSendFailLogAt = now + SendFailLogIntervalSeconds;
+            PcsrLog.LogWarning("[PeakCSR] 实时包发送失败: " + reason
+                + "。握手/心跳将无法送达对手, 请检查系统代理或 TUN 是否接管了 WebSocket。");
         }
 
         // 找不到聊天框时最多缓存这么多条, 避免长时间离线练习把内存撑大
@@ -1012,7 +1257,8 @@ namespace PeakCSR
 
         public void ClearLiveSplits()
         {
-            try { LiveSplitTrack.Clear(); } catch (Exception ex)
+            try { LiveSplitTrack.Clear(); }
+            catch (Exception ex)
             {
                 PcsrLog.LogWarning("[PeakCSR] 清空 RANKED 原始分段失败: " + ex.Message);
             }

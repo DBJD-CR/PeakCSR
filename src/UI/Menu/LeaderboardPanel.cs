@@ -180,6 +180,8 @@ namespace PeakCSR
             {
                 LadderSyncService svc = LadderSyncService.Instance;
                 int count = svc != null && svc.Entries != null ? svc.Entries.Count : 0;
+                // 空缓存兜底
+                if (count == 0 && svc != null) svc.EnsureLeaderboardLoaded();
 
                 if (_lblMeta != null)
                 {

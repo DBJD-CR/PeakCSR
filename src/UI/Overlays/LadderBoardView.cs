@@ -106,9 +106,11 @@ namespace PeakCSR
             if (_root == null) BuildUi();
             if (_root == null) return;
 
+            bool wasOpen = _open;
             _root.gameObject.SetActive(true);
             _root.SetAsLastSibling();
             _open = true;
+            PcsrSfxUi.Opened(wasOpen);
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
 
@@ -120,8 +122,10 @@ namespace PeakCSR
 
         private void Close()
         {
+            bool wasOpen = _open;
             if (_root != null) _root.gameObject.SetActive(false);
             _open = false;
+            PcsrSfxUi.Closed(wasOpen);
         }
 
         private void Update()
@@ -199,7 +203,7 @@ namespace PeakCSR
             _list = PcsrScrollList.Create(body, "BoardList", 26f, 82f, inner,
                 h - titleH - 82f - 30f, RowH, Mathf.RoundToInt(VisibleRows));
 
-            _list.SetRowBinder(delegate(int idx, RectTransform rowRt)
+            _list.SetRowBinder(delegate (int idx, RectTransform rowRt)
             {
                 EnsureRowWidgets(idx, rowRt);
             });

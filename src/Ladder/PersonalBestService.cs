@@ -30,6 +30,10 @@ namespace PeakCSR
         // 本轮有刷新时置位, 供云端同步服务取走
         private readonly List<PersonalBest> _pendingUpload = new List<PersonalBest>();
 
+        // 本局结算真实突破的 PB (不含首次记录), 供 toast 与音效消费
+        // 由 ObservePostMatch 填充, 由 MatchSettlementService 在结算后取走并清空
+        private readonly List<PbBreakage> _lastBreakages = new List<PbBreakage>();
+
         public static void Initialize()
         {
             if (Instance != null) return;
@@ -85,6 +89,7 @@ namespace PeakCSR
         // 返回本次刷新的 PB 条数
         public int ObservePostMatch(CsrPostMatchData data)
         {
+            _lastBreakages.Clear();
             if (data == null) return 0;
             if (data.IsVoid) return 0;
             // 非计分/练习局不计入 PB
@@ -103,7 +108,6 @@ namespace PeakCSR
                 refreshed += Upsert(BuildAscentPb(data, achievedAt));
             }
 
-            // ---- 赛段 PB (任何模式下经过该群系都参与竞争) ----
             if (data.Splits != null)
             {
                 for (int i = 0; i < data.Splits.Count; i++)
@@ -123,6 +127,8 @@ namespace PeakCSR
                     if (segMs <= 0) continue;
                     if (segMs > PersonalBestLedger.MaxPlausibleMs) continue;
 
+                    // 赛段平均完成时间不要求胜负或完赛, 有有效到达数据就计入,
+                    // 所以原料挂在 PB 条目上一起写入, 不单独再走一遍判定
                     refreshed += Upsert(new PersonalBest
                     {
                         Key = PbKey.BiomeSegment(biome),
@@ -131,16 +137,22 @@ namespace PeakCSR
                         Seed = data.Seed,
                         Ascent = data.Ascent,
                         Format = data.Format,
-                        AchievedAtMs = achievedAt
+                        AchievedAtMs = achievedAt,
+                        Finishes = 1,
+                        TotalMs = segMs
                     });
                 }
             }
 
-            if (refreshed > 0)
+            // 判据是 _dirty 而不是 refreshed: 只累加平均样本的局刷新数是 0,
+            // 但样本必须落盘并进上传队列, 否则退出即丢
+            if (_dirty)
             {
+                _dirty = false;
                 // 台账与待上传队列一起写, 保证崩溃/退出都不丢
                 PersistAll();
-                PcsrLog.LogInfo("[PeakCSR] PB 刷新 " + refreshed + " 条 (台账共 " + _local.Count + " 条)。");
+                PcsrLog.LogInfo("[PeakCSR] PB 台账更新 (刷新 " + refreshed
+                    + " 条, 台账共 " + _local.Count + " 条)。");
             }
             return refreshed;
         }
@@ -181,7 +193,10 @@ namespace PeakCSR
                 Seed = data.Seed,
                 Ascent = data.Ascent,
                 Format = data.Format,
-                AchievedAtMs = achievedAt
+                AchievedAtMs = achievedAt,
+                // 一条整局 PB 就是一次胜局完赛样本, 由 Upsert 累加进平均用时原料
+                Finishes = 1,
+                TotalMs = timeMs
             };
         }
 
@@ -204,18 +219,92 @@ namespace PeakCSR
             return true;
         }
 
+        // 台账是否有变化待落盘/上传，与"刷新条数"分开:
+        // 只累加平均原料而没破纪录时刷新条数为 0, 但样本同样要落盘并上云
+        private bool _dirty;
+
         // 返回本条的刷新条数 (0 或 1), 便于调用方直接累加
+        //
+        // 刷新成功时会记一条 PbBreakage: 只有"有旧值且更快"才算真正的突破,
+        // 首次记录旧值为 0, 由 PbBreakage.IsImprovement 判定为 false
         private int Upsert(PersonalBest pb)
         {
-            if (pb == null) return 0;
-            if (!_local.UpsertIfBetter(pb)) return 0;
-            // 同一批里同一 Key 只留最后(最优)那条, 避免重复上传
+            return UpsertInto(_local, pb);
+        }
+
+        // 重扫专用: 样本累加到独立台账, 不碰实时台账, 扫完再按"只增不减"合并回去。
+        // 这样既能避免与实时采集重复累加, 归档容量不足时也不会把长期统计改小。
+        private int UpsertInto(PersonalBestLedger target, PersonalBest pb)
+        {
+            if (target == null || pb == null) return 0;
+            // 旧值必须在写入前取, UpsertIfBetter 之后就查不到了
+            PersonalBest existing;
+            long oldMs = 0L;
+            if (target.TryGet(pb.Key, out existing) && existing != null) oldMs = existing.TimeMs;
+            // 原料变化要单独判定: UpsertIfBetter 返回 false 时原料仍可能已累加
+            int beforeCount = target.CountOf(pb.Key);
+            long beforeTotal = target.TotalMsOf(pb.Key);
+
+            bool improved = target.UpsertIfBetter(pb);
+            bool statChanged = target.CountOf(pb.Key) != beforeCount
+                || target.TotalMsOf(pb.Key) != beforeTotal;
+            if (!improved && !statChanged) return 0;
+
+            _dirty = true;
+            // 入队要用台账里的最新条目: 它同时带着最新最快值和累加后的原料
+            PersonalBest latest;
+            if (!target.TryGet(pb.Key, out latest) || latest == null) latest = pb;
+            // 同一批里同一 Key 只留最后一条, 避免重复上传
             for (int i = _pendingUpload.Count - 1; i >= 0; i--)
             {
                 if (_pendingUpload[i].Key.Equals(pb.Key)) _pendingUpload.RemoveAt(i);
             }
-            _pendingUpload.Add(pb);
-            return 1;
+            _pendingUpload.Add(latest);
+
+            if (improved) RecordBreakage(pb, oldMs);
+            return improved ? 1 : 0;
+        }
+
+        // 记一次刷新; 同一 Key 只保留提升幅度最大的一条, 避免重扫历史时刷屏
+        private void RecordBreakage(PersonalBest pb, long oldMs)
+        {
+            PbBreakage item = new PbBreakage
+            {
+                Key = pb.Key,
+                OldTimeMs = oldMs,
+                NewTimeMs = pb.TimeMs,
+                BiomeIndex = ResolveBreakageBiome(pb.Key),
+                Ascent = pb.Key.Category == PbCategory.Ascent ? pb.Key.SubKey : 0
+            };
+
+            for (int i = 0; i < _lastBreakages.Count; i++)
+            {
+                if (!_lastBreakages[i].Key.Equals(pb.Key)) continue;
+                // 已有同 Key: 只留更好的那条
+                if (item.NewTimeMs >= _lastBreakages[i].NewTimeMs) return;
+                _lastBreakages[i] = item;
+                return;
+            }
+            _lastBreakages.Add(item);
+        }
+
+        // 赛段 / 冲刺的群系索引; 整局与天阶不挂在群系上
+        private static int ResolveBreakageBiome(PbKey key)
+        {
+            if (key.Category == PbCategory.BiomeSegment || key.Category == PbCategory.SprintBiome)
+            {
+                return key.SubKey;
+            }
+            return -1;
+        }
+
+        // 取走本局真实突破的 PB 列表 (已拷贝, 调用方可自由排序/裁剪)
+        // 首次记录不在其中; 没有突破时返回空列表而不是 null
+        public List<PbBreakage> DrainBreakages()
+        {
+            List<PbBreakage> copy = new List<PbBreakage>(_lastBreakages);
+            _lastBreakages.Clear();
+            return copy;
         }
 
         // 冲刺局的群系归属
@@ -288,6 +377,8 @@ namespace PeakCSR
             int summitedCount = 0;
             int segRowCount = 0;
             int timeBackfill = 0;
+            // 重扫全程只写临时台账
+            PersonalBestLedger scanned = new PersonalBestLedger();
             for (int i = 0; i < all.Count; i++)
             {
                 CsrPostMatchData data = all[i];
@@ -301,29 +392,46 @@ namespace PeakCSR
                 if (data.IWon && data.SelfSummited && data.MyTotalMs > 0)
                 {
                     summitedCount++;
-                    UpsertRunPb(BuildAllPeakPb(data, achievedAt), ref refreshed, ref timeBackfill);
-                    UpsertRunPb(BuildSprintPb(data, achievedAt), ref refreshed, ref timeBackfill);
-                    UpsertRunPb(BuildAscentPb(data, achievedAt), ref refreshed, ref timeBackfill);
+                    // 整局样本随 PB 一起累加 (MakeRunPb 已带 Finishes=1 / TotalMs)
+                    UpsertRunPb(scanned, BuildAllPeakPb(data, achievedAt), ref refreshed, ref timeBackfill);
+                    UpsertRunPb(scanned, BuildSprintPb(data, achievedAt), ref refreshed, ref timeBackfill);
+                    UpsertRunPb(scanned, BuildAscentPb(data, achievedAt), ref refreshed, ref timeBackfill);
                 }
-                RescanSegments(data, achievedAt, ref segRowCount, ref refreshed, ref timeBackfill);
+                RescanSegments(scanned, data, achievedAt, ref segRowCount, ref refreshed, ref timeBackfill);
             }
 
+            // 合并回实时台账: 最快值仍走"更优才覆盖", 样本只增不减
+            int sampleKeys = CountStatKeys(scanned);
+            _local.MergeFromScanned(scanned);
             // 时间补全也算一次变更, 必须落盘, 否则下次启动又要重算
-            if (refreshed > 0 || timeBackfill > 0)
-            {
-                PersistAll();
-            }
+            PersistAll();
             PcsrLog.LogInfo("[PeakCSR] 历史重扫完成, PB 刷新 " + refreshed + " 条, 补达成时间 "
                 + timeBackfill + " 条 (归档 " + all.Count + " 局, 计分 " + ratedCount + " 局, 登顶 "
-                + summitedCount + " 局, 有效赛段行 " + segRowCount + ", 台账共 " + _local.Count + " 条)。");
-            return refreshed + timeBackfill;
+                + summitedCount + " 局, 有效赛段行 " + segRowCount + ", 平均样本 " + sampleKeys
+                + " 项, 台账共 " + _local.Count + " 条)。");
+            // 返回值要含平均样本: 只有样本变化时必须触发一次云端补传
+            return refreshed + timeBackfill + sampleKeys;
+        }
+
+        // 重扫结果里有多少个 Key 真的带上了平均样本
+        private static int CountStatKeys(PersonalBestLedger scanned)
+        {
+            if (scanned == null) return 0;
+            int n = 0;
+            foreach (KeyValuePair<PbKey, PersonalBest> kv in scanned.All)
+            {
+                if (kv.Value != null && kv.Value.Finishes > 0) n++;
+            }
+            return n;
         }
 
         // 整局 PB 的重扫入库: 先试更优覆盖, 再试"只补时间"
-        private void UpsertRunPb(PersonalBest pb, ref int refreshed, ref int timeBackfill)
+        // 走 UpsertInto: 它会把这一局的完赛样本累加进平均用时原料
+        private void UpsertRunPb(PersonalBestLedger target, PersonalBest pb,
+            ref int refreshed, ref int timeBackfill)
         {
             if (pb == null) return;
-            if (Upsert(pb) > 0)
+            if (UpsertInto(target, pb) > 0)
             {
                 refreshed++;
                 return;
@@ -333,7 +441,7 @@ namespace PeakCSR
 
         // 赛段 PB 重扫: 用段名真值定位群系, 完全不依赖索引
         // 过滤口径必须与实时采集 ObservePostMatch 一致, 否则估算值会污染台账
-        private void RescanSegments(CsrPostMatchData data, long achievedAt,
+        private void RescanSegments(PersonalBestLedger target, CsrPostMatchData data, long achievedAt,
             ref int validRowCount, ref int refreshed, ref int timeBackfill)
         {
             if (data.Splits == null) return;
@@ -356,7 +464,8 @@ namespace PeakCSR
                 if (segMs > PersonalBestLedger.MaxPlausibleMs) continue;
                 validRowCount++;
 
-                UpsertRunPb(new PersonalBest
+                // 赛段平均完成时间不要求胜负或完赛, 有有效数据就计入, 样本随 PB 一起累加
+                UpsertRunPb(target, new PersonalBest
                 {
                     Key = PbKey.BiomeSegment(biome),
                     TimeMs = segMs,
@@ -364,19 +473,42 @@ namespace PeakCSR
                     Seed = data.Seed,
                     Ascent = data.Ascent,
                     Format = data.Format,
-                    AchievedAtMs = achievedAt
+                    AchievedAtMs = achievedAt,
+                    Finishes = 1,
+                    TotalMs = segMs
                 }, ref refreshed, ref timeBackfill);
             }
         }
 
         // ===== 云端同步支持 =====
+        // 是否还有 PB 躺在待补传队列里
+        public bool HasPendingUpload { get { return _pendingUpload.Count > 0; } }
+
+        public int PendingUploadCount { get { return _pendingUpload.Count; } }
 
         // 取出并清空本轮待上传的 PB
         // 注意: 取出后就从持久化队列里移除了, 上传失败必须 Requeue, 否则这一批会丢
         public List<PersonalBest> DrainPendingUpload()
         {
             if (_pendingUpload.Count == 0) return null;
-            List<PersonalBest> copy = new List<PersonalBest>(_pendingUpload);
+            // 拷贝时带上台账里已累加完整的原料, 避免上传只带走"本轮增量"
+            List<PersonalBest> copy = new List<PersonalBest>(_pendingUpload.Count);
+            for (int i = 0; i < _pendingUpload.Count; i++)
+            {
+                PersonalBest pb = _pendingUpload[i];
+                if (pb == null) continue;
+                PersonalBest live;
+                if (_local.TryGet(pb.Key, out live) && live != null)
+                {
+                    pb.Finishes = live.Finishes;
+                    pb.TotalMs = live.TotalMs;
+                    if (live.TimeMs > 0 && (pb.TimeMs <= 0 || live.TimeMs < pb.TimeMs))
+                    {
+                        pb.TimeMs = live.TimeMs;
+                    }
+                }
+                copy.Add(pb);
+            }
             _pendingUpload.Clear();
             PersistAll();
             return copy;
@@ -423,9 +555,18 @@ namespace PeakCSR
             int added = 0;
             foreach (PersonalBest pb in remote)
             {
-                if (pb == null || !pb.IsValid) continue;
+                if (pb == null) continue;
                 // 带类别判定: 云端残留的脏值不得灌进本地台账
-                if (!PersonalBestLedger.IsPlausible(pb.Key, pb.TimeMs)) continue;
+                // 只有平均原料的条目没有最快值, 没有下限可判, 直接放行
+                if (pb.IsValid && !PersonalBestLedger.IsPlausible(pb.Key, pb.TimeMs)) continue;
+                if (!pb.IsValid && pb.Finishes <= 0) continue;
+
+                // 平均用时原料先做单调合并 (按完赛次数取大), 与最快值互不干扰
+                if (pb.Finishes > 0 && pb.TotalMs > 0)
+                {
+                    target.MergeStat(pb.Key, pb.Finishes, pb.TotalMs);
+                    added++;
+                }
 
                 PersonalBest local;
                 if (target.TryGet(pb.Key, out local) && local != null && local.TimeMs > 0)
@@ -438,6 +579,14 @@ namespace PeakCSR
                     {
                         pb.AchievedAtMs = local.AchievedAtMs;
                     }
+                    // 原料已在上面合并过, 这里不要用云端的原料覆盖本地
+                    pb.Finishes = local.Finishes;
+                    pb.TotalMs = local.TotalMs;
+                }
+                else
+                {
+                    pb.Finishes = target.CountOf(pb.Key);
+                    pb.TotalMs = target.TotalMsOf(pb.Key);
                 }
                 target.Restore(pb);
                 added++;

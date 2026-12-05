@@ -28,6 +28,28 @@ namespace PeakCSR
 
         public long SegmentMs(int biome) { return _ledger.TimeOrZero(PbKey.BiomeSegment(biome)); }
 
+        // ===== 平均用时 (0 表示无样本) =====
+        // 整局类只统计胜局完赛用时, 赛段类只要有有效到达数据就计入
+
+        public long AvgAllPeakMs { get { return _ledger.AverageOf(PbKey.AllPeak); } }
+
+        public long AvgAscentMs(int ascent) { return _ledger.AverageOf(PbKey.Ascent(ascent)); }
+
+        public long AvgSprintMs(int biome) { return _ledger.AverageOf(PbKey.SprintBiome(biome)); }
+
+        public long AvgSegmentMs(int biome) { return _ledger.AverageOf(PbKey.BiomeSegment(biome)); }
+
+        // 样本数 (完赛/完成次数): UI 据此决定是否显示 "样本不足"
+        public int SampleCount(PbKey key) { return _ledger.CountOf(key); }
+
+        public int AllPeakSamples { get { return _ledger.CountOf(PbKey.AllPeak); } }
+
+        public int AscentSamples(int ascent) { return _ledger.CountOf(PbKey.Ascent(ascent)); }
+
+        public int SprintSamples(int biome) { return _ledger.CountOf(PbKey.SprintBiome(biome)); }
+
+        public int SegmentSamples(int biome) { return _ledger.CountOf(PbKey.BiomeSegment(biome)); }
+
         // ===== 达成时间 (Unix 毫秒, 0 表示无记录) =====
 
         public long AllPeakAtMs { get { return _ledger.AchievedAtOrZero(PbKey.AllPeak); } }

@@ -40,7 +40,26 @@ namespace PeakCSR
 
             if (session.State != CsMatchState.WaitingOpponent) return;
             if (session.OpponentVerified) return;
-            if (!_gw.IsHost) return;
+
+            bool connReadyAny = _gw.LiveConnected;
+            // 加入方: 房主可能是没装 PCSR 的原版玩家 (房号撞车/被邀请)
+            // 加入方无权踢人, 唯一正确动作是宽限期满后自己退房并作废
+            if (!_gw.IsHost)
+            {
+                if (!connReadyAny) return;
+                float joinStart = session.RoomEnteredAt;
+                if (joinStart <= 0f || Time.realtimeSinceStartup - joinStart < MatchSession.HandshakeGraceSeconds) return;
+                if (IsOpponentChannelAlive(session)) return;
+                // 本机收包链路可能压根没建好, 不能据此认定房主没装 PCSR
+                if (!session.EverReceivedPcsrPacket) return;
+
+                PcsrLog.LogWarning("[PeakCSR] 加入方握手宽限已满, 房主始终未发出任何 PCSR 包, "
+                    + "判定为原版房间, 主动退出 (房间=" + session.InviteCode + ")。");
+                session.StatusMessage = CsrLoc.T("status.host_not_pcsr");
+                _owner.Gateway.LeaveRace();
+                _owner.TearDownSession("host_not_pcsr");
+                return;
+            }
 
             // 刚被我们移出过同一名玩家: 冷却期内不再动手
             if (session.IsRecentlyKicked(session.OpponentSteamId)) return;
@@ -64,10 +83,20 @@ namespace PeakCSR
 
             // 反向护栏: 回读通道从未收到过任何 PCSR 包时, "对方沉默"同样可以由
             // 本机收包链路没建好来解释。这种局面下降级为只重发握手, 不踢人
+            //
+            // 注意: 该分支在宽限到期后每帧都成立, 诊断必须只打一次
             if (!session.EverReceivedPcsrPacket)
             {
-                PcsrLog.LogWarning("[PeakCSR] 握手宽限已满, 但本机实时通道从未收到过任何 PCSR 包,"
-                    + " 无法排除是本机收包链路未就绪, 暂不移出对手 (对手=" + session.OpponentName + ")。");
+                if (!session.SilentChannelDiagLogged)
+                {
+                    session.SilentChannelDiagLogged = true;
+                    PcsrLog.LogWarning("[PeakCSR] 握手宽限已满, 但本机实时通道从未收到过任何 PCSR 包,"
+                        + " 无法排除是本机收包链路未就绪, 暂不移出对手 (对手=" + session.OpponentName
+                        + " 已重发SYN=" + session.HandshakeSendCount + "次"
+                        + " 其中成功交给实时连接=" + session.HandshakeSendOkCount + "次"
+                        + " 房间=" + session.InviteCode + ")。"
+                        + " 若成功次数为 0, 说明实时 socket 未建立, 请检查代理是否接管了 WebSocket。");
+                }
                 return;
             }
 
@@ -103,12 +132,25 @@ namespace PeakCSR
 
         public void SendHandshakePacket(MatchSession session, string kind)
         {
-            string ratedFlag = session.IsRatedMatch ? "1" : "0";
             int myElo = 1000;
             MatchCoordinator coord = MatchCoordinator.Instance;
             if (coord != null && coord.Profile != null) myElo = coord.Profile.CurrentElo;
-            string msg = PcsrProtocol.PacketPrefix + kind + "|" + myElo + "|"
-                + Plugin.PluginVersion + "|" + (int)session.Format + "|" + ratedFlag;
+
+            // 顺带把云端下限转发给对手: 对手云端不可达时靠这一份兜底
+            string minSupported = "";
+            if (coord != null && coord.Ladder != null) minSupported = coord.Ladder.MinSupported;
+
+            // 本机违规模组清单: 白名单未到货时返回空串, 不会误伤对端
+            string myViolations = ModGateService.EncodeLocalViolations();
+
+            // 本机已知的房间规则是否为非原版
+            bool dirtyRules = session.RuleDowngraded || CustomRuleGuard.IsDirtyRace(_gw.CurrentRace);
+
+            // 走统一的编码器
+            string msg = kind == "ACK"
+                ? PcsrProtocol.EncodeAck(myElo, Plugin.PluginVersion, session.Format, session.IsRatedMatch, minSupported, myViolations, dirtyRules)
+                : PcsrProtocol.EncodeSyn(myElo, Plugin.PluginVersion, session.Format, session.IsRatedMatch, minSupported, myViolations, dirtyRules);
+
             session.HandshakeSendCount++;
             if (_gw.SendChat(msg))
             {

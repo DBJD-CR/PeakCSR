@@ -17,6 +17,8 @@ namespace PeakCSR
         // 序列化载体: 与 LadderSyncService.PendingReport 字段一一对应
         internal sealed class Record
         {
+            // 首次登记时刻
+            public long FirstSeenUnixSec;
             public string InviteCode = "";
             public string OpponentSteamId = "";
             public string OpponentName = "";

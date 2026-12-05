@@ -1,0 +1,111 @@
+name: '❓ 使用咨询 / 问题讨论'
+description: 提交咨询、排查思路或开放性讨论。
+title: '[Discussion] '
+labels: [ 'type/discussion' ]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢您抽出时间发起讨论！如果您暂时不能确定这是否是模组 Bug，或者希望先进行使用咨询、网络与配置排查、规则理解确认，都可以使用该模板。
+
+  - type: textarea
+    attributes:
+      label: 你想了解或确认什么？
+      description: 请描述你的目标、预期效果，或你当前想确认的问题。
+      placeholder: >
+        如: 我在使用中转节点时天梯榜一直转圈，但战报能正常结算，想确认这是网络问题还是云端异常。
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 当前实际情况
+      description: 请描述你目前观察到的现象、输出结果或不符合预期的行为。
+      placeholder: >
+        如: 排队 3 分钟没有匹配到对手，日志中反复出现握手超时。
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 你已经尝试过哪些方法？
+      description: 请简要说明你已经做过的排查、对照或临时处理方式。
+      placeholder: >
+        如: 已切换中转节点与直连、重启游戏、检查防火墙、对照 README 重新配置代理。
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 你目前对问题性质的判断
+      description: 这有助于我们判断后续应继续讨论、补文档，还是转为 Bug。
+      options:
+        - '不确定，想先确认是否为预期行为'
+        - '可能是模组 Bug，但还不能确定'
+        - '更像是网络、代理或云端连通性问题'
+        - '更像是安装、配置或前置模组问题'
+        - '更像是规则理解或文档表述问题'
+        - '怀疑是反作弊或完整性校验误判'
+    validations:
+      required: true
+
+  - type: input
+    attributes:
+      label: PeakCSR 模组版本
+      placeholder: '如: 0.6.7'
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 涉及的赛制（如与对局相关）
+      options:
+        - '与具体赛制无关'
+        - '全山标准局 (StandardAllPeak)'
+        - '高难天阶局 (HardcoreAscent4)'
+        - '单群系冲刺 (BiomeSprint)'
+        - '练习模式（非计分 / 边练边排）'
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 网络与云端连通情况
+      description: PCSR 的分数结算、天梯榜与 PB 同步都依赖 Cloudflare。
+      options:
+        - '云端正常（显示权威分）'
+        - '正在使用官方优先中转（默认）'
+        - '手动切到了直连 Cloudflare'
+        - '挂了梯子或游戏加速器'
+        - '直连 Cloudflare，可能存在干扰'
+        - '经常降级为本地离线模式'
+        - '不确定'
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 相关配置、日志或截图
+      description: 如 `BepInEx/LogOutput.log` 片段、`com.peakcsr.ranked1v1.cfg` 内容、界面截图等。涉及隐私信息时请先打码。
+      placeholder: >
+        请尽量提供能帮助定位问题的信息。
+      render: text
+
+  - type: checkboxes
+    attributes:
+      label: 你愿意在结论明确后提交 PR 或协助补充文档吗？
+      description: 这不是必需的，但如果你愿意参与后续修复或补充说明，会非常有帮助。
+      options:
+        - label: 是的，我愿意在问题明确后协助推进。
+
+  - type: checkboxes
+    attributes:
+      label: 行为准则
+      options:
+        - label: >
+            我已阅读并同意遵守该项目的 [贡献指南](https://github.com/DBJD-CR/PeakCSR/blob/main/CONTRIBUTING.md) 与 [行为准则](https://github.com/DBJD-CR/PeakCSR/blob/main/CODE_OF_CONDUCT.md)。
+          required: true
+
+  - type: markdown
+    attributes:
+      value: '感谢您填写我们的表单！'

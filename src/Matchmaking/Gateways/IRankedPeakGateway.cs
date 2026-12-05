@@ -45,6 +45,8 @@ namespace PeakCSR
         long AuthoritativeRunMs(int seed, int levelIndex);
         // RANKED 权威分段 (段名 + 累计用时); 同样只在本局记录匹配时返回, 否则为空
         List<RankedSplitRaw> AuthoritativeRunSplits(int seed, int levelIndex);
+        // RANKED RunSentinel 的反作弊完整性摘要
+        MatchIntegritySummary AuthoritativeRunIntegrity(int seed, int levelIndex);
 
         event Action<RaceInfo> RaceUpdated;
         event Action<ChatEntry> ChatEntryReceived;

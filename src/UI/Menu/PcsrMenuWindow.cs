@@ -76,7 +76,10 @@ namespace PeakCSR
             if (!_open) return;
             MatchCoordinator mc = MatchCoordinator.Instance;
             PracticeCoordinator pc = PracticeCoordinator.Instance;
-            bool practicing = pc != null && pc.IsActive && pc.Phase == PracticePhase.Running;
+            // 练习一旦开始进图 (Preparing 的加载阶段) 就收起面板
+            bool practicing = pc != null && pc.IsActive
+                && pc.Phase != PracticePhase.Inactive
+                && pc.Phase != PracticePhase.Switching;
             bool inGame = practicing || (mc != null && mc.IsInGamePhase);
 
             // 阶段恢复为非对局: 复位标记, 让下一局仍能享受一次自动收起
@@ -134,6 +137,12 @@ namespace PeakCSR
             UiKit.EnsureEventSystem();
             NativeUiFactory.GetCanvas();
 
+            // 面板打开切到高频心跳
+            CloudPresenceService presence = CloudPresenceService.Instance;
+            if (presence != null) presence.SetPanelOpen(true);
+
+            bool wasOpen = _open;
+
             if (_built && _root == null)
             {
                 _built = false;
@@ -144,6 +153,7 @@ namespace PeakCSR
             _root.gameObject.SetActive(true);
             _root.SetAsLastSibling();
             _open = true;
+            PcsrSfxUi.Opened(wasOpen);
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
             RefreshAll();
@@ -151,8 +161,13 @@ namespace PeakCSR
 
         public void Close()
         {
+            bool wasOpen = _open;
             if (_root != null) _root.gameObject.SetActive(false);
             _open = false;
+            PcsrSfxUi.Closed(wasOpen);
+            // 面板关闭降频: 只保留"不让别人看到我消失"的最低上报频率
+            CloudPresenceService presence = CloudPresenceService.Instance;
+            if (presence != null) presence.SetPanelOpen(false);
         }
 
         public void Toggle()
@@ -164,7 +179,8 @@ namespace PeakCSR
         private void Update()
         {
             if (!_open) return;
-            if (Input.GetKeyDown(KeyCode.Escape))
+            // 手册叠在本窗口之上时, Esc 只关手册
+            if (!HandbookView.IsAnyOpen && Input.GetKeyDown(KeyCode.Escape))
             {
                 Close();
                 return;
@@ -247,9 +263,10 @@ namespace PeakCSR
             CsrLoc.ToggleLanguage();
         }
 
+        // 手册是独立窗口, 这里只负责拉起, 不占用主窗口的 UI 树
         private void OnHelpClicked()
         {
-            PeakCsrPrompt.Info(CsrLoc.T("win.help.title"), CsrLoc.T("win.help.body"));
+            HandbookView.ShowWindow();
         }
 
         private void OnMyProfileClicked()

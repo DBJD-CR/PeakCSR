@@ -1,0 +1,25 @@
+# 换行符策略
+#
+# 背景: 本项目仅面向 Windows 构建与运行, .editorconfig 与 cloudflare/.prettierrc.json
+# 都声明了 CRLF。但 git 索引里实际存的是 LF, 而 Linux CI runner 默认按 LF 检出,
+# 于是 dotnet format 与 prettier 在 CI 上会全部报 ENDOFLINE 错误。
+#
+# 这里显式声明"检出为 CRLF", 让 Windows 本地与 Linux CI 拿到完全一致的工作区文件,
+# 同时 git 仍在索引里保持着 LF 的规范化存储 (text=auto), 不会污染 diff。
+
+* text=auto eol=crlf
+
+# Shell 脚本必须保持 LF, 否则在容器 / Linux 上会因 shebang 后的 \r 无法执行
+*.sh text eol=lf
+
+# 二进制资源: 禁止任何换行转换与文本差异统计
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.ogg binary
+*.wav binary
+*.woff binary
+*.woff2 binary
+*.dll binary
+*.zip binary

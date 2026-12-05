@@ -153,6 +153,8 @@ namespace PeakCSR
             if (Elo > EloEngine.EloClampMax) Elo = EloEngine.EloClampMax;
             if (Elo > PeakElo) PeakElo = Elo;
 
+            // actualScore 的语义边界: >0.75 胜, <0.25 负, 其余视为异常输入
+            // 异常值按败方处理而不新增平局, 避免与云端口径分叉
             if (actualScore > 0.75)
             {
                 Wins++;
@@ -160,17 +162,16 @@ namespace PeakCSR
                 if (Streak > BestStreak) BestStreak = Streak;
                 BumpModeStat(format, true);
             }
-            else if (actualScore < 0.25)
+            else
             {
+                if (actualScore >= 0.25)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 计分赛出现非 0/1 的比分 (" + actualScore
+                        + ")，按败方记账以与云端口径保持一致。");
+                }
                 Losses++;
                 Streak = Streak <= 0 ? Streak - 1 : -1;
                 BumpModeStat(format, false);
-            }
-            else
-            {
-                Draws++;
-                Streak = 0;
-                BumpModeGameOnly(format);
             }
             // 最常玩难度/模式完全由真实对局推导, 不需要玩家手选
             BumpPreferenceStats(format, ascent);
@@ -278,6 +279,26 @@ namespace PeakCSR
             }
             // 云端没给 country 时传 null/空, 保留本地现值;
             // 归一口径与本地一致, 非主权代码不会落盘
+            string normalizedCountry = PcsrCountries.Normalize(country);
+            if (!string.IsNullOrEmpty(normalizedCountry)) Country = normalizedCountry;
+            NormalizePreferences();
+            return true;
+        }
+
+        // 只合并偏好类字段, 不碰分数与战绩
+        public bool ApplyCloudPreferences(
+            int favoriteMap, int dislikedMap, int favoriteAscent, int favoriteFormat,
+            int biomeCount, string country)
+        {
+            if (favoriteMap >= 0 && favoriteMap < biomeCount) FavoriteMap = favoriteMap;
+            if (favoriteAscent > -900) FavoriteAscent = favoriteAscent;
+            if (favoriteFormat >= 0) FavoriteFormat = favoriteFormat;
+            // dislikedMap 传 -1 表示本次没有该值, 保留本地现值
+            if (dislikedMap != -1 && dislikedMap >= 0 && dislikedMap < biomeCount && dislikedMap != FavoriteMap)
+            {
+                DislikedMap = dislikedMap;
+            }
+            // country 传空表示本次没有该值, 保留本地现值
             string normalizedCountry = PcsrCountries.Normalize(country);
             if (!string.IsNullOrEmpty(normalizedCountry)) Country = normalizedCountry;
             NormalizePreferences();

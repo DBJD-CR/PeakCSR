@@ -1,0 +1,73 @@
+@font-face {
+  font-family: "Darumadrop One";
+  src: url("../assets/fonts/DarumadropOne-Regular.woff") format("woff");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  /* Primitive palette — twilight rock, paper and sunrise */
+  --sky-top: #040817;
+  --sky-low: #142046;
+  --paper: #131828;
+  --paper-edge: #1b2238;
+  --inset: #1d2337;
+  --inset-hi: #262e47;
+  --ink: #eef0f6;
+  --dim: #9aa1b5;
+  --faint: #7f879e;
+  --rule: rgba(238, 240, 246, .14);
+  --accent: #ff7a0f;
+  --accent-hi: #ff9a45;
+  --band: #3d63d6;
+  --band-hi: #5b80f0;
+  --live: #4ade80;
+  --loss: #ff6b5c;
+  --gold: #f2b705;
+  --silver: #aeb8c4;
+  --bronze: #c97d3c;
+
+  /* Semantic palette */
+  --page-bg: var(--sky-top);
+  --surface: var(--paper);
+  --surface-raised: var(--paper-edge);
+  --surface-inset: var(--inset);
+  --text-primary: var(--ink);
+  --text-secondary: var(--dim);
+  --text-tertiary: var(--faint);
+  --border-default: var(--rule);
+  --interactive: var(--accent);
+  --interactive-hover: var(--accent-hi);
+  --success: var(--live);
+  --danger: var(--loss);
+
+  /* Component tokens */
+  --shadow: 0 18px 50px rgba(0, 0, 0, .34);
+  --shadow-soft: 0 10px 28px rgba(0, 0, 0, .22);
+  --radius-xs: 7px;
+  --radius-sm: 10px;
+  --radius: 14px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --content: 1100px;
+  --font-body: "Avenir Next", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-hand: "Darumadrop One", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-display: var(--font-hand);
+  --font-mono: "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; }
+}

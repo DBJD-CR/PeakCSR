@@ -114,16 +114,23 @@ namespace PeakCSR
             _host.RefreshAll();
         }
 
+        // 难度步进只在当前赛制的合法区间内生效
+        private void StepAscent(int delta)
+        {
+            if (Mc == null) return;
+            int next = Mc.SelectedAscent + delta;
+            if (AscentBounds.IsInRange(Mc.SelectedFormat, next)) Mc.SelectedAscent = next;
+            _host.RefreshAll();
+        }
+
         private void OnAscentMinus()
         {
-            if (Mc != null) Mc.SelectedAscent = Mc.SelectedAscent - 1;
-            _host.RefreshAll();
+            StepAscent(-1);
         }
 
         private void OnAscentPlus()
         {
-            if (Mc != null) Mc.SelectedAscent = Mc.SelectedAscent + 1;
-            _host.RefreshAll();
+            StepAscent(1);
         }
 
         private void OnRatedToggled()
@@ -179,6 +186,12 @@ namespace PeakCSR
             UiKit.SetActive(_btnAscentPlus, idle);
             UiKit.SetActive(_lblAscent, true);
             UiKit.SetActive(_lblMultiplier, true);
+
+            // 到区间边界时按钮变灰: 保留可见, 让玩家看到"到头了", 而不是点了没反应
+            int minAscent, maxAscent;
+            AscentBounds.GetRange(Mc.SelectedFormat, out minAscent, out maxAscent);
+            _btnAscentMinus.interactable = idle && Mc.SelectedAscent > minAscent;
+            _btnAscentPlus.interactable = idle && Mc.SelectedAscent < maxAscent;
 
             if (_lblAscent != null)
             {

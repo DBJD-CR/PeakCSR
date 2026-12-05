@@ -14,3 +14,17 @@ export async function sha256Hex16(raw) {
   }
   return hex;
 }
+
+// 常量时间字符串比较 (用于 token 之类的机密比对)
+export function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const lenA = a.length;
+  const lenB = b.length;
+  const len = Math.max(lenA, lenB);
+  let diff = lenA ^ lenB;
+  for (let i = 0; i < len; i++) {
+    // 越界取到 NaN, |0 会折成 0, 不影响累积结果
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}

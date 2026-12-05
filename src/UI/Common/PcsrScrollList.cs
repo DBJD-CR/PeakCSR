@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
+using RankedPeak.Ui.Native;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
-using RankedPeak.Ui.Native;
 
 namespace PeakCSR
 {

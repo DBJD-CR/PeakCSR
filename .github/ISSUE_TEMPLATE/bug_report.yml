@@ -1,0 +1,172 @@
+name: '🐛 报告 Bug'
+description: 提交报告帮助我们定位问题。
+title: '[Bug] '
+labels: [ 'type/fix' ]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢您抽出时间报告问题！请尽量准确地描述现象。
+
+        > [!IMPORTANT]
+        > 提交前请先确认：1) 已搜索过现有 Issue；2) 已将模组更新到最新版本；3) 已在**仅安装 PCSR 与必需前置**的纯净环境中复现过一次。
+
+  - type: textarea
+    attributes:
+      label: 发生了什么
+      description: 描述你遇到的异常现象，以及你期望的结果。
+      placeholder: >
+        如: 排位局结束后双方都显示获胜，但云端只有一方加分。
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 如何复现？
+      description: 请写下能稳定触发该问题的具体步骤。
+      placeholder: >
+        1. 进入全山标准排位队列
+        2. 等待匹配成功后进入对局
+        3. 双方同时登顶
+        4. 观察到 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 问题发生在哪个阶段
+      description: 请选择最接近的一项。
+      options:
+        - '启动加载阶段（游戏启动 / 模组加载 / 前置检测）'
+        - '主菜单与 UI 交互'
+        - '匹配排队与大厅搜索'
+        - '建房与握手（SYN / ACK / PING）'
+        - '载图与倒计时'
+        - '跑图对局中（进度 / 换图投票 / 断线）'
+        - '结算与赛后战报'
+        - 'PB 台账与 BPT 推算'
+        - '云端天梯与个人档案'
+        - '不确定'
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 涉及的赛制
+      description: 请选择最接近的一项。
+      options:
+        - '全山标准局 (StandardAllPeak)'
+        - '高难天阶局 (HardcoreAscent4)'
+        - '单群系冲刺 (BiomeSprint)'
+        - '练习模式（非计分 / 边练边排）'
+        - '未进入对局 / 与赛制无关'
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 问题所属模块
+      description: 如果你不确定，保留默认选项即可。
+      options:
+        - '客户端模组本体'
+        - '云端天梯（Cloudflare Worker / D1）'
+        - 'ELO 结算、段位与分数口径'
+        - 'UI 布局、文案与中英切换'
+        - '反作弊与模组完整性校验'
+        - '不确定'
+    validations:
+      required: true
+
+  - type: input
+    attributes:
+      label: PeakCSR 模组版本
+      description: 见游戏内 PCSR 手册底部，或 Thunderstore 管理器中的版本号。
+      placeholder: '如: 0.6.7'
+    validations:
+      required: true
+
+  - type: input
+    attributes:
+      label: 前置模组版本
+      description: 请填写 PEAK RANKED 与 BepInEx 的版本。
+      placeholder: '如: PEAK RANKED 1.6.0 / BepInEx 5.4.75301'
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 安装方式
+      description: 请选择最接近的一项。
+      options:
+        - 'Thunderstore Mod Manager'
+        - 'r2modman'
+        - '手动解压到 BepInEx/plugins'
+        - '源码本地构建（build.ps1）'
+        - '其他'
+        - '不确定'
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 是否处于纯净模组环境
+      description: 排位对局对第三方模组有完整性校验，这会影响判定。
+      options:
+        - '仅安装 PCSR 与必需前置'
+        - '另外安装了其他模组（请在补充说明中列出）'
+        - '不确定'
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 云端连通性
+      description: 若问题与分数、天梯榜、云端核验相关，此项很关键。
+      options:
+        - '云端正常（显示权威分）'
+        - '正在使用官方优先中转（默认）'
+        - '手动切到了直连 Cloudflare'
+        - '挂了梯子或游戏加速器'
+        - '直连 Cloudflare'
+        - '离线降级为本地模式'
+        - '不确定 / 不适用'
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 报错日志
+      description: >
+        请提供 `BepInEx/LogOutput.log` 中相关片段，或按 `Ctrl + F9` 打开实时日志窗口后复制内容。
+        带 `[PeakCSR]` 前缀的行最有价值，日志长一点完全没关系。
+      placeholder: >
+        [PeakCSR] ...
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 补充说明与截图（可选）
+      description: 如配置文件、战报截图、对手 SteamID（可打码）、是否涉及多个玩家等。
+      placeholder: >
+        如: 同样的问题在对局 A 与对局 B 都出现过，两次都是天阶 6。
+
+  - type: checkboxes
+    attributes:
+      label: 你愿意提交 PR 吗？
+      description: 这不是必需的，但我们很乐意在贡献过程中为您提供指导，特别是如果你已经很好地理解了如何实现修复。
+      options:
+        - label: 是的，我愿意提交 PR!
+
+  - type: checkboxes
+    attributes:
+      label: 行为准则
+      options:
+        - label: >
+            我已阅读并同意遵守该项目的 [贡献指南](https://github.com/DBJD-CR/PeakCSR/blob/main/CONTRIBUTING.md) 与 [行为准则](https://github.com/DBJD-CR/PeakCSR/blob/main/CODE_OF_CONDUCT.md)。
+          required: true
+
+  - type: markdown
+    attributes:
+      value: '感谢您填写我们的表单！'

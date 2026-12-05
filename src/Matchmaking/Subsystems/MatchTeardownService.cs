@@ -1,6 +1,7 @@
 using System.Collections;
 using Peak.Network;
 using Photon.Pun;
+using RankedPeak.Services;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -68,11 +69,18 @@ namespace PeakCSR
                 {
                     MatchCoordinator mc = MatchCoordinator.Instance;
                     MatchSession s = mc != null ? mc.CurrentSession : null;
-                    if (s != null && !s.EnteredMatchSceneOnce)
+                    if (s != null)
                     {
-                        s.EnteredMatchSceneOnce = true;
-                        s.EnteredMatchSceneAt = Time.realtimeSinceStartup;
-                        PcsrLog.LogInfo("[PeakCSR] 已进入对局地图场景 " + name + "。");
+                        if (!s.EnteredMatchSceneOnce)
+                        {
+                            s.EnteredMatchSceneOnce = true;
+                            s.EnteredMatchSceneAt = Time.realtimeSinceStartup;
+                            // 日志窗口对玩家开放, 场景名等同地图身份, 结算前按闸门打码
+                            PcsrLog.LogInfo("[PeakCSR] 已进入对局地图场景 " + MapRevealGate.Mask(name) + "。");
+                        }
+                        // 每次进图都记下场景名, 供地图一致性校验用
+                        s.EnteredMatchSceneName = name;
+                        VerifyMapIdentity(s, name);
                     }
                 }
                 catch (System.Exception ex)
@@ -123,6 +131,33 @@ namespace PeakCSR
                 mc.Queue1v1();
             }
             _queueRoutineRunning = false;
+        }
+
+        // 进图后核对"本机加载的是不是本局那张图"
+        //
+        // 判据刻意选成"场景名确实命中了另一张图", 而不是"不等于期望场景"
+        private static void VerifyMapIdentity(MatchSession s, string sceneName)
+        {
+            if (s == null) return;
+            if (s.LevelIndex < 0) return;
+            if (string.IsNullOrEmpty(sceneName)) return;
+
+            int slots;
+            try { slots = MapCatalog.SlotCount; } catch { slots = 0; }
+            if (slots <= 0) return;
+
+            for (int i = 0; i < slots; i++)
+            {
+                if (i == s.LevelIndex) continue;
+                string other = "";
+                try { other = MapCatalog.GetSceneName(i) ?? ""; } catch { continue; }
+                if (string.IsNullOrEmpty(other)) continue;
+                if (!string.Equals(sceneName, other, System.StringComparison.OrdinalIgnoreCase)) continue;
+
+                s.FlagMapIdentityMismatch("实际场景=" + sceneName + " 属于槽位 " + i
+                    + ", 本局 levelIndex=" + s.LevelIndex);
+                return;
+            }
         }
 
         // 只认 Level_* 为对局地图 (与 RANKED 的 LiveChat 可见性判定同源)
@@ -240,6 +275,8 @@ namespace PeakCSR
                 {
                     // 本局已经把最常玩难度/模式的统计推进了一格, 先把它推上去再拉
                     ladder.PushDerivedPreferences();
+                    // 回主菜单是玩家主动触发的高频时机: 顺手把积压的 PB 推一次
+                    ladder.SyncPendingPbs();
                     ladder.RefreshLeaderboard(true);
                     ladder.RefreshHistory(true);
                     ladder.SyncMyCloudProfile();

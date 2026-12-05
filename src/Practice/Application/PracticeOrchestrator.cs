@@ -167,7 +167,7 @@ namespace PeakCSR.Practice
 
             // 单群系冲刺与排位建房保持同一取路口径
             System.Random rng = new System.Random(System.Guid.NewGuid().GetHashCode());
-            int roll() { return rng.Next(1, Mathf.Max(2, ResolveSprintBiomeCount())); }
+            int roll() { return SprintRoutePool.Roll(ascent, Mathf.Max(2, ResolveSprintBiomeCount()), rng); }
 
             _session.Reset();
             _session.Ruleset = PracticeRuleset.CreateFor(format, ascent, roll);

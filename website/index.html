@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#040817">
+  <meta name="description" content="PeakCSR：PEAK 1v1 实时排位天梯。查看冲线榜、最近对局、玩家战绩与 ELO 曲线。">
+  <title>PeakCSR 天梯｜PEAK 1v1 实时排位</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23131828'/%3E%3Ccircle cx='46' cy='18' r='8' fill='%23ff7a0f'/%3E%3Cpath d='M7 51 25 20l12 18 7-10 13 23Z' fill='%23eef0f6'/%3E%3Cpath d='m19 30 6-10 6 9-6-3Z' fill='%23ff9a45'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles/tokens.css">
+  <link rel="stylesheet" href="./styles/base.css">
+  <link rel="stylesheet" href="./styles/components.css">
+  <link rel="stylesheet" href="./styles/pages.css">
+</head>
+<body>
+  <a class="skip-link" href="#app">跳到主要内容</a>
+  <header class="site-header">
+    <div class="nav-shell">
+      <a class="brand" href="#/" aria-label="PeakCSR 天梯首页">
+        <svg class="brand-mark" viewBox="0 0 52 44" aria-hidden="true">
+          <circle cx="39" cy="10" r="7" fill="currentColor" class="brand-sun"/>
+          <path d="M2 40 19 9l12 18 7-10 12 23Z" fill="currentColor"/>
+          <path d="m13 20 6-11 7 11-7-4Z" class="brand-snow"/>
+        </svg>
+        <span class="brand-type">PeakCSR<small>天梯 · BASECAMP</small></span>
+      </a>
+      <nav class="tabs" id="tabs" aria-label="主导航">
+        <a href="#/" data-route="home">总览</a>
+        <a href="#/leaderboard" data-route="leaderboard">冲线榜</a>
+        <a href="#/matches" data-route="matches">对局</a>
+        <a href="#/presence" data-route="presence">在线</a>
+        <a href="#/players" data-route="players">玩家</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="app" class="site-main" tabindex="-1">
+    <div class="page-loading" aria-label="正在连接云端">
+      <div class="skeleton skeleton-hero"></div>
+      <div class="skeleton-grid"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-stats" id="foot-stats">正在连接云端数据</div>
+      <div class="footer-meta">
+        <div class="footer-brand"><span class="footer-peak">▲</span> PeakCSR <span>把每一次冲线，留在大本营。</span></div>
+        <div class="footer-refresh" id="foot-refresh"></div>
+      </div>
+    </div>
+  </footer>
+
+  <noscript><div class="noscript">PeakCSR 天梯需要 JavaScript 来读取实时数据，请在浏览器中启用 JavaScript。</div></noscript>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
