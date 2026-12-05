@@ -110,15 +110,17 @@ export async function settleEloOnDb(
   const loseModeCols = modeColumns(format, "losses");
 
   // 历史行放在批次最前且不使用 OR IGNORE
+  // 连胜快照: 作废回滚时靠它把 streak / best_streak 精确还原, 不做近似减法
   const batch = [
     db
       .prepare(
         `INSERT INTO settled_matches
        (match_key, invite_code, seed, winner_steam_id, loser_steam_id, winner_delta, loser_delta,
         win_elo_before, win_elo_after, lose_elo_before, lose_elo_after,
+        win_streak_before, lose_streak_before, win_best_streak_before,
         level_index, ascent, format, route, duration_ms, winner_progress, loser_progress,
         verify_method, is_void, settled_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       )
       .bind(
         key,
@@ -132,6 +134,9 @@ export async function settleEloOnDb(
         newWinElo,
         losePlayer.elo,
         newLoseElo,
+        Number(winPlayer.streak) || 0,
+        Number(losePlayer.streak) || 0,
+        Number(winPlayer.best_streak) || 0,
         levelIndex,
         ascent,
         format,
@@ -233,10 +238,13 @@ export async function recordVoidSettlement(
   verifyMethod,
 ) {
   // 作废局也要记录双方当时的 ELO, 否则历史面板会显示 0->0 这种无意义的分数
+  // 连胜同样留底, 保持两条写入路径的列语义一致
   const before = [];
+  const streakBefore = [];
   for (const id of [reporterId, opponentId]) {
-    const p = await db.prepare("SELECT elo FROM players WHERE steam_id = ?").bind(id).first();
+    const p = await db.prepare("SELECT elo, streak FROM players WHERE steam_id = ?").bind(id).first();
     before.push(p && p.elo ? p.elo : 0);
+    streakBefore.push(p && typeof p.streak === "number" ? p.streak : 0);
   }
   // 这里保持 OR IGNORE: 作废是"只记一笔、不加分"的语义, 重复申报不需要报错
   await db
@@ -244,9 +252,10 @@ export async function recordVoidSettlement(
       `INSERT OR IGNORE INTO settled_matches
      (match_key, invite_code, seed, winner_steam_id, loser_steam_id, winner_delta, loser_delta,
       win_elo_before, win_elo_after, lose_elo_before, lose_elo_after,
+      win_streak_before, lose_streak_before,
       level_index, ascent, format, route, duration_ms, winner_progress, loser_progress,
       verify_method, is_void, settled_at)
-     VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+     VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
     )
     .bind(
       key,
@@ -258,6 +267,8 @@ export async function recordVoidSettlement(
       before[0],
       before[1],
       before[1],
+      streakBefore[0],
+      streakBefore[1],
       levelIndex,
       ascent,
       format,

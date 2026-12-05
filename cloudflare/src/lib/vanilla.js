@@ -95,6 +95,28 @@ function toBool(v) {
   return false;
 }
 
+// PCSR 房间身份的云端判定
+const PCSR_MAGIC_BASE = 90000;
+const PCSR_MAGIC_SPAN = 60;
+
+export function isPcsrMagicAutoEndMs(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return false;
+  return n >= PCSR_MAGIC_BASE && n < PCSR_MAGIC_BASE + PCSR_MAGIC_SPAN;
+}
+
+// 三态语义与 checkRaceRulesOnly 一致:
+//   available=false     上游不可达 -> 调用方必须放行
+//   available && !pcsr  -> 确定不是 PCSR 房, 该局不能计入排位
+export async function checkPcsrRoomIdentity(env, inviteCode) {
+  const state = await fetchRaceState(env, inviteCode);
+  if (!state || !state.data || !state.data.race) {
+    return { available: false, isPcsr: false, reason: (state && state.reason) || "upstream-unavailable" };
+  }
+  const autoEndMs = state.data.race.autoEndMs;
+  return { available: true, isPcsr: isPcsrMagicAutoEndMs(autoEndMs), reason: "", autoEndMs };
+}
+
 // 独立的规则闸: 只问"这个房间的规则是不是原版", 与胜负无关
 //
 // 三态语义:

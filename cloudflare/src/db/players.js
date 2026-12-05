@@ -87,6 +87,38 @@ export async function getOrCreatePlayer(db, steamId, playerName, seedElo = 1000)
   return row;
 }
 
+// 权威档案快照: 结算应答顺带带回, 让客户端一次就能把
+// "分数 + 胜负统计" 对齐
+export async function playerSnapshot(db, steamId) {
+  const row = await db
+    .prepare(
+      `SELECT elo, peak_elo, wins, losses, draws, streak, best_streak,
+              wins_all_peak, losses_all_peak, wins_hardcore, losses_hardcore,
+              wins_sprint, losses_sprint
+       FROM players WHERE steam_id = ?`,
+    )
+    .bind(steamId)
+    .first();
+  if (!row) return null;
+  // 不带偏好类字段 (favorite_map / country ...): 客户端对这些字段的
+  // "缺失即保留本地现值"语义正好可以复用, 不必在这里多查一次
+  return {
+    elo: row.elo,
+    peak_elo: row.peak_elo,
+    wins: row.wins,
+    losses: row.losses,
+    draws: row.draws,
+    streak: row.streak,
+    best_streak: row.best_streak || 0,
+    wins_all_peak: row.wins_all_peak,
+    losses_all_peak: row.losses_all_peak,
+    wins_hardcore: row.wins_hardcore,
+    losses_hardcore: row.losses_hardcore,
+    wins_sprint: row.wins_sprint,
+    losses_sprint: row.losses_sprint,
+  };
+}
+
 // 建档时数据库列不能留空, 但也不能把占位名当作"玩家真名"存进去。
 // 统一存 "Player" 作为初始值, 之后被真实名字覆盖时才有意义。
 function safeInsertName(name) {

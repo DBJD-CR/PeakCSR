@@ -19,7 +19,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("recent", "void", "set-elo", "list-pbs", "delete-pb", "reset", "wipe")]
+    [ValidateSet("recent", "void", "purge-non-pcsr", "set-elo", "list-pbs", "delete-pb", "reset", "wipe")]
     [string]$Action,
 
     # Worker root URL (official priority relay by default)
@@ -45,6 +45,9 @@ param(
     #   MESA (mesa biome) = biome index 4
     [int]$Category = -1,
     [int]$SubKey = -1,
+
+    # purge-non-pcsr: dry run by default; pass -Execute to actually void
+    [switch]$Execute,
 
     # recent
     [int]$Limit = 20,
@@ -88,6 +91,13 @@ switch ($Action) {
         else {
             Write-Host "void requires -MatchKey, or -InviteCode plus -Seed" -ForegroundColor Red
             exit 1
+        }
+    }
+    "purge-non-pcsr" {
+        $payload.limit = $Limit
+        $payload.dryRun = -not $Execute
+        if (-not $Execute) {
+            Write-Host "DRY RUN: pass -Execute to actually void the matched matches." -ForegroundColor Yellow
         }
     }
     "set-elo" {

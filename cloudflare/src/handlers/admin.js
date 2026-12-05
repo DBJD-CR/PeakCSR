@@ -3,6 +3,7 @@
 import { jsonResp, matchKey } from "../lib/http.js";
 import { constantTimeEqual } from "../lib/crypto.js";
 import { modeRollbackColumns, isPlaceholderName } from "../db/players.js";
+import { checkPcsrRoomIdentity } from "../lib/vanilla.js";
 import rules from "../../../shared/rating-rules.json";
 
 // 与 handlers/pbs.js 保持一致的 PB 物理下限, 避免两处漂移
@@ -45,32 +46,7 @@ export async function handleAdmin(request, body, env) {
     if (!row) return jsonResp({ ok: false, error: "Match not found" }, 404);
     if (row.is_void) return jsonResp({ ok: true, status: "already_void" }, 200);
 
-    const winMode = modeRollbackColumns(row.format, "wins");
-    const loseMode = modeRollbackColumns(row.format, "losses");
-    const winGain = Number(row.winner_delta) || 0;
-    const loseGain = Number(row.loser_delta) || 0;
-
-    // 回滚 + 打作废标记同批次
-    // 顺序: 先把两条有守卫的回滚做掉, 最后才写标记
-    // 守卫条件引用 is_void = 0, 所以重复请求时回滚整段变成 no-op, 天然幂等
-    const guardSql = "EXISTS (SELECT 1 FROM settled_matches WHERE match_key = ? AND is_void = 0)";
-    const results = await env.DB.batch([
-      env.DB.prepare(
-        `UPDATE players SET elo = MAX(${rulesFloor()}, elo - ?),
-          wins = MAX(0, wins - 1), streak = CASE WHEN streak > 0 THEN streak - 1 ELSE 0 END,
-          ${winMode}, updated_at = ? WHERE steam_id = ? AND ${guardSql}`,
-      ).bind(winGain, now, row.winner_steam_id, key),
-      env.DB.prepare(
-        `UPDATE players SET elo = MAX(${rulesFloor()}, elo - ?),
-          losses = MAX(0, losses - 1), streak = CASE WHEN streak < 0 THEN streak + 1 ELSE 0 END,
-          ${loseMode}, updated_at = ? WHERE steam_id = ? AND ${guardSql}`,
-      ).bind(loseGain, now, row.loser_steam_id, key),
-      env.DB.prepare("UPDATE settled_matches SET is_void = 1 WHERE match_key = ? AND is_void = 0").bind(key),
-      // 作废局的分段一并清掉: 否则会出现"已作废但战报还能点开"的鬼数据
-      env.DB.prepare("DELETE FROM match_splits WHERE match_key = ?").bind(key),
-    ]);
-
-    // 最后一条的 changes 就是"本次是否真的抢到了作废权"
+    const results = await voidOneMatch(env, row, now);
     const marker = results && results[2];
     const claimed = !!(marker && marker.meta && marker.meta.changes > 0);
     if (!claimed) {
@@ -78,7 +54,6 @@ export async function handleAdmin(request, body, env) {
     }
 
     // 历史里保留原始增减 (审计可追溯), 作废通过 is_void 判定, 不再清零 delta
-
     await audit(env, action, JSON.stringify({ key, inviteCode: row.invite_code, seed: row.seed }), note, now);
     return jsonResp({ ok: true, status: "voided", matchKey: key }, 200);
   }
@@ -258,6 +233,37 @@ export async function handleAdmin(request, body, env) {
     return jsonResp({ ok: true, status: "updated", before: p.elo, after: clamped }, 200);
   }
 
+  // 批量清理脏局: 只清新版闸门判定的 not_pcsr_room
+  if (action === "purge-non-pcsr") {
+    const dryRun = body.dryRun !== false;
+    const limit = Math.min(500, Math.max(1, parseInt(body.limit || "200", 10)));
+
+    const q = await env.DB.prepare(
+      `SELECT * FROM settled_matches
+       WHERE is_void = 0 AND verify_method = 'not_pcsr_room'
+       ORDER BY settled_at DESC LIMIT ?`,
+    )
+      .bind(limit)
+      .all();
+    const candidates = q.results || [];
+
+    const targets = candidates.map(function (r) {
+      return { matchKey: r.match_key, inviteCode: r.invite_code, seed: r.seed, verifyMethod: r.verify_method };
+    });
+    if (dryRun) {
+      return jsonResp({ ok: true, status: "dry_run", count: targets.length, matches: targets }, 200);
+    }
+
+    let voided = 0;
+    for (const r of candidates) {
+      const results = await voidOneMatch(env, r, now);
+      const marker = results && results[2];
+      if (marker && marker.meta && marker.meta.changes > 0) voided++;
+    }
+    await audit(env, action, JSON.stringify({ voided, count: targets.length }), note, now);
+    return jsonResp({ ok: true, status: "voided", voided, count: targets.length, matches: targets }, 200);
+  }
+
   if (action === "reset" || action === "wipe") {
     // 测试期清库: reset = 清空对局与战绩, wipe = 连同玩家档案一起清空
     if (action === "wipe") {
@@ -363,6 +369,93 @@ export async function handleAdmin(request, body, env) {
   }
 
   return jsonResp({ ok: false, error: "Unknown action: " + action }, 400);
+}
+
+// 单场作废的回滚批次 (void 与批量清理共用)
+//
+// 四项要点:
+//   1) ELO 恢复成 win_elo_before, 而不是"当前值减 delta"
+//      对局之后玩家可能又打了几局, 直接减 delta 会把后面的局一起算错
+//      win_elo_after 比对保证只回滚"仍停在结算结果上"的档案, 天然幂等
+//   2) peak_elo 只在"峰值恰好等于这次结算结果"时回落, 否则保留后面创下的更高峰值
+//   3) 连胜同样恢复成结算前的快照, 不做加减近似
+//   4) 胜负场次/分赛制计数与 games_* 一并回退
+//
+// 连胜快照列为空的旧行 (加列之前的历史数据) 回落成占位: streak 按方向加减,
+// best_streak 不动 —— 宁可少改, 也不能凭空造一个最长连胜出来
+function voidOneMatch(env, row, now) {
+  const key = row.match_key;
+  const winMode = modeRollbackColumns(row.format, "wins");
+  const loseMode = modeRollbackColumns(row.format, "losses");
+  // 守卫引用 is_void = 0: 重复请求时整段回滚自动变成 no-op
+  const guardSql = "EXISTS (SELECT 1 FROM settled_matches WHERE match_key = ? AND is_void = 0)";
+  const winBefore = Number(row.win_elo_before) || 0;
+  const winAfter = Number(row.win_elo_after) || 0;
+  const loseBefore = Number(row.lose_elo_before) || 0;
+  const loseAfter = Number(row.lose_elo_after) || 0;
+  // null 表示这行产生于加列之前, 没有可用的连胜快照
+  const winStreakSnap =
+    row.win_streak_before === null || row.win_streak_before === undefined ? null : Number(row.win_streak_before);
+  const loseStreakSnap =
+    row.lose_streak_before === null || row.lose_streak_before === undefined ? null : Number(row.lose_streak_before);
+  const winBestSnap =
+    row.win_best_streak_before === null || row.win_best_streak_before === undefined
+      ? null
+      : Number(row.win_best_streak_before);
+
+  const winStreakExpr = winStreakSnap === null ? "CASE WHEN streak > 0 THEN streak - 1 ELSE 0 END" : "?";
+  const winBestExpr = winBestSnap === null ? "best_streak" : "MAX(?, best_streak)";
+  const loseStreakExpr = loseStreakSnap === null ? "CASE WHEN streak < 0 THEN streak + 1 ELSE 0 END" : "?";
+
+  const winArgs = [
+    winAfter,
+    winAfter,
+    winBefore,
+    Number(row.winner_delta) || 0,
+    winAfter,
+    winAfter,
+    winBefore,
+    winBefore,
+  ];
+  if (winStreakSnap !== null) winArgs.push(winStreakSnap);
+  if (winBestSnap !== null) winArgs.push(Math.max(0, winBestSnap));
+  winArgs.push(now, row.winner_steam_id, key);
+
+  const loseArgs = [
+    loseAfter,
+    loseAfter,
+    loseBefore,
+    Number(row.loser_delta) || 0,
+    loseAfter,
+    loseAfter,
+    loseBefore,
+    loseBefore,
+  ];
+  if (loseStreakSnap !== null) loseArgs.push(loseStreakSnap);
+  loseArgs.push(now, row.loser_steam_id, key);
+
+  return env.DB.batch([
+    env.DB.prepare(
+      `UPDATE players SET
+        elo = CASE WHEN ? > 0 AND elo = ? THEN ? ELSE MAX(${rulesFloor()}, elo - ?) END,
+        peak_elo = CASE WHEN ? > 0 AND peak_elo = ? THEN MAX(?, ?) ELSE peak_elo END,
+        wins = MAX(0, wins - 1),
+        streak = ${winStreakExpr},
+        best_streak = ${winBestExpr},
+        ${winMode}, updated_at = ? WHERE steam_id = ? AND ${guardSql}`,
+    ).bind(...winArgs),
+    env.DB.prepare(
+      `UPDATE players SET
+        elo = CASE WHEN ? > 0 AND elo = ? THEN ? ELSE MAX(${rulesFloor()}, elo - ?) END,
+        peak_elo = CASE WHEN ? > 0 AND peak_elo = ? THEN MAX(?, ?) ELSE peak_elo END,
+        losses = MAX(0, losses - 1),
+        streak = ${loseStreakExpr},
+        ${loseMode}, updated_at = ? WHERE steam_id = ? AND ${guardSql}`,
+    ).bind(...loseArgs),
+    env.DB.prepare("UPDATE settled_matches SET is_void = 1 WHERE match_key = ? AND is_void = 0").bind(key),
+    // 作废局的分段一并清掉: 否则会出现"已作废但战报还能点开"的鬼数据
+    env.DB.prepare("DELETE FROM match_splits WHERE match_key = ?").bind(key),
+  ]);
 }
 
 async function audit(env, action, payload, note, now) {

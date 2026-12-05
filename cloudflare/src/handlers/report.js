@@ -2,9 +2,9 @@
 import { jsonResp, clamp01, matchKey } from "../lib/http.js";
 import { sha256Hex16, SHARED_SALT } from "../lib/crypto.js";
 import { clampSeedElo } from "../domain/rating.js";
-import { getOrCreatePlayer } from "../db/players.js";
+import { getOrCreatePlayer, playerSnapshot } from "../db/players.js";
 import { settleEloOnDb, recordVoidSettlement } from "../db/settlement.js";
-import { verifyWithVanillaRaceServer, checkRaceRulesOnly } from "../lib/vanilla.js";
+import { verifyWithVanillaRaceServer, checkRaceRulesOnly, checkPcsrRoomIdentity } from "../lib/vanilla.js";
 
 // 完整性摘要解析与判定
 function intOf(v) {
@@ -189,6 +189,21 @@ function now0() {
   return Date.now();
 }
 
+// 结算应答统一附上权威档案快照 (分数 + 胜负统计)
+async function respWithSnapshot(env, steamId, payload, code = 200) {
+  let profile = null;
+  try {
+    profile = await playerSnapshot(env.DB, steamId);
+  } catch (e) {
+    console.warn(`[report] 读取权威档案快照失败 steamId=${steamId}: ${e && e.message ? e.message : e}`);
+  }
+  // 快照里的 elo 与应答里的 elo 同源, 但应答体是权威结果, 以它为准
+  if (profile && typeof payload.elo === "number" && payload.elo > 0) {
+    profile.elo = payload.elo;
+  }
+  return jsonResp(profile ? Object.assign({}, payload, { profile }) : payload, code);
+}
+
 // 后到上报者的分段补写
 async function mergeLateSplits(env, key, settledRow, reporterId, splitsJson, now) {
   if (!splitsJson || String(splitsJson).length <= 2) return;
@@ -316,7 +331,9 @@ export async function handleMatchReport(body, env) {
 
     const p = await getOrCreatePlayer(env.DB, reporterId, reporterName, reporterSeedElo);
     const isWinner = reporterId === existingSettled.winner_steam_id;
-    return jsonResp(
+    return respWithSnapshot(
+      env,
+      reporterId,
       {
         ok: true,
         status: "already_settled",
@@ -392,7 +409,9 @@ export async function handleMatchReport(body, env) {
       "integrity_blocked:" + integrity.reason,
     );
     const p = await getOrCreatePlayer(env.DB, reporterId, reporterName, reporterSeedElo);
-    return jsonResp(
+    return respWithSnapshot(
+      env,
+      reporterId,
       {
         ok: true,
         status: "settled_void",
@@ -431,7 +450,9 @@ export async function handleMatchReport(body, env) {
     const rowIsVoid = !committed || !!committed.is_void;
     const p = await getOrCreatePlayer(env.DB, reporterId, reporterName, reporterSeedElo);
     const rowIsWinner = !!committed && reporterId === committed.winner_steam_id;
-    return jsonResp(
+    return respWithSnapshot(
+      env,
+      reporterId,
       {
         ok: true,
         status: rowIsVoid ? "settled_void" : "already_settled",
@@ -475,6 +496,46 @@ export async function handleMatchReport(body, env) {
     opponentSplitsJson = sanitizeSplitsJson(oppSplitsRaw);
   }
 
+  // 房间身份前置闸: 必须是 PCSR 排位房才允许结算
+  const roomIdentity = await checkPcsrRoomIdentity(env, inviteCode);
+  if (roomIdentity.available && !roomIdentity.isPcsr) {
+    console.warn(
+      `[report] 拒绝结算 (房间不是 PCSR 排位房) key=${key} room=${inviteCode} ` +
+        `autoEndMs=${roomIdentity.autoEndMs} reporter=${reporterId}`,
+    );
+    await recordVoidSettlement(
+      env.DB,
+      key,
+      inviteCode,
+      seed,
+      reporterId,
+      opponentId,
+      levelIndex,
+      ascent,
+      format,
+      route,
+      durationMs,
+      reporterProgress,
+      opponentProgress,
+      now,
+      "not_pcsr_room",
+    );
+    const pr = await getOrCreatePlayer(env.DB, reporterId, reporterName, reporterSeedElo);
+    return respWithSnapshot(
+      env,
+      reporterId,
+      {
+        ok: true,
+        status: "settled_void",
+        verifyMethod: "not_pcsr_room",
+        isVoid: true,
+        elo: pr.elo,
+        delta: 0,
+      },
+      200,
+    );
+  }
+
   // 自定义规则前置闸: 必须在双端共识之前
   //
   // 双端共识通道不查上游, 两个作弊者都正常上报就能绕过一切验证
@@ -501,7 +562,9 @@ export async function handleMatchReport(body, env) {
       "custom_rules_blocked:" + rulesCheck.reason,
     );
     const p = await getOrCreatePlayer(env.DB, reporterId, reporterName, reporterSeedElo);
-    return jsonResp(
+    return respWithSnapshot(
+      env,
+      reporterId,
       {
         ok: true,
         status: "settled_void",
@@ -568,9 +631,7 @@ export async function handleMatchReport(body, env) {
 
   // 验证通道 C: 上报方自报失败
   //
-  // 这是唯一无需任何外部佐证就能安全采纳的单方结论:
-  // winner 不是上报者本人, 意味着上报者主动认输、自愿扣分。
-  // 作弊者在自我扣分这件事上没有动机, 所以不需要等对手或上游确认。
+  // winner 不是上报者本人, 意味着上报者主动认输、自愿扣分, 没有作弊动机
   if (!verifiedWinnerId && winnerId && winnerId === opponentId && reporterId !== winnerId) {
     verifiedWinnerId = winnerId;
     verifyMethod = "reporter_self_loss";
@@ -581,15 +642,7 @@ export async function handleMatchReport(body, env) {
 
   // 验证通道 D: 上报方自报胜利 (无任何外部佐证)
   //
-  // 刻意排在 A/B/C 之后: 能让双端共识或上游核验兜住的, 一律走前面三条,
-  // 这样库里 verify_method 能保留最有说服力的那份证据。
-  // 只有前面全都拿不到证据时, 才退到这条"信任上报方"的兜底。
-  //
-  // 取舍说明: 这条放弃了结果真实性校验, 换取"上报必定落地"。
-  // 唯一残留的约束来自签名本身 —— inviteCode 与 seed 必须与上报方自述一致,
-  // 且 winner 只能是这一局的两个参与者之一。因此它挡不住"自己开房自己打"。
-  // 所有走这条的局都会带 verifyMethod = reporter_self_win_unverified,
-  // 可用 admin 的 recent 动作按该值筛出来人工抽查, 必要时 void 回滚。
+  // 刻意排在 A/B/C 之后: 能让双端共识或上游核验兜住的, 一律走前面三条
   if (!verifiedWinnerId && winnerId && winnerId === reporterId) {
     verifiedWinnerId = winnerId;
     verifyMethod = "reporter_self_win_unverified";
@@ -668,7 +721,9 @@ export async function handleMatchReport(body, env) {
     if (!settled) throw err;
     const p = await getOrCreatePlayer(env.DB, reporterId, reporterName, reporterSeedElo);
     const isWinner = reporterId === settled.winner_steam_id;
-    return jsonResp(
+    return respWithSnapshot(
+      env,
+      reporterId,
       {
         ok: true,
         status: "already_settled",
@@ -684,7 +739,9 @@ export async function handleMatchReport(body, env) {
   const myNewElo = reporterId === verifiedWinnerId ? settlement.winnerElo : settlement.loserElo;
   const myDelta = reporterId === verifiedWinnerId ? settlement.winnerDelta : settlement.loserDelta;
 
-  return jsonResp(
+  return respWithSnapshot(
+    env,
+    reporterId,
     {
       ok: true,
       status: "settled",

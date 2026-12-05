@@ -56,8 +56,9 @@ namespace PeakCSR
             public string VoidReason;
             public int Attempts;
             public float NextAttemptAt;
-            // 首次登记时刻: 判定 pending 是否已长期卡死 (用于决定能否用云端权威分收敛)
-            public float FirstSeenAt = -1f;
+            // 首次登记时刻: 判定 pending 是否已长期卡死
+            // 用跨进程有意义的时间源
+            public long FirstSeenUnixSec;
             // 云端已返回 pending (受理但未结算): 说明请求是通的, 只是还差对手/上游
             public bool CloudAccepted;
             // 待核验轮询已走过的步数
@@ -69,7 +70,13 @@ namespace PeakCSR
         // 单局补传上限: 超过后放弃, 避免无限重投打爆 Worker 配额
         private const int MaxPendingAttempts = 200;
         // pending 超过这个时长仍未结算, 就认定补不回来了, 允许用云端权威分收敛本地
-        private const float PendingConvergeAgeSeconds = 1800f;
+        private const float PendingConvergeAgeSeconds = 600f;
+
+        // wall clock 秒, 用于判断 pending 的真实年龄 (跨进程重启依然有效)
+        private static long NowUnixSec()
+        {
+            return DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        }
         // 补传基础间隔与退避上限 (秒)
         private const float PendingRetryBaseSeconds = 45f;
         private const float PendingRetryMaxSeconds = 900f;
@@ -432,8 +439,8 @@ namespace PeakCSR
                     VoidReason = r.VoidReason ?? "",
                     // 跨进程恢复的条目重置尝试计数
                     Attempts = 0,
-                    // 跨进程恢复的条目从现在开始计龄, 不沿用磁盘里的旧时间戳
-                    FirstSeenAt = Time.realtimeSinceStartup,
+                    // 沿用磁盘里的首次登记时间: 重启不应该把已经等了很久的局"洗白"
+                    FirstSeenUnixSec = r.FirstSeenUnixSec > 0 ? r.FirstSeenUnixSec : NowUnixSec(),
                     NextAttemptAt = -1f
                 });
                 restored++;
@@ -453,6 +460,7 @@ namespace PeakCSR
                 PendingReport e = _pendingReports[i];
                 records.Add(new PendingReportStore.Record
                 {
+                    FirstSeenUnixSec = e.FirstSeenUnixSec,
                     InviteCode = e.InviteCode,
                     OpponentSteamId = e.OpponentSteamId,
                     OpponentName = e.OpponentName,
@@ -492,6 +500,8 @@ namespace PeakCSR
         {
             // 请求闸门泄漏兜底: 必须在加载状态看门狗之前跑, 否则后续请求全卡在排队
             try { CloudLadderClient.TickRequestSlotWatchdog(); } catch { }
+            // 快照因结算失效后的补偿重拉
+            TickMyProfileResync();
             // 加载状态兜底: 回调丢失时不至于永久卡在 Loading
             TickLoadingWatchdog();
             // 版本公告的周期刷新: 失败也要重试, 否则云端临时不可达会永久放行
@@ -626,7 +636,7 @@ namespace PeakCSR
                 VoidReason = voidReason ?? "",
                 Integrity = integrity,
                 Attempts = 0,
-                FirstSeenAt = Time.realtimeSinceStartup,
+                FirstSeenUnixSec = NowUnixSec(),
                 NextAttemptAt = Time.realtimeSinceStartup + PendingRetryDelay(0)
             });
             _cloudStatus = new CloudStatusView { Kind = CloudStatusKind.Pending };
@@ -639,17 +649,28 @@ namespace PeakCSR
         // 队列里最久的一条 pending 已经等待了多少秒; 空队列返回 0
         private float OldestPendingAgeSeconds()
         {
-            float now = Time.realtimeSinceStartup;
+            long now = NowUnixSec();
             float oldest = 0f;
             for (int i = 0; i < _pendingReports.Count; i++)
             {
                 PendingReport e = _pendingReports[i];
-                // 首次登记时刻缺失 (旧记录/跨进程恢复) 时按当前时间补记, 避免误判为"卡了很久"
-                if (e.FirstSeenAt < 0f) e.FirstSeenAt = now;
-                float age = now - e.FirstSeenAt;
+                // 首次登记时刻缺失 (老存档没有该列) 时按当前时间补记
+                if (e.FirstSeenUnixSec <= 0) e.FirstSeenUnixSec = now;
+                long age = now - e.FirstSeenUnixSec;
+                if (age < 0) age = 0;
                 if (age > oldest) oldest = age;
             }
             return oldest;
+        }
+
+        // 队列里是否还有"仍在密集撮合阶段"的条目
+        private bool AllPendingPollsExhausted()
+        {
+            for (int i = 0; i < _pendingReports.Count; i++)
+            {
+                if (_pendingReports[i].VerifyPolls < VerifyPollSeconds.Length) return false;
+            }
+            return true;
         }
 
         public int DroppedReportCount { get { return _droppedReportCount; } }
@@ -696,7 +717,9 @@ namespace PeakCSR
                         _pendingReports.Remove(e);
                         SavePendingReports();
                         ClearReportFailureStreak();
-                        if (!_profile.ApplyCloudAuthoritativeElo(delivered.AuthElo))
+                        // 与首投路径同一口径: 有权威档案快照就整份收敛,
+                        // 只覆盖分数会在这里留下"ELO 跟云端、胜负跟本地"的分裂
+                        if (!ApplySettledAuthoritative(delivered.Profile, delivered.AuthElo))
                         {
                             // 分数不可信: 队列条目已移除 (云端确实结算了), 但不污染本地档案
                             PcsrLog.LogWarning("[PeakCSR] 待补传战报补发结算但权威分不可信，保留本地档案。");
@@ -943,6 +966,46 @@ namespace PeakCSR
             if (!IsCloudConfigured()) return;
             // 在途去重: 重复请求会各自回灌一次, 后到的那次修订号已变, 只会刷一条"快照过期"
             if (_myProfileLoading) return;
+            // 有新请求在跑时, 之前排队的补偿重拉已被它覆盖
+            _myProfileResyncPending = false;
+            StartCoroutine(FetchMyProfileRoutine());
+        }
+
+        // 快照因"期间发生过结算"被丢弃后的补偿重拉
+        private bool _myProfileResyncPending;
+        private float _myProfileResyncAt = -1f;
+        private const float MyProfileResyncDelaySeconds = 0.5f;
+        // 同一局内允许的补拉次数上限: 防止极端时序下无限重试
+        private const int MyProfileResyncMaxPerSession = 3;
+        private int _myProfileResyncCount;
+
+        // 结算落地时清零补拉配额: 新的一局可以重新获得补偿机会
+        internal void ResetMyProfileResyncBudget()
+        {
+            _myProfileResyncCount = 0;
+        }
+
+        private void ScheduleMyProfileReSync()
+        {
+            if (!IsCloudConfigured()) return;
+            if (_myProfileResyncCount >= MyProfileResyncMaxPerSession) return;
+            if (_myProfileResyncPending) return;
+
+            _myProfileResyncPending = true;
+            _myProfileResyncAt = Time.realtimeSinceStartup + MyProfileResyncDelaySeconds;
+            _myProfileResyncCount++;
+        }
+
+        // 由 Update 驱动: 在途放开且到点就补一次
+        private void TickMyProfileResync()
+        {
+            if (!_myProfileResyncPending) return;
+            if (_myProfileLoading) return;
+            if (Time.realtimeSinceStartup < _myProfileResyncAt) return;
+
+            _myProfileResyncPending = false;
+            if (!IsCloudConfigured()) return;
+            PcsrLog.LogInfo("[PeakCSR] 自身档案快照因结算失效，正在补拉一次权威档案。");
             StartCoroutine(FetchMyProfileRoutine());
         }
 
@@ -1028,6 +1091,9 @@ namespace PeakCSR
                 CsrReportLookup hit = archive.TryFind(entry.InviteCode, entry.Seed);
                 if (hit.Found && hit.Data != null)
                 {
+                    // 归档里的 ELO 是本地乐观结算的结论, 与云端权威结算可能不同
+                    // 分段只有归档有, ELO 只有云端权威, 这里各取所长
+                    ApplyCloudEloVerdict(hit.Data, entry);
                     if (onDone != null) onDone(hit.Data, "local");
                     return;
                 }
@@ -1040,6 +1106,53 @@ namespace PeakCSR
                 return;
             }
             StartCoroutine(FetchReportDetailRoutine(entry, onDone));
+        }
+
+        // 用云端 history 行的权威 ELO 覆盖战报里的本地乐观值
+        private static void ApplyCloudEloVerdict(CsrPostMatchData data, CsrHistoryEntry h)
+        {
+            if (data == null || h == null) return;
+            // 云端没有有效分数时保留归档原值, 不要凭空写成 0
+            if (h.EloAfter <= 0) return;
+            data.OldElo = h.EloBefore;
+            data.NewElo = h.EloAfter;
+            data.TotalDelta = h.Delta;
+        }
+
+        // 结算应答落地后的战报校正
+        private void ApplySettledVerdictToPostMatch(int authElo)
+        {
+            CsrPostMatchData data = PostMatchReportView.LastPostMatch;
+            if (data == null) return;
+            if (data.IsVoid) return;
+            if (authElo <= 0) return;
+
+            // 云端口径的赛前分: 权威档案里带着结算后的分数, 但赛前分只能从差额反推
+            int localOld = data.OldElo;
+
+            // 本地与云端都认为这是同一局, 且本地 after 与权威 after 一致: 无需修正
+            if (data.NewElo == authElo) return;
+
+            int appliedDelta = authElo - localOld;
+            // 若反推的差额落在"本局合理的单次变动"之外, 说明本地 before 已被其它
+            // 路径改写过 (例如同一会话内多次结算), 此时以权威 after 为唯一事实,
+            // 并把 before 抬到"权威 after - 本地已应用的差额", 保证两者自洽
+            int localApplied = data.NewElo - localOld;
+            if (localApplied != 0 && Math.Abs(appliedDelta) > Math.Abs(localApplied) * 2 + 20)
+            {
+                data.OldElo = authElo - localApplied;
+            }
+
+            data.LocalEstimateNewElo = data.NewElo;
+            data.AuthNewElo = authElo;
+            data.CloudSettled = true;
+            data.CloudDrift = true;
+            data.NewElo = authElo;
+            data.TotalDelta = authElo - data.OldElo;
+            data.NewTier = TierCatalog.GetTierName(authElo);
+            PcsrLog.LogInfo("[PeakCSR] 战报已按云端权威结算校正: "
+                + data.OldElo + " -> " + authElo
+                + " (" + (data.TotalDelta >= 0 ? "+" : "") + data.TotalDelta + ")");
         }
 
         private IEnumerator FetchReportDetailRoutine(CsrHistoryEntry entry, Action<CsrPostMatchData, string> onDone)
@@ -1056,6 +1169,7 @@ namespace PeakCSR
             if (mine != null && mine.Count > 0)
             {
                 ApplyCloudSplits(data, mine, theirs);
+                ApplyCloudEloVerdict(data, entry);
                 PcsrLog.LogInfo("[PeakCSR] 战报分段已从云端取回 (" + mine.Count + " 段)。");
                 if (onDone != null) onDone(data, "cloud");
                 yield break;
@@ -1372,18 +1486,46 @@ namespace PeakCSR
                 if (onDone != null) onDone(BuildLocalProfile(steamId, false));
                 return;
             }
-            StartCoroutine(FetchProfileRoutine(steamId, p =>
+            StartCoroutine(FetchMyProfileExRoutine(steamId, (p, requestFailed) =>
             {
                 if (p != null)
                 {
                     if (onDone != null) onDone(p);
                     return;
                 }
-                // 云端还没有记录: 造一个本地骨架供界面展示, 保存昵称时服务端会自动建档
+                if (requestFailed)
+                {
+                    // 请求失败: 不造骨架也不缓存。手里有旧缓存就继续用,
+                    // 都没有就如实返回 null, 让界面显示"拉取失败"而不是伪造档案
+                    CloudProfile cached = CachedProfile(steamId);
+                    PcsrLog.LogInfo("[PeakCSR] 自身档案拉取请求失败，"
+                        + (cached != null ? "沿用已有缓存。" : "本次不构造本地骨架。"));
+                    if (onDone != null) onDone(cached);
+                    return;
+                }
+                // 云端确认没有记录: 造一个本地骨架供界面展示, 保存昵称时服务端会自动建档
                 CloudProfile local = BuildLocalProfile(steamId, false);
                 CacheProfile(steamId, local);
                 if (onDone != null) onDone(local);
             }));
+        }
+
+        // 拉自身档案, 额外回报"请求是否失败"
+        private IEnumerator FetchMyProfileExRoutine(string steamId, Action<CloudProfile, bool> onDone)
+        {
+            CloudProfile result = null;
+            bool requestFailed = true;
+            yield return _client.FetchProfileEx(steamId, delegate (CloudProfile p, int rank, bool failed)
+            {
+                result = p;
+                requestFailed = failed;
+                if (p != null)
+                {
+                    try { CacheProfile(steamId, p); }
+                    catch (Exception ex) { PcsrLog.LogWarning("[PeakCSR] 缓存云端档案失败: " + ex.Message); }
+                }
+            });
+            if (onDone != null) onDone(result, requestFailed);
         }
 
         public void SubmitSignedMatchReport(
@@ -1577,10 +1719,17 @@ namespace PeakCSR
         private void ApplyMyCloudProfile(string steamId, CloudProfile p, int revisionAtStart)
         {
             if (p == null) return;
-            // 只在"请求发出后本地权威分真的变过"时才丢
+            // 请求发出后本地权威分变过: 这份快照的分数/战绩已经过期, 不能整份采纳
+            // 但偏好类字段与战绩无关, 不跟着一起丢掉
             if (_profile.RatingRevision != revisionAtStart)
             {
-                PcsrLog.LogInfo("[PeakCSR] 自身档案快照已过期 (期间发生过结算)，丢弃本次回灌。");
+                bool prefsApplied = _profile.ApplyCloudPreferences(
+                    p.FavoriteMap, p.DislikedMap, p.FavoriteAscent, p.FavoriteFormat, p.Country);
+                PcsrLog.LogInfo("[PeakCSR] 自身档案快照已过期 (期间发生过结算)，分数与战绩本次不采纳"
+                    + (prefsApplied ? "，偏好字段已单独合并。" : "。"));
+
+                // 丢弃后必须补一次, 否则本地会永久停在乐观分
+                ScheduleMyProfileReSync();
                 return;
             }
 
@@ -1589,11 +1738,13 @@ namespace PeakCSR
             if (_pendingReports.Count > 0)
             {
                 // 未结算的对局会让云端权威分暂时落后于本地乐观分, 此时立刻采纳会造成
-                // "先回落、补传成功后又弹回"的数字跳动, 所以短窗口内保持原行为 (整份不动)
-                // 但若 pending 已长期卡死 (早就过了正常撮合窗口), 说明不会再补回来了,
-                // 这时用云端权威分收敛, 否则本地会永久停在漂移值上越偏越多
+                // "先回落、补传成功后又弹回"的数字跳动, 所以短窗口内先不采纳分数/战绩
+                // 偏好类字段与待核验无关, 任何时候都可以安全合并
+                _profile.ApplyCloudPreferences(
+                    p.FavoriteMap, p.DislikedMap, p.FavoriteAscent, p.FavoriteFormat, p.Country);
+
                 float oldestAge = OldestPendingAgeSeconds();
-                if (oldestAge >= PendingConvergeAgeSeconds)
+                if (oldestAge >= PendingConvergeAgeSeconds && AllPendingPollsExhausted())
                 {
                     if (_profile.ApplyCloudAuthoritativeElo(p.Elo))
                     {
@@ -1607,7 +1758,8 @@ namespace PeakCSR
                 {
                     PcsrLog.LogInfo("[PeakCSR] 有 " + _pendingReports.Count
                         + " 局待云端核验 (最久 " + Mathf.RoundToInt(oldestAge)
-                        + "s)，本轮不采纳云端权威档案 (保留本地结算结果 " + _profile.Record.Elo + " ELO)。");
+                        + "s)，本轮不采纳云端权威分数 (保留本地结算结果 " + _profile.Record.Elo
+                        + " ELO，偏好字段已合并)。");
                 }
                 return;
             }
@@ -1766,7 +1918,7 @@ namespace PeakCSR
                         return;
                     }
                     delivered = r;
-                    if (!_profile.ApplyCloudAuthoritativeElo(r.AuthElo))
+                    if (!ApplySettledAuthoritative(r.Profile, r.AuthElo))
                     {
                         // 云端回了结算但分数不合法: 记错误状态, 绝不落地
                         _cloudStatus = new CloudStatusView { Kind = CloudStatusKind.Error, Detail = "implausible_elo" };
@@ -1780,7 +1932,11 @@ namespace PeakCSR
                     else
                     {
                         _cloudStatus = new CloudStatusView { Kind = CloudStatusKind.Settled, Elo = r.AuthElo, Detail = r.VerifyMethod };
+                        // 云端权威分与本地乐观结算不一致时校正战报展示
+                        ApplySettledVerdictToPostMatch(r.AuthElo);
                     }
+                    // 这一局已经由云端收尾, 后续新局可以重新获得补偿重拉额度
+                    ResetMyProfileResyncBudget();
                     PcsrLog.LogInfo("[PeakCSR] 云端天梯权威结算完成 (" + r.VerifyMethod + ") -> 当前 ELO: " + r.AuthElo);
                     AnnounceCloudSettled(r.AuthElo, r.VerifyMethod);
                     RefreshLeaderboard();
@@ -1806,6 +1962,71 @@ namespace PeakCSR
         }
 
         // ===== 辅助 =====
+
+        // 结算应答的权威档案落地
+        private bool ApplySettledAuthoritative(CloudProfile snapshot, int authElo)
+        {
+            if (snapshot != null)
+            {
+                // 快照不带偏好/国籍, 由 ApplyCloudAuthoritativeState 的"缺失即保留"语义兜住:
+                // favoriteMap / dislikedMap 传 -1, favoriteAscent 传 -999, country 传空串
+                if (!_profile.ApplyCloudAuthoritativeState(
+                        authElo, snapshot.PeakElo, snapshot.Wins, snapshot.Losses, snapshot.Draws,
+                        snapshot.Streak, snapshot.BestStreak,
+                        snapshot.WinsAllPeak, snapshot.LossesAllPeak,
+                        snapshot.WinsHardcore, snapshot.LossesHardcore,
+                        snapshot.WinsSprint, snapshot.LossesSprint,
+                        -1, -1, -999, -1, ""))
+                {
+                    return false;
+                }
+                // 快照只有分数与战绩, 以现有档案为底的合并才安全
+                CloudProfile merged = MergeSnapshotIntoProfile(snapshot, authElo);
+                _myProfile = merged;
+                string steamId = SafeSteamId();
+                if (!string.IsNullOrEmpty(steamId)) CacheProfile(steamId, merged);
+                return true;
+            }
+            return _profile.ApplyCloudAuthoritativeElo(authElo);
+        }
+
+        // 把权威快照合并进现有档案: 分数与战绩取快照, 展示用字段保留现值
+        private CloudProfile MergeSnapshotIntoProfile(CloudProfile snapshot, int authElo)
+        {
+            CloudProfile current = _myProfile ?? new CloudProfile();
+            return new CloudProfile
+            {
+                SteamId = string.IsNullOrEmpty(current.SteamId) ? SafeSteamId() : current.SteamId,
+                // 昵称/Steam 名/偏好/排名快照都不带, 一律保留
+                PlayerName = current.PlayerName,
+                Nickname = current.Nickname,
+                FavoriteMap = current.FavoriteMap,
+                DislikedMap = current.DislikedMap,
+                FavoriteAscent = current.FavoriteAscent,
+                FavoriteFormat = current.FavoriteFormat,
+                Country = current.Country,
+                GlobalRank = current.GlobalRank,
+                GamesAllPeak = current.GamesAllPeak,
+                GamesHardcore = current.GamesHardcore,
+                GamesSprint = current.GamesSprint,
+                // 权威分数与战绩取快照
+                Elo = authElo,
+                PeakElo = snapshot.PeakElo,
+                Wins = snapshot.Wins,
+                Losses = snapshot.Losses,
+                Draws = snapshot.Draws,
+                Streak = snapshot.Streak,
+                // 与 ApplyCloudAuthoritativeState 的 best_streak 语义保持一致: 只增不减
+                BestStreak = Math.Max(snapshot.BestStreak, current.BestStreak),
+                WinsAllPeak = snapshot.WinsAllPeak,
+                LossesAllPeak = snapshot.LossesAllPeak,
+                WinsHardcore = snapshot.WinsHardcore,
+                LossesHardcore = snapshot.LossesHardcore,
+                WinsSprint = snapshot.WinsSprint,
+                LossesSprint = snapshot.LossesSprint,
+                Loaded = true
+            };
+        }
 
         private static string SafeSteamId()
         {
