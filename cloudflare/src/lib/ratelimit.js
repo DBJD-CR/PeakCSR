@@ -16,6 +16,7 @@ const POLICIES = {
   pbs: 30,
   admin: 5,
   read: 240,
+  presence: 60,
 };
 
 // bucket -> wrangler.toml 里 [[ratelimits]] 的 name

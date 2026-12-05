@@ -23,6 +23,12 @@ import { handleStats } from "./handlers/stats.js";
 import { handleSearch } from "./handlers/search.js";
 import { handleVersion } from "./handlers/version.js";
 import { handleEndpoints } from "./handlers/endpoints.js";
+import {
+  handlePresencePost,
+  handlePresenceSummary,
+  handlePresenceTrend,
+  handlePresenceScheduled,
+} from "./handlers/presence.js";
 
 // 边缘缓存 TTL (秒): 只给"陈旧几十秒无所谓"的聚合/公开端点用
 const EDGE_TTL = {
@@ -40,6 +46,7 @@ const BODY_LIMIT = {
   pbs: 64 * 1024,
   report: 128 * 1024,
   admin: 16 * 1024,
+  presence: 2 * 1024,
 };
 
 export default {
@@ -114,6 +121,21 @@ export default {
           return handlePbsGet(url, env);
         });
       }
+      // 在线状态: 心跳节奏很密但响应很小, 边缘缓存只给 summary 十几秒
+      if (url.pathname === "/api/presence/summary" && request.method === "GET") {
+        return await limited(env, request, "read", function () {
+          return serveWithEdgeCache(request, ctx, 10, function () {
+            return handlePresenceSummary(env);
+          });
+        });
+      }
+      if (url.pathname === "/api/presence/trend" && request.method === "GET") {
+        return await limited(env, request, "read", function () {
+          return serveWithEdgeCache(request, ctx, 60, function () {
+            return handlePresenceTrend(url, env);
+          });
+        });
+      }
 
       // ===== 写端点: 按端点独立限流 + 请求体上限 =====
       if (url.pathname === "/api/profile" && request.method === "POST") {
@@ -140,6 +162,12 @@ export default {
           return await handleAdmin(request, body, env);
         });
       }
+      if (url.pathname === "/api/presence" && request.method === "POST") {
+        return await limited(env, request, "presence", async function () {
+          const body = await readJsonBody(request, BODY_LIMIT.presence);
+          return await handlePresencePost(body, env);
+        });
+      }
 
       return jsonResp({ ok: false, error: "Not Found" }, 404);
     } catch (err) {
@@ -150,6 +178,15 @@ export default {
       // 未预期异常只回笼统文案: SQL 报错里会带表名与列名, 属于内部信息
       console.error("[fatal] " + (err && err.stack ? err.stack : err));
       return jsonResp({ ok: false, error: "Internal Error" }, 500);
+    }
+  },
+
+  // Cron Trigger: 每 5 分钟落一个在线趋势桶
+  async scheduled(event, env, ctx) {
+    try {
+      await handlePresenceScheduled(env);
+    } catch (err) {
+      console.error("[presence] 快照写入失败: " + (err && err.stack ? err.stack : err));
     }
   },
 };
