@@ -315,10 +315,12 @@ namespace PeakCSR
                 if (isEnd)
                 {
                     // 迷你跑终点篝火点亮即 EndGame, 时间就是完赛用时, 走完赛级来源
-                    session.Splits.ObserveCompletion(steamId, key, boundary, ms);
-                    PcsrLog.LogInfo("[PeakCSR] 篝火赛段记录: " + key + " @ " + ms + "ms (本局终点)");
+                    // 完赛用时先过墙钟下限校验, 防止计时器被重置后截短
+                    long peakMs = session.SanitizePeakMs(ms);
+                    session.Splits.ObserveCompletion(steamId, key, boundary, peakMs);
+                    PcsrLog.LogInfo("[PeakCSR] 篝火赛段记录: " + key + " @ " + peakMs + "ms (本局终点)");
                     // 顺手把完赛用时定下来, 后续胜负仲裁用它
-                    if (session.SelfPeakMs <= 0) session.SelfPeakMs = ms;
+                    if (session.SelfPeakMs <= 0) session.SelfPeakMs = peakMs;
                 }
                 else
                 {
