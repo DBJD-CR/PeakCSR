@@ -395,6 +395,55 @@ namespace PeakCSR
             _y = headTop + Mathf.Max(bodyH, 44f) + RowGap;
         }
 
+        // 文本框行: 左标题说明, 下方整行一个输入框 + 右侧提交按钮
+        // 提交后立即清空输入框, 密码类字段不在界面留痕
+        public void TextField(string title, string desc, int charLimit, Action<string> onCommit)
+        {
+            float headTop = _y;
+            float labelW = _width - SidePad * 2f;
+            float bodyH = BuildRowLabel(title, desc, labelW, headTop);
+
+            float fieldY = headTop + Mathf.Max(bodyH, 0f) + 6f;
+            const float btnW = 110f;
+            float fieldW = Mathf.Max(120f, labelW - btnW - 10f);
+
+            TMP_InputField input = PeakWindowStyle.CreateInputField(
+                _host, "FlowTf" + Mathf.RoundToInt(fieldY), "",
+                SidePad, fieldY, fieldW, 40f, 18f);
+            UiKit.ConfigurePlainInput(input, Mathf.Max(1, charLimit), false);
+            input.text = "";
+            // 回车提交: 输入框自带 Submit 事件, 点按钮与回车走同一条路径
+            TextMeshProUGUI submitLabel = null;
+            Button submit = PeakWindowStyle.CreatePill(_host, "FlowTfBtn" + Mathf.RoundToInt(fieldY),
+                CsrLoc.T("handbook.set.dev.submit"),
+                SidePad + fieldW + 10f, fieldY, btnW, 40f, 17f);
+            submitLabel = submit.GetComponentInChildren<TextMeshProUGUI>(true);
+
+            UnityAction commit = new UnityAction(delegate
+            {
+                string value = input != null ? input.text : "";
+                if (input != null) input.text = "";
+                if (onCommit != null) onCommit(value);
+            });
+            submit.onClick.AddListener(commit);
+            if (input != null) input.onSubmit.AddListener(new UnityAction<string>(delegate { commit.Invoke(); }));
+
+            _y = fieldY + 40f + RowGap;
+        }
+
+        // 动作按钮行: 整行里放一个左对齐按钮, 用于触发一次性操作
+        public void ActionButton(string text, Action onClick, float width = 0f)
+        {
+            float bw = width > 0f ? width : Mathf.Min(320f, _width - SidePad * 2f);
+            Button btn = PeakWindowStyle.CreatePill(_host, "FlowAct" + Mathf.RoundToInt(_y),
+                text, SidePad, _y, bw, 40f, 18f);
+            btn.onClick.AddListener(new UnityAction(delegate
+            {
+                if (onClick != null) onClick();
+            }));
+            _y += 40f + RowGap;
+        }
+
         // 键位显示名: 未绑定给明确文案, 其余直接用 KeyCode 枚举名
         public static string DescribeKey(KeyCode key)
         {

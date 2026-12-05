@@ -37,6 +37,12 @@ namespace PeakCSR
         private bool _pagesDirty;
         private Tab _tab = Tab.Quick;
 
+        // 开发者区域解锁态: 只活在本次会话内, 不落盘
+        private static bool _devUnlocked;
+        // 仅供本地打开调试面板的门禁, 与任何云端凭据无关
+        private const string DevPassword = "pcsr-dev";
+        private string _devMessage;
+
         private Button _tabQuick;
         private Button _tabRules;
         private Button _tabSettings;
@@ -458,6 +464,10 @@ namespace PeakCSR
                     g.Key(CsrLoc.T("handbook.set.menukey.title"), CsrLoc.T("handbook.set.menukey.desc"),
                         plugin.ToggleMenuKey, BeginCapture);
 
+                    g.Toggle(CsrLoc.T("handbook.set.streamer.title"), CsrLoc.T("handbook.set.streamer.desc"),
+                        delegate { return plugin.StreamerMode.Value; },
+                        delegate (bool v) { plugin.StreamerMode.Value = v; });
+
                     g.Toggle(CsrLoc.T("handbook.set.sfx.title"), CsrLoc.T("handbook.set.sfx.desc"),
                         delegate { return plugin.EnableSfx.Value; },
                         delegate (bool v) { plugin.EnableSfx.Value = v; });
@@ -523,9 +533,51 @@ namespace PeakCSR
                         plugin.LogWindowHotkey, BeginCapture);
                 }));
 
+            flow.Advance(BuildSettingGroup(flow,
+                CsrLoc.T("handbook.set.sec.dev"),
+                delegate (PcsrSettingsFlow g) { BuildDevGroup(g); }));
+
             // 初始选中态/滑条值/键位文案都由刷新回调写入, 内容全部建完跑一次
             flow.RefreshAll();
             EndFlow(area, flow);
+        }
+
+        // 开发者区域
+        private void BuildDevGroup(PcsrSettingsFlow g)
+        {
+            if (!_devUnlocked)
+            {
+                g.Note(CsrLoc.T("handbook.set.dev.hint"), 17f, PeakWindowStyle.TextMuted, 14f);
+                g.TextField(CsrLoc.T("handbook.set.dev.pass"), CsrLoc.T("handbook.set.dev.pass.desc"),
+                    32, OnDevPasswordCommit);
+                // 上一次提交的反馈 (成功/失败) 在整页重建后仍要能看到
+                if (!string.IsNullOrEmpty(_devMessage))
+                {
+                    g.Note(_devMessage, 16f, PeakWindowStyle.TextMuted, 12f);
+                }
+                return;
+            }
+
+            g.Note(CsrLoc.T("handbook.set.dev.preview"), 17f, PeakWindowStyle.Heading, 12f);
+            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.allpeak"),
+                delegate { PbBreakToast.ShowPreview(PbCategory.AllPeak); }, 260f);
+            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.ascent"),
+                delegate { PbBreakToast.ShowPreview(PbCategory.Ascent); }, 260f);
+            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.sprint"),
+                delegate { PbBreakToast.ShowPreview(PbCategory.SprintBiome); }, 260f);
+            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.segment"),
+                delegate { PbBreakToast.ShowPreview(PbCategory.BiomeSegment); }, 260f);
+        }
+
+        private void OnDevPasswordCommit(string value)
+        {
+            bool ok = value != null && value.Trim() == DevPassword;
+            _devUnlocked = ok;
+            _devMessage = CsrLoc.T(ok ? "handbook.set.dev.ok" : "handbook.set.dev.bad");
+            PcsrSfx.Play(PcsrSfxId.UiClick);
+            // 解锁后要立刻长出功能按钮: 原地销毁并重建设置页
+            DestroyPage((int)Tab.Settings);
+            SetTab(Tab.Settings);
         }
 
         // 当前生效的云端地址, 直接问客户端 (它会按接入点策略现算)
