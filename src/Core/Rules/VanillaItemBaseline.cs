@@ -35,23 +35,95 @@ namespace PeakCSR
         private static readonly HashSet<string> _reportedNames =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // 嵌入资源名 (必须与 csproj 里的 LogicalName 一致)
+        public const string EmbeddedResourceName = "PeakCSR.vanilla-items.json";
+
+        // 探不到基线后的重试间隔
+        private const int RetryIntervalMs = 5000;
+        private static long _lastAttemptTicks;
+        private static bool _missingLogged;
+
         // 加载基线。多次调用只做一次
-        public static void EnsureLoaded(string jsonFilePath)
+        //
+        // 三级回退:
+        //   1) 磁盘文件 (可编辑, 维护者手改优先)
+        //   2) DLL 内嵌副本 (随包必达, 与 rating-rules.json 同一套做法)
+        //   3) 均不可用 -> 不判定, 只报一次
+        public static void EnsureLoaded(string pluginDirOrFilePath)
         {
             if (_loaded) return;
-            _loaded = true;
-            _loadedPath = jsonFilePath ?? "";
 
-            if (string.IsNullOrEmpty(jsonFilePath) || !File.Exists(jsonFilePath))
+            long now = Environment.TickCount;
+            if (_lastAttemptTicks != 0 && now - _lastAttemptTicks < RetryIntervalMs) return;
+            _lastAttemptTicks = now;
+
+            string diskPath = ResolveDiskPath(pluginDirOrFilePath);
+            _loadedPath = diskPath ?? "";
+
+            if (!string.IsNullOrEmpty(diskPath) && File.Exists(diskPath))
             {
-                PcsrLog.LogInfo("[PeakCSR] 原版道具基线缺失 (" + (jsonFilePath ?? "?")
-                    + "), 道具校验将不产生任何判定。");
-                return;
+                try
+                {
+                    if (TryParse(File.ReadAllText(diskPath), diskPath)) return;
+                }
+                catch (Exception ex)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 原版道具基线读取失败 (" + diskPath + "): " + ex.Message);
+                }
             }
 
+            if (TryParseEmbedded()) return;
+
+            if (!_missingLogged)
+            {
+                _missingLogged = true;
+                PcsrLog.LogWarning("[PeakCSR] 原版道具基线在磁盘与内嵌资源中均不可用 ("
+                    + (string.IsNullOrEmpty(_loadedPath) ? "?" : _loadedPath)
+                    + "), 道具校验将不产生任何判定。请重装本模组版本。");
+            }
+        }
+
+        // 传目录就按约定文件名拼; 传文件就直接用
+        public static string ResolveDiskPath(string pathOrDir)
+        {
+            if (string.IsNullOrEmpty(pathOrDir)) return "";
             try
             {
-                string text = File.ReadAllText(jsonFilePath);
+                if (Directory.Exists(pathOrDir)) return Path.Combine(pathOrDir, FileName);
+            }
+            catch
+            {
+            }
+            return pathOrDir;
+        }
+
+        private static bool TryParseEmbedded()
+        {
+            try
+            {
+                System.Reflection.Assembly asm = typeof(VanillaItemBaseline).Assembly;
+                using (Stream stream = asm.GetManifestResourceStream(EmbeddedResourceName))
+                {
+                    if (stream == null) return false;
+                    using (StreamReader reader = new StreamReader(stream))
+                    {
+                        return TryParse(reader.ReadToEnd(), "内嵌资源");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 读取内嵌道具基线失败: " + ex.Message);
+                return false;
+            }
+        }
+
+        // 解析一份基线文本; source 只用于日志溯源
+        private static bool TryParse(string text, string source)
+        {
+            _buckets.Clear();
+            try
+            {
                 JObject root = JObject.Parse(text);
                 // 支持两种形态: { "buckets": { "0.9.0": { "names": [...] } } }
                 // 以及单桶 { "gameVersion": "0.9.0", "names": [...] }
@@ -81,24 +153,27 @@ namespace PeakCSR
                         _buckets[key] = set;
                     }
                 }
-
-                if (_buckets.Count == 0)
-                {
-                    PcsrLog.LogInfo("[PeakCSR] 原版道具基线文件存在, 但还没有任何版本桶"
-                        + " (道具校验暂不判定, 进对局后会自动导出可粘贴的桶)。");
-                }
-                else
-                {
-                    PcsrLog.LogInfo("[PeakCSR] 原版道具基线已加载: " + _buckets.Count + " 个版本桶 ["
-                        + string.Join(", ", new List<string>(_buckets.Keys).ToArray()) + "]");
-                }
             }
             catch (Exception ex)
             {
                 // 解析失败等同于没有基线: 只记录, 不影响对局
-                PcsrLog.LogWarning("[PeakCSR] 原版道具基线解析失败, 道具校验不产生判定: " + ex.Message);
+                PcsrLog.LogWarning("[PeakCSR] 原版道具基线解析失败 (" + source + "), 道具校验不产生判定: " + ex.Message);
                 _buckets.Clear();
+                return false;
             }
+
+            if (_buckets.Count == 0)
+            {
+                PcsrLog.LogInfo("[PeakCSR] 原版道具基线文件存在, 但还没有任何版本桶"
+                    + " (道具校验暂不判定, 进对局后会自动导出可粘贴的桶)。来源=" + source);
+                return false;
+            }
+
+            _loaded = true;
+            _loadedPath = source;
+            PcsrLog.LogInfo("[PeakCSR] 原版道具基线已加载: " + _buckets.Count + " 个版本桶 ["
+                + string.Join(", ", new List<string>(_buckets.Keys).ToArray()) + "] 来源=" + source);
+            return true;
         }
 
         private static HashSet<string> ReadNames(JObject bucket)

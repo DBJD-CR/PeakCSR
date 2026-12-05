@@ -228,6 +228,21 @@ if (Test-Path $VanillaItemsSource) {
 if (Test-Path $SfxPackSource) {
     Copy-Item -Path $SfxPackSource -Destination (Join-Path $tempPack "audio") -Recurse -Force
 }
+
+# 打包硬自检: 缺任何一个必需文件立即失败
+if (-not (Test-Path $VanillaItemsSource)) {
+    throw "打包中止: 缺少 $VanillaItemsSource"
+}
+$RequiredArtifacts = @("PeakCSR.dll", "manifest.json", "README.md", "vanilla-items.json")
+foreach ($artifact in $RequiredArtifacts) {
+    if (-not (Test-Path (Join-Path $tempPack $artifact))) {
+        throw "打包中止: zip 缺少必需文件 $artifact"
+    }
+}
+if (-not (Test-Path (Join-Path $tempPack "audio"))) {
+    throw "打包中止: zip 缺少 audio 目录"
+}
+
 Compress-Archive -Path "$tempPack\*" -DestinationPath $zipPath -Force
 Remove-Item $tempPack -Recurse -Force
 

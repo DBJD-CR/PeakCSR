@@ -43,6 +43,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="shared\rating-rules.json" LogicalName="PeakCSR.rating-rules.json" />
+    <!-- 原版道具基线: 嵌入 DLL 作为磁盘文件的兜底 -->
+    <EmbeddedResource Include="shared\vanilla-items.json" LogicalName="PeakCSR.vanilla-items.json" />
     <!-- 开赛冷知识词库: LogicalName 必须与 VanillaTipCatalog.ResourceName 一致 -->
     <EmbeddedResource Include="assets\tips\vanilla-tips.txt" LogicalName="PeakCSR.vanilla-tips.txt" />
     <!-- 国旗位图: 不写 LogicalName, 交给 SDK 默认命名 -->

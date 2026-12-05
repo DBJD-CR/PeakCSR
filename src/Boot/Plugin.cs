@@ -32,6 +32,8 @@ namespace PeakCSR
         public BepInEx.Configuration.ConfigEntry<bool> EnablePbToast;
         // 开赛冷知识播报开关
         public BepInEx.Configuration.ConfigEntry<bool> EnableTips;
+        // 主播模式: HUD 里对手 ID 换别名, 只动本地显示
+        public BepInEx.Configuration.ConfigEntry<bool> StreamerMode;
 
         // 日志窗口: 启动游戏时自动拉一个独立终端实时 tail BepInEx/LogOutput.log
         public BepInEx.Configuration.ConfigEntry<bool> LogWindowAutoOpen;
@@ -57,6 +59,7 @@ namespace PeakCSR
             SfxVolume = _config.SfxVolume;
             EnablePbToast = _config.EnablePbToast;
             EnableTips = _config.EnableTips;
+            StreamerMode = _config.StreamerMode;
             LogWindowAutoOpen = _config.LogWindowAutoOpen;
             LogWindowFilterPeakCsr = _config.LogWindowFilterPeakCsr;
             LogWindowHotkey = _config.LogWindowHotkey;
@@ -113,6 +116,11 @@ namespace PeakCSR
             // 结算上报通道: 协调器必须持有天梯服务引用, 否则战报永远不会提交
             _coordinator.Ladder = ladder;
 
+            // 在线状态上报: 面板数据源
+            CloudPresenceService presence = go.AddComponent<CloudPresenceService>();
+            presence.Initialize(cloudClient);
+            _coordinator.Presence = presence;
+
             // 重扫出来的 PB 必须尽早推上云端
             if (rescanRefreshed > 0) ladder.SyncPendingPbs();
 
@@ -152,11 +160,26 @@ namespace PeakCSR
             // ModQuarantine 白名单自检
             QuarantineSelfCheck.Start();
 
-            // 原版道具基线: 随包发布在插件目录, 缺失或解析失败都不影响启动
+            // 原版道具基线: 优先读 DLL 同目录的磁盘文件, 缺失时回退到内嵌副本。
             try
             {
-                VanillaItemBaseline.EnsureLoaded(
-                    System.IO.Path.Combine(Paths.PluginPath, "DBJD-CR-PeakCSR", "vanilla-items.json"));
+                string pluginDir = "";
+                try
+                {
+                    string asmPath = typeof(Plugin).Assembly.Location;
+                    if (!string.IsNullOrEmpty(asmPath))
+                    {
+                        pluginDir = System.IO.Path.GetDirectoryName(asmPath) ?? "";
+                    }
+                }
+                catch
+                {
+                }
+                if (string.IsNullOrEmpty(pluginDir))
+                {
+                    pluginDir = System.IO.Path.Combine(Paths.PluginPath, "DBJD-CR-PeakCSR");
+                }
+                VanillaItemBaseline.EnsureLoaded(pluginDir);
             }
             catch (Exception ex)
             {

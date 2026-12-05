@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using HarmonyLib;
 using Photon.Pun;
 using UnityEngine;
@@ -157,9 +158,15 @@ namespace PeakCSR
         }
 
         // 本地生成手持物件: EquipSlot / RPC_SpawnItemInHandMaster
-        [HarmonyPatch(typeof(PhotonNetwork), "Instantiate", new Type[] { typeof(string), typeof(Vector3), typeof(Quaternion), typeof(byte) })]
+        // 这里按方法名取全部重载, 只挂参数前缀匹配的那一个。
+        [HarmonyPatch]
         public static class HandItemProbePatch
         {
+            public static MethodBase TargetMethod()
+            {
+                return FindByParamPrefix("Instantiate", typeof(string), typeof(Vector3), typeof(Quaternion));
+            }
+
             public static void Postfix(ref GameObject __result)
             {
                 try
@@ -178,9 +185,15 @@ namespace PeakCSR
         }
 
         // 房主把物件投放到场景: DropItemRpc 内部走的就是这条
-        [HarmonyPatch(typeof(PhotonNetwork), "InstantiateItemRoom", new Type[] { typeof(string), typeof(Vector3), typeof(Quaternion) })]
+        // 同上: InstantiateItemRoom 实际还带 warnIfNotHost 可选参数
+        [HarmonyPatch]
         public static class RoomItemProbePatch
         {
+            public static MethodBase TargetMethod()
+            {
+                return FindByParamPrefix("InstantiateItemRoom", typeof(string), typeof(Vector3), typeof(Quaternion));
+            }
+
             public static void Postfix(ref GameObject __result)
             {
                 try
@@ -197,6 +210,38 @@ namespace PeakCSR
                 {
                 }
             }
+        }
+
+        // 按方法名 + 参数前缀找唯一重载
+        // 返回值不是 GameObject 的重载 (例如返回 void) 一律排除, Postfix 靠它取结果
+        internal static MethodBase FindByParamPrefix(string name, params Type[] prefix)
+        {
+            try
+            {
+                MethodInfo[] all = typeof(PhotonNetwork).GetMethods(
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                for (int i = 0; i < all.Length; i++)
+                {
+                    MethodInfo m = all[i];
+                    if (!string.Equals(m.Name, name, StringComparison.Ordinal)) continue;
+                    if (m.ReturnType != typeof(GameObject)) continue;
+
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length < prefix.Length) continue;
+
+                    bool ok = true;
+                    for (int k = 0; k < prefix.Length; k++)
+                    {
+                        if (ps[k].ParameterType != prefix[k]) { ok = false; break; }
+                    }
+                    if (ok) return m;
+                }
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 探针目标定位失败 " + name + ": " + ex.Message);
+            }
+            return null;
         }
     }
 
