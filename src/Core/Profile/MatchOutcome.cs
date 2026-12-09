@@ -88,6 +88,8 @@ namespace PeakCSR
         public int LocalEstimateNewElo;
         public int BaseDelta;
         public int ProgressBonus;
+        // 算分明细是否真的存在
+        public bool HasBreakdown;
         // 保底 / 上限钳制带来的附加修正 (总变动 - 基础 - 进度补偿)
         public int FloorAdjust;
         public int MinWinDelta;

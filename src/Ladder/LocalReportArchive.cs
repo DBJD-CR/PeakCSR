@@ -233,6 +233,8 @@ namespace PeakCSR
                 BaseDelta = r.BaseDelta,
                 ProgressBonus = r.ProgressBonus,
                 FloorAdjust = r.FloorAdjust,
+                // 归档是唯一存着明细的地方, 回看必须据此标记
+                HasBreakdown = true,
                 MinWinDelta = r.MinWinDelta,
                 ModeMultiplier = r.ModeMultiplier > 0 ? r.ModeMultiplier : 1.0,
                 AntiBoostNote = r.AntiBoostNote ?? "",

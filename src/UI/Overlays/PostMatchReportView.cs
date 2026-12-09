@@ -1,3 +1,4 @@
+using System;
 using RankedPeak.Ui.Native;
 using TMPro;
 using UnityEngine;
@@ -67,8 +68,16 @@ namespace PeakCSR
         {
             if (!_postOpen || _postData == null) return;
             if (authElo <= 0) return;
-            if (_postData.IsVoid) return;
             if (_postData.CloudSettled && _postData.AuthNewElo == authElo) return;
+
+            // 作废局: 分数不变, 但要落"已核验"标记并重绘
+            if (_postData.IsVoid)
+            {
+                _postData.CloudSettled = true;
+                _postData.AuthNewElo = authElo;
+                RepaintFromData();
+                return;
+            }
 
             // 权威分落在本地预估区间外, 说明本地算分基点与云端不一致
             int expectedLow = Mathf.Min(_postData.OldElo, _postData.NewElo);
@@ -95,6 +104,15 @@ namespace PeakCSR
             PcsrLog.LogInfo("[PeakCSR] 战报已按云端权威分校正: " + _postData.OldElo + " -> " + authElo
                 + " (" + (_postData.TotalDelta >= 0 ? "+" : "") + _postData.TotalDelta + ")");
             ApplyAuthoritativeCorrection();
+        }
+
+        // 外部 (云端结算应答) 已把权威分写进 LastPostMatch 时, 让已打开的窗口就地重绘
+        public static void RepaintFromData()
+        {
+            PostMatchReportView inst = Instance;
+            if (inst == null) return;
+            if (!inst._postOpen || inst._postData == null) return;
+            inst.ApplyAuthoritativeCorrection();
         }
 
         // 只改数值与进度条, 不动分段表 (分段与 ELO 无关)
@@ -205,9 +223,14 @@ namespace PeakCSR
             }
             if (_postSubtitle != null)
             {
-                _postSubtitle.text = CsrLoc.T("post.subtitle",
+                string sub = CsrLoc.T("post.subtitle",
                     data.InviteCode, MatchNaming.GetAscentShortName(data.Ascent),
                     data.LevelIndex, data.BiomeLabel, data.Seed);
+                if (!string.IsNullOrEmpty(data.OpponentName))
+                {
+                    sub += "   ·   " + CsrLoc.T("report.opponent", data.OpponentName);
+                }
+                _postSubtitle.text = sub;
             }
 
             // ELO 数字滚动
@@ -603,11 +626,14 @@ namespace PeakCSR
             {
                 return CsrLoc.T("post.splits.missing");
             }
-            if (fraction > 0.001f)
-            {
-                return CsrLoc.T("post.splits.stopped", Mathf.RoundToInt(fraction * 100f));
-            }
-            return CsrLoc.T("post.splits.unreached");
+            // 止步比例只可能在 (0,1) 开区间内出现
+            // 这里再夹一次, 保证"止步 100%"这种自相矛盾的文案不可能显示出来
+            float shown = fraction;
+            if (shown < 0f) shown = 0f;
+            if (shown > 0.99f) shown = 0.99f;
+            int percent = Mathf.RoundToInt(shown * 100f);
+            if (percent <= 0) return CsrLoc.T("post.splits.unreached");
+            return CsrLoc.T("post.splits.stopped", percent);
         }
 
         // 再来一局: 回主菜单并在到达后自动开始匹配 (沿用上一把的赛制/难度/计分设置)
