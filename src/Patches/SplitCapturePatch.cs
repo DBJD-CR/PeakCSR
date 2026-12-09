@@ -93,7 +93,11 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 分段打卡采集异常: " + ex.Message);
+                // 进度点每帧采样, 确定性异常必须一次性输出
+                if (DiagOnce.First("split.capture"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 分段打卡采集异常: " + DiagOnce.Describe(ex, "split.capture"));
+                }
             }
         }
 

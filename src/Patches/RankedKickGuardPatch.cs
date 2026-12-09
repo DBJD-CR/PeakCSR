@@ -39,8 +39,8 @@ namespace PeakCSR
         public static void OnBlocked(RaceInfo race, string targetName, string targetSteamId, bool ban)
         {
             _blockedCount++;
-            PcsrLog.LogWarning("[PeakCSR] 已拦截 PCSR 排位房内移出玩家的请求: 目标=" + targetName
-                + " steamId=" + targetSteamId
+            PcsrLog.LogWarning("[PeakCSR] 已拦截 PCSR 排位房内移出玩家的请求: 目标="
+                + PcsrDisplayName.ForLog(targetSteamId, targetName)
                 + " 方式=" + (ban ? "拉黑" : "移出")
                 + " 房间=" + (race != null ? race.InviteCode : "?")
                 + " 状态=" + (race != null ? race.Status : "?")

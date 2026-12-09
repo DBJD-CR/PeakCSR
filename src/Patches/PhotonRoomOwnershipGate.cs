@@ -151,7 +151,7 @@ namespace PeakCSR
                 catch
                 {
                 }
-                session.StatusMessage = "检测到对局房间被第三方占用，本局已作废。";
+                session.StatusMessage = CsrLoc.T("status.room_hijacked_void");
             }
 
             // 退出这个不该呆的房间. 只退房不切场景,

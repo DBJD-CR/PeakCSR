@@ -80,7 +80,11 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 进度修正补丁异常: " + ex.Message);
+                // 进度每帧求值, 确定性异常必须一次性输出
+                if (DiagOnce.First("progress.correct"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 进度修正补丁异常: " + DiagOnce.Describe(ex, "progress.correct"));
+                }
             }
         }
 
@@ -335,8 +339,7 @@ namespace PeakCSR
                     return geo;
                 }
 
-                PcsrLog.LogInfo("[PeakCSR] 进度零点: 开赛首帧几何=" + geo.ToString("F4")
-                    + ", 已按该点归零 (出生点偏移不再计入进度)");
+                PcsrLog.LogInfo("[PeakCSR] 进度零点已归零 (出生点偏移不再计入进度)。");
                 return 0f;
             }
 
@@ -420,9 +423,8 @@ namespace PeakCSR
                     if (anchors[i].IsSummit) { summit = true; break; }
                 }
 
-                // route 同样能反查群系, 日志窗口对玩家开放, 结算前一律打码
-                PcsrLog.LogInfo("[PeakCSR] 进度锚点链: route=" + MapRevealGate.Mask(route.ToString())
-                    + " 到顶峰=" + (summit ? "是" : "否")
+                // route 能反查群系, 日志里不再记录
+                PcsrLog.LogInfo("[PeakCSR] 进度锚点链: 到顶峰=" + (summit ? "是" : "否")
                     + " 锚点数=" + anchors.Length
                     + " 总长(3D)=" + ProgressProjection.RawLength(anchors).ToString("F0")
                     + " z链=[" + sb + "]");
@@ -565,7 +567,10 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 进度基准同步异常: " + ex.Message);
+                if (DiagOnce.First("progress.reset"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 进度基准同步异常: " + DiagOnce.Describe(ex, "progress.reset"));
+                }
             }
         }
     }

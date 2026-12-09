@@ -71,7 +71,7 @@ namespace PeakCSR
             _tokSeedText = race.Seed > 0 ? race.Seed.ToString() : null;
         }
 
-        // 把 text 里的地图名/群系名/种子替换成占位符
+        // 把 text 里的地图名/群系名/种子按语义分别替换成占位符
         public static string MaskAll(string text, RaceInfo race)
         {
             if (string.IsNullOrEmpty(text) || race == null) return text;
@@ -80,20 +80,19 @@ namespace PeakCSR
                 RefreshTokens(race);
 
                 string masked = text;
+                // 种子: RANKED 只在 lobby 期遮, 开赛后就写明文, 这里补遮到结算前
+                if (_tokSeedText != null)
+                {
+                    masked = ReplaceToken(masked, _tokSeedText, MapRevealGate.SeedText);
+                }
                 masked = ReplaceToken(masked, _tokBiome, MapRevealGate.HiddenText);
 
                 // route 0 = 全山, 本身不含群系信息, 不动
                 if (_tokRouteText != null)
                 {
-                    masked = ReplaceToken(masked, _tokRouteText, MapRevealGate.HiddenText);
+                    masked = ReplaceToken(masked, _tokRouteText, MapRevealGate.RouteText);
                 }
-
-                // 种子: RANKED 只在 lobby 期遮, 开赛后就写明文, 这里补遮到结算前
-                if (_tokSeedText != null)
-                {
-                    masked = ReplaceToken(masked, _tokSeedText, MapRevealGate.HiddenText);
-                }
-                return masked;
+                return CollapseAdjacentPlaceholders(masked);
             }
             catch
             {
@@ -111,7 +110,7 @@ namespace PeakCSR
                 int seed = timer.CurrentSeed;
                 if (seed >= 0)
                 {
-                    masked = ReplaceToken(masked, seed.ToString(), MapRevealGate.HiddenText);
+                    masked = ReplaceToken(masked, seed.ToString(), MapRevealGate.SeedText);
                 }
                 return MaskAll(masked, race);
             }
@@ -119,6 +118,26 @@ namespace PeakCSR
             {
                 return text;
             }
+        }
+
+        // 相邻同义占位合并
+        // 计时卡里地图场景名与路线群系可能同时命中同一段文本, 合并后只剩一处, 不再并排堆叠
+        private static string CollapseAdjacentPlaceholders(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            string[] tokens = { MapRevealGate.HiddenText, MapRevealGate.SeedText, MapRevealGate.RouteText };
+            string result = text;
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string t = tokens[i];
+                if (string.IsNullOrEmpty(t)) continue;
+                // 两个占位之间只允许空白/分隔符, 中间有实义字符时不动
+                result = System.Text.RegularExpressions.Regex.Replace(
+                    result,
+                    "(" + System.Text.RegularExpressions.Regex.Escape(t) + ")(?:[ \\t\\u00B7\\|/,]*\\1)+",
+                    "$1");
+            }
+            return result;
         }
 
         // LevelIndex 可能是 -1 (未初始化/占位房), 取不到就返回空串让 ReplaceToken 直接跳过
@@ -203,7 +222,11 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 计时卡地图遮蔽异常: " + ex.Message);
+                // 面板每帧刷新, 确定性异常必须一次性输出
+                if (DiagOnce.First("mask.timer"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 计时卡地图遮蔽异常: " + DiagOnce.Describe(ex, "mask.timer"));
+                }
             }
         }
 
@@ -280,7 +303,10 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] Race 面板地图遮蔽异常: " + ex.Message);
+                if (DiagOnce.First("mask.board"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] Race 面板地图遮蔽异常: " + DiagOnce.Describe(ex, "mask.board"));
+                }
             }
         }
 
@@ -313,7 +339,10 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 登机牌地图遮蔽异常: " + ex.Message);
+                if (DiagOnce.First("mask.boarding"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 登机牌地图遮蔽异常: " + DiagOnce.Describe(ex, "mask.boarding"));
+                }
             }
         }
     }
@@ -341,7 +370,7 @@ namespace PeakCSR
                 if (entry.Route > 0)
                 {
                     masked = MapRevealMask.ReplaceToken(masked,
-                        MapRevealMask.SafeRouteName(entry.Route, entry.LevelIndex ?? (-1)), MapRevealGate.HiddenText);
+                        MapRevealMask.SafeRouteName(entry.Route, entry.LevelIndex ?? (-1)), MapRevealGate.RouteText);
                 }
                 __result = masked;
             }
@@ -467,14 +496,14 @@ namespace PeakCSR
                 if (route > 0)
                 {
                     masked = MapRevealMask.ReplaceToken(masked,
-                        MapRevealMask.SafeRouteName(route, slot), MapRevealGate.HiddenText);
+                        MapRevealMask.SafeRouteName(route, slot), MapRevealGate.RouteText);
                 }
 
                 // 摘要行还会写出种子明文 ("种子 123456789"), 结算前一并遮掉
                 int seed = Seed(__instance);
                 if (seed >= 0)
                 {
-                    masked = MapRevealMask.ReplaceToken(masked, seed.ToString(), MapRevealGate.HiddenText);
+                    masked = MapRevealMask.ReplaceToken(masked, seed.ToString(), MapRevealGate.SeedText);
                 }
                 label.text = masked;
             }

@@ -81,7 +81,11 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 对手物品隐藏补丁异常: " + ex.Message);
+                // HUD 每帧刷新, 确定性异常必须一次性输出
+                if (DiagOnce.First("hud.privacy.icons"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 对手物品隐藏补丁异常: " + DiagOnce.Describe(ex, "hud.privacy.icons"));
+                }
             }
         }
 
@@ -117,7 +121,10 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 对手额外体力条隐藏补丁异常: " + ex.Message);
+                if (DiagOnce.First("hud.privacy.bars"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 对手额外体力条隐藏补丁异常: " + DiagOnce.Describe(ex, "hud.privacy.bars"));
+                }
             }
         }
 

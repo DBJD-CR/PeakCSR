@@ -29,12 +29,13 @@ namespace PeakCSR
                 }
                 catch (Exception ex)
                 {
+                    // 失败项在下面统一点名输出, 这里不重复刷一条
                     failed.Add(type.Name + " (" + ex.Message + ")");
-                    PcsrLog.LogWarning("[PeakCSR] 补丁挂载失败 " + type.Name + ": " + ex.Message);
                 }
             }
 
-            PcsrLog.LogInfo("[PeakCSR] 补丁自检: 成功挂载 " + ok.Count + " 个 [" + string.Join(", ", ok.ToArray()) + "]");
+            // 成功的一律只报数量
+            PcsrLog.LogInfo("[PeakCSR] 补丁自检: 成功挂载 " + ok.Count + " 个, 失败 " + failed.Count + " 个。");
             if (failed.Count > 0)
             {
                 PcsrLog.LogWarning("[PeakCSR] 失效补丁 " + failed.Count + " 个 [" + string.Join(", ", failed.ToArray()) + "]");
