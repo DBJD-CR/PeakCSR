@@ -19,6 +19,23 @@ const POLICIES = {
   presence: 60,
 };
 
+// 主体桶: 按 "读端点 + 玩家 ID" 单独计数的宽松上限
+//
+// 全服玩家会共用中转机这一个 IP, 一个人开连点器就能让所有人一起 429。
+// 按 steamId 再开一个桶, 可以把单个人的行为关进他自己的桶里, 与其他人彻底隔离
+// 数值刻意给得很宽: 这是"防单人连点", 不是"防攻击" (那由 IP 桶负责)
+const SUBJECT_POLICIES = {
+  readonly: 60,
+};
+
+// 只有这些读端点参与主体桶; 写端点已有各自的严格桶, 不需要再叠
+const SUBJECT_ENDPOINTS = {
+  "/api/profile": "readonly",
+  "/api/history": "readonly",
+  "/api/pbs": "readonly",
+  "/api/reportdetail": "readonly",
+};
+
 // bucket -> wrangler.toml 里 [[ratelimits]] 的 name
 const BINDINGS = {
   report: "REPORT_LIMITER",
@@ -34,6 +51,18 @@ const _buckets = new Map();
 
 function limitFor(bucket) {
   return POLICIES[bucket] || POLICIES.read;
+}
+
+// 读端点的双桶检查: IP 桶宽松 (挡住真正的洪水), 主体桶严格 (挡住单人连点)
+//
+// subject 为空时只走 IP 桶 (例如没有 steamId 的请求)
+export async function enforceReadRateLimit(env, ip, endpoint, subject) {
+  const subBucket = SUBJECT_ENDPOINTS[endpoint];
+  if (subBucket && subject) {
+    const sub = await enforceRateLimit(env, subBucket, String(subject));
+    if (!sub.ok) return sub;
+  }
+  return enforceRateLimit(env, "read", ip);
 }
 
 // 对外统一入口: 返回 { ok, retryAfterSec, source }

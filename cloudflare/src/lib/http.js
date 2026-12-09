@@ -43,8 +43,27 @@ export function preflightResponse() {
 
 // 客户端 IP: CF-Connecting-IP 由 Cloudflare 边缘写入并被覆盖, 客户端伪造不了
 // X-Real-IP 只在本地 wrangler dev 下才可能用到, 线上永远走不到这个分支
+//
+// X-Forwarded-For 只作为"中转把 CF-Connecting-IP 覆盖掉"时的兜底
 export function clientIp(request) {
-  return request.headers.get("CF-Connecting-IP") || request.headers.get("X-Real-IP") || "unknown";
+  const direct = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Real-IP");
+  if (direct && direct !== "unknown") return direct;
+
+  const xff = request.headers.get("X-Forwarded-For");
+  if (xff) {
+    const first = xff.split(",")[0].trim();
+    if (first) return first;
+  }
+  return "unknown";
+}
+
+// 限流主体: 优先用 steamId (天然一人一桶, 与出口 IP 无关),
+// 取不到时退回 IP, 保证任何请求都有可用的桶键
+export function rateSubject(request) {
+  const url = new URL(request.url);
+  const steamId = (url.searchParams.get("steamId") || "").trim();
+  if (/^\d{17}$/.test(steamId)) return "s:" + steamId;
+  return "i:" + clientIp(request);
 }
 
 // 读取并解析 JSON 请求体, 带体积上限

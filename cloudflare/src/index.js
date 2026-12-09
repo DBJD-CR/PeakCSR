@@ -8,8 +8,8 @@
 //   L3     本文件: 原生限流绑定 + 请求体上限 + 边缘缓存 + 500 不回显内部错误
 //   L4     handlers: 签名 / 完整性摘要 / Anti-Boost (防呆与防脏数据)
 //   L5     D1
-import { jsonResp, preflightResponse, readJsonBody, clientIp, HttpError } from "./lib/http.js";
-import { enforceRateLimit } from "./lib/ratelimit.js";
+import { jsonResp, preflightResponse, readJsonBody, clientIp, rateSubject, HttpError } from "./lib/http.js";
+import { enforceRateLimit, enforceReadRateLimit } from "./lib/ratelimit.js";
 import { serveWithEdgeCache } from "./lib/cache.js";
 import { handleLeaderboard } from "./handlers/leaderboard.js";
 import { handleProfile, handleProfileUpdate } from "./handlers/profile.js";
@@ -37,6 +37,11 @@ const EDGE_TTL = {
   version: 60,
   search: 30,
   endpoints: 60,
+  leaderboard: 20,
+  // 个人读端点: 结算后要尽快看到新数据, 只给 15s
+  history: 15,
+  pbs: 15,
+  reportdetail: 15,
 };
 
 // 写端点的请求体上限: 超大 body 在进 JSON.parse 之前就拒掉
@@ -60,8 +65,10 @@ export default {
     try {
       // ===== 只读端点: 限流 + (部分) 边缘缓存 =====
       if (url.pathname === "/api/leaderboard" && request.method === "GET") {
-        return await limited(env, request, "read", function () {
-          return handleLeaderboard(url, env);
+        return await limitedRead(env, request, function () {
+          return serveWithEdgeCache(request, ctx, EDGE_TTL.leaderboard, function () {
+            return handleLeaderboard(url, env);
+          });
         });
       }
       if (url.pathname === "/api/matches/recent" && request.method === "GET") {
@@ -100,25 +107,31 @@ export default {
           });
         });
       }
-      // 以下读取端点不缓存: 客户端靠它们收敛权威分 / 立刻看到新数据
+      // profile / history / reportdetail / pbs 都带 steamId, 走主体桶把单人连点隔离出去
       if (url.pathname === "/api/profile" && request.method === "GET") {
-        return await limited(env, request, "read", function () {
+        return await limitedRead(env, request, function () {
           return handleProfile(url, env);
         });
       }
       if (url.pathname === "/api/history" && request.method === "GET") {
-        return await limited(env, request, "read", function () {
-          return handleHistory(url, env);
+        return await limitedRead(env, request, function () {
+          return serveWithEdgeCache(request, ctx, EDGE_TTL.history, function () {
+            return handleHistory(url, env);
+          });
         });
       }
       if (url.pathname === "/api/reportdetail" && request.method === "GET") {
-        return await limited(env, request, "read", function () {
-          return handleReportDetail(url, env);
+        return await limitedRead(env, request, function () {
+          return serveWithEdgeCache(request, ctx, EDGE_TTL.reportdetail, function () {
+            return handleReportDetail(url, env);
+          });
         });
       }
       if (url.pathname === "/api/pbs" && request.method === "GET") {
-        return await limited(env, request, "read", function () {
-          return handlePbsGet(url, env);
+        return await limitedRead(env, request, function () {
+          return serveWithEdgeCache(request, ctx, EDGE_TTL.pbs, function () {
+            return handlePbsGet(url, env);
+          });
         });
       }
       // 在线状态: 心跳节奏很密但响应很小, 边缘缓存只给 summary 十几秒
@@ -198,15 +211,31 @@ async function limited(env, request, bucket, fn) {
   const rl = await enforceRateLimit(env, bucket, ip);
   if (!rl.ok) {
     console.warn(`[ratelimit] 命中上限 bucket=${bucket} ip=${ip} source=${rl.source}`);
-    return jsonResp(
-      {
-        ok: false,
-        error: "Too Many Requests",
-        retryAfterSec: rl.retryAfterSec,
-      },
-      429,
-      { "Retry-After": String(rl.retryAfterSec) },
-    );
+    return tooManyRequests(rl);
   }
   return await fn();
+}
+
+// 读端点闸门: 主体桶 (steamId) 先判, 再用宽松的 IP 总量桶兜底
+async function limitedRead(env, request, fn) {
+  const ip = clientIp(request);
+  const subject = rateSubject(request);
+  const rl = await enforceReadRateLimit(env, ip, new URL(request.url).pathname, subject);
+  if (!rl.ok) {
+    console.warn(`[ratelimit] 读端点超限 path=${new URL(request.url).pathname} subject=${subject} source=${rl.source}`);
+    return tooManyRequests(rl);
+  }
+  return await fn();
+}
+
+function tooManyRequests(rl) {
+  return jsonResp(
+    {
+      ok: false,
+      error: "Too Many Requests",
+      retryAfterSec: rl.retryAfterSec,
+    },
+    429,
+    { "Retry-After": String(rl.retryAfterSec) },
+  );
 }
