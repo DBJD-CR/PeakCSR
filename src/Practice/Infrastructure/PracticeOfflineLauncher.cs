@@ -46,7 +46,7 @@ namespace PeakCSR.Practice
             if (_busy) return false;
             if (_host == null)
             {
-                if (onFailed != null) onFailed("缺少协程宿主");
+                if (onFailed != null) onFailed(CsrLoc.T("practice.err.no_coroutine_host"));
                 return false;
             }
 
@@ -148,7 +148,7 @@ namespace PeakCSR.Practice
                 LoadingScreenHandler handler = RetrievableResourceSingleton<LoadingScreenHandler>.Instance;
                 if (handler == null)
                 {
-                    Fail("LoadingScreenHandler 不可用", gen);
+                    Fail(CsrLoc.T("practice.err.load_screen_unavailable"), gen);
                     yield break;
                 }
                 // 载图前最后一道取消检查: 一旦已被取代就绝不发起场景切换
@@ -160,7 +160,7 @@ namespace PeakCSR.Practice
             }
             catch (Exception ex)
             {
-                Fail("加载机场失败: " + ex.Message, gen);
+                Fail(CsrLoc.T("practice.err.load_airport_failed", ex.Message), gen);
                 yield break;
             }
 
@@ -174,7 +174,7 @@ namespace PeakCSR.Practice
             if (!IsCurrent(gen)) yield break;
             if (SceneManager.GetActiveScene().name != "Airport")
             {
-                Fail("等待机场场景超时", gen);
+                Fail(CsrLoc.T("practice.err.airport_timeout"), gen);
                 yield break;
             }
             // 机场内部还需要一帧以上完成服务初始化
@@ -230,7 +230,7 @@ namespace PeakCSR.Practice
                 yield return new WaitForSecondsRealtime(0.25f);
             }
 
-            Fail("等待练习地图就绪超时", gen);
+            Fail(CsrLoc.T("practice.err.map_ready_timeout"), gen);
         }
 
         // 读取当前将要用到的地图槽位索引, 供 RunGate 做真实性校验
@@ -277,13 +277,13 @@ namespace PeakCSR.Practice
                 string sceneName = MapCatalog.GetSceneName(levelIndex);
                 if (string.IsNullOrEmpty(sceneName))
                 {
-                    error = "无法解析地图场景名";
+                    error = CsrLoc.T("practice.err.scene_name_unresolved");
                     return false;
                 }
                 LoadingScreenHandler handler = RetrievableResourceSingleton<LoadingScreenHandler>.Instance;
                 if (handler == null)
                 {
-                    error = "LoadingScreenHandler 不可用";
+                    error = CsrLoc.T("practice.err.load_screen_unavailable");
                     return false;
                 }
                 handler.Load(
@@ -295,7 +295,7 @@ namespace PeakCSR.Practice
             }
             catch (Exception ex)
             {
-                error = "直连载图失败: " + ex.Message;
+                error = CsrLoc.T("practice.err.direct_load_failed", ex.Message);
                 return false;
             }
         }
