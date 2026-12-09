@@ -42,12 +42,10 @@ function evaluateIntegrity(raw) {
   if (intOf(raw.speedImpossibleTicks) > 0) reasons.push("speed_impossible");
   if (intOf(raw.staminaNoDrainTicks) > 0) reasons.push("stamina_no_drain");
   if (intOf(raw.staminaOverMaxTicks) > 0) reasons.push("stamina_over_max");
-  if (intOf(raw.warpEvents) > 0 || intOf(raw.warpRpcEvents) > 0) reasons.push("warp_event");
   if (intOf(raw.consoleEvents) > 0) reasons.push("console_event");
   // 时钟异常只标记: 机械硬盘加载慢/Alt-Tab 都可能触发
   if (intOf(raw.clockMismatchTicks) > 0 || Math.abs(clockRatio - 1.0) > 0.02) reasons.push("clock_mismatch");
   if (totalTicks > 0 && flaggedTicks / totalTicks > 0.05) reasons.push("flagged_ratio");
-  if (missingAnchors > 0) reasons.push("missing_anchors");
 
   // 特征名拼进 reason 便于后台按后缀聚合: exploit:cannon_backpack
   const reason = reasons.map((r) => (r === "exploit" ? "exploit:" + exploitKinds.join("+") : r)).join(",");
@@ -187,6 +185,76 @@ function sanitizeSplitsJson(raw) {
 
 function now0() {
   return Date.now();
+}
+
+// 双方各执一词时的用时仲裁阈值
+const SELF_WIN_TIE_MS = 16;
+
+// 单方自报胜利时的等待窗口
+//
+// 对手可能只是比我们晚几秒才上报。旧实现先到先得, 先写者直接定胜负,
+// 后到者只能按"已结算"接受败方扣分 —— 这就是"快了一秒却判负"的全部原因。
+// 现在改为: 窗口内等对手也报上来, 双方数据齐了再合并仲裁。
+const SELF_WIN_COOLDOWN_MS = 60000;
+
+// 两份"各执一词"的上报之间的用时仲裁
+//
+// 输入是双方各自的自我主张:
+//   { finished, durationMs, progress }
+//
+// 注意这不是抛硬币: 双方都自报赢时, 我们同时拥有两个独立的完赛用时,
+// 判据强度与"双端共识"等价, 只是结论相反所以需要额外一次比较。
+//
+// 返回 { winnerId } 或 { winnerId: null, voidReason }
+function arbitrateSelfWinConflict(reporterId, opponentId, mine, theirs) {
+  // 有效用时 = 声称完赛且真的带了一个正数用时
+  const mineTimed = mine.finished && mine.durationMs > 0;
+  const theirsTimed = theirs.finished && theirs.durationMs > 0;
+
+  // 双方都有有效用时: 比用时, 这是唯一真正可信的判据
+  if (mineTimed && theirsTimed) {
+    const gap = mine.durationMs - theirs.durationMs;
+    if (Math.abs(gap) <= SELF_WIN_TIE_MS) {
+      return {
+        winnerId: null,
+        voidReason: `self_win_time_tie(${mine.durationMs}~${theirs.durationMs})`,
+      };
+    }
+    return {
+      winnerId: gap < 0 ? reporterId : opponentId,
+      reason: `self_win_time(${mine.durationMs}vs${theirs.durationMs})`,
+    };
+  }
+
+  // 只有一方带有效用时: 该方胜. 另一方无法被比较, 不能凭"更快"拿走胜利
+  if (mineTimed !== theirsTimed) {
+    return {
+      winnerId: mineTimed ? reporterId : opponentId,
+      reason: "self_win_time_only",
+    };
+  }
+
+  // 双方都没有有效用时: 退到"谁声称完赛", 完赛方胜
+  // 另一方是在用"对手退赛/阵亡"判赢, 那种主张在有人真的登顶时必须让位
+  if (mine.finished !== theirs.finished) {
+    return {
+      winnerId: mine.finished ? reporterId : opponentId,
+      reason: "self_win_finish_only",
+    };
+  }
+
+  // 双方都没完赛: 退到进度比较, 差在千分之一以内视为无法分辨
+  const gap = mine.progress - theirs.progress;
+  if (Math.abs(gap) <= 0.001) {
+    return {
+      winnerId: null,
+      voidReason: `self_win_progress_tie(${mine.progress.toFixed(3)}~${theirs.progress.toFixed(3)})`,
+    };
+  }
+  return {
+    winnerId: gap > 0 ? reporterId : opponentId,
+    reason: `self_win_progress(${mine.progress.toFixed(3)}vs${theirs.progress.toFixed(3)})`,
+  };
 }
 
 // 结算应答统一附上权威档案快照 (分数 + 胜负统计)
@@ -329,6 +397,37 @@ export async function handleMatchReport(body, env) {
         .run();
     }
 
+    // 幂等冲突升级: 已落库的胜者与我这次的主张相反
+    // 把冲突写进审计表并回给客户端 needsReview, 让线上能看见并人工复核
+    // 不自动改判: 结算已完成, 回滚要重算后续所有局, 由 admin 显式执行
+    const claimsOpposite = !existingSettled.is_void
+      && !!winnerId
+      && winnerId !== existingSettled.winner_steam_id;
+    if (claimsOpposite) {
+      console.warn(
+        `[report] 结算冲突 key=${key} 库内胜者=${existingSettled.winner_steam_id} ` +
+          `本次主张=${winnerId} reporter=${reporterId} method=${existingSettled.verify_method}`,
+      );
+      await env.DB.prepare(`INSERT INTO admin_audit (action, payload, note, created_at) VALUES (?, ?, ?, ?)`)
+        .bind(
+          "settlement_conflict",
+          JSON.stringify({
+            key,
+            inviteCode,
+            seed,
+            reporterId,
+            claimedWinner: winnerId,
+            settledWinner: existingSettled.winner_steam_id,
+            reporterDurationMs: durationMs,
+            settledDurationMs: Number(existingSettled.duration_ms) || 0,
+            verifyMethod: existingSettled.verify_method,
+          }),
+          "双方对胜负主张相反, 需人工复核是否回溯改判",
+          now0(),
+        )
+        .run();
+    }
+
     const p = await getOrCreatePlayer(env.DB, reporterId, reporterName, reporterSeedElo);
     const isWinner = reporterId === existingSettled.winner_steam_id;
     return respWithSnapshot(
@@ -339,7 +438,7 @@ export async function handleMatchReport(body, env) {
         status: "already_settled",
         verifyMethod: existingSettled.verify_method,
         isVoid: !!existingSettled.is_void,
-        needsReview: integrity.blocking && !existingSettled.is_void,
+        needsReview: claimsOpposite || (integrity.blocking && !existingSettled.is_void),
         elo: p.elo,
         delta: existingSettled.is_void ? 0 : isWinner ? existingSettled.winner_delta : existingSettled.loser_delta,
       },
@@ -355,12 +454,28 @@ export async function handleMatchReport(body, env) {
     await getOrCreatePlayer(env.DB, opponentId, opponentName, opponentSeedElo);
   }
 
+  // created_at 只在首次插入时写入, 重投一律不刷新
   await env.DB.prepare(
-    `INSERT OR REPLACE INTO match_reports
+    `INSERT INTO match_reports
      (invite_code, reporter_steam_id, opponent_steam_id, reporter_name, opponent_name, winner_steam_id,
       seed, level_index, ascent, format, route, duration_ms, signature,
       reporter_progress, opponent_progress, reporter_splits, is_void, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(invite_code, reporter_steam_id, seed) DO UPDATE SET
+       opponent_steam_id = excluded.opponent_steam_id,
+       reporter_name = excluded.reporter_name,
+       opponent_name = excluded.opponent_name,
+       winner_steam_id = excluded.winner_steam_id,
+       level_index = excluded.level_index,
+       ascent = excluded.ascent,
+       format = excluded.format,
+       route = excluded.route,
+       duration_ms = excluded.duration_ms,
+       signature = excluded.signature,
+       reporter_progress = excluded.reporter_progress,
+       opponent_progress = excluded.opponent_progress,
+       reporter_splits = excluded.reporter_splits,
+       is_void = excluded.is_void`,
   )
     .bind(
       inviteCode,
@@ -640,15 +755,121 @@ export async function handleMatchReport(body, env) {
     settledDurationMs = durationMs;
   }
 
-  // 验证通道 D: 上报方自报胜利 (无任何外部佐证)
+  // 验证通道 D: 上报方自报胜利
   //
   // 刻意排在 A/B/C 之后: 能让双端共识或上游核验兜住的, 一律走前面三条
+  //
+  // 现在分三种情况:
+  //   1) 对手也自报胜利 -> 手上已有一对独立完赛用时, 直接仲裁, 强度等同双端共识
+  //   2) 对手还没上报   -> 冷却窗口内先 pending, 给对手那一票到达的机会
+  //   3) 其余           -> 按单方结算, 并在 verify_method 留痕
   if (!verifiedWinnerId && winnerId && winnerId === reporterId) {
-    verifiedWinnerId = winnerId;
-    verifyMethod = "reporter_self_win_unverified";
-    winnerProgress = reporterProgress;
-    loserProgress = opponentProgress;
-    settledDurationMs = durationMs;
+    const oppClaimsWin =
+      !!oppReport &&
+      !oppReport.is_void &&
+      oppReport.reporter_steam_id === opponentId &&
+      oppReport.winner_steam_id === opponentId;
+
+    if (oppClaimsWin) {
+      const oppProgress = Number(oppReport.reporter_progress) || 0;
+      const verdict = arbitrateSelfWinConflict(
+        reporterId,
+        opponentId,
+        { finished: reporterProgress >= 0.999, durationMs, progress: reporterProgress },
+        {
+          finished: oppProgress >= 0.999,
+          durationMs: Number(oppReport.duration_ms) || 0,
+          progress: oppProgress,
+        },
+      );
+      console.log(
+        `[report] 双方各执一词 key=${key} 仲裁=${verdict.winnerId || "void"} ` +
+          `reason=${verdict.reason || verdict.voidReason}`,
+      );
+
+      if (!verdict.winnerId) {
+        // 用时/进度确实落在无法分辨的精度内: 作废, 双方都不计分
+        await recordVoidSettlement(
+          env.DB,
+          key,
+          inviteCode,
+          seed,
+          reporterId,
+          opponentId,
+          levelIndex,
+          ascent,
+          format,
+          route,
+          durationMs,
+          reporterProgress,
+          opponentProgress,
+          now,
+          verdict.voidReason,
+        );
+        const p = await getOrCreatePlayer(env.DB, reporterId, reporterName, reporterSeedElo);
+        return respWithSnapshot(
+          env,
+          reporterId,
+          {
+            ok: true,
+            status: "settled_void",
+            verifyMethod: "self_win_unresolvable",
+            isVoid: true,
+            elo: p.elo,
+            delta: 0,
+          },
+          200,
+        );
+      }
+
+      // 仲裁出唯一胜者: 进度与用时按"谁是胜者"重新映射
+      verifiedWinnerId = verdict.winnerId;
+      verifyMethod = verdict.reason;
+      if (verifiedWinnerId === reporterId) {
+        winnerProgress = reporterProgress;
+        loserProgress = opponentProgress;
+        settledDurationMs = durationMs;
+      } else {
+        winnerProgress = oppProgress;
+        loserProgress = reporterProgress;
+        settledDurationMs = Number(oppReport.duration_ms) || 0;
+      }
+    } else if (!oppReport) {
+      // 对手那一票还没到: 冷却窗口内不结算
+      const mine = await env.DB.prepare(
+        "SELECT created_at FROM match_reports WHERE invite_code = ? AND seed = ? AND reporter_steam_id = ?",
+      )
+        .bind(inviteCode, seed, reporterId)
+        .first();
+      const firstAt = Number(mine && mine.created_at) || now;
+      const waited = now - firstAt;
+      if (waited < SELF_WIN_COOLDOWN_MS) {
+        return jsonResp(
+          {
+            ok: true,
+            status: "pending_opponent_or_upstream",
+            retryAfterMs: 45000,
+            upstreamReason: upstreamReason || "",
+            message:
+              "Report recorded. Waiting for opponent report " +
+              `(${Math.floor(waited / 1000)}s / ${SELF_WIN_COOLDOWN_MS / 1000}s).`,
+          },
+          200,
+        );
+      }
+      verifiedWinnerId = winnerId;
+      verifyMethod = "reporter_self_win_unverified";
+      winnerProgress = reporterProgress;
+      loserProgress = opponentProgress;
+      settledDurationMs = durationMs;
+    } else {
+      // 对手上报了却不指向明确胜者 (作废票或字段不一致): 保守按单方结算
+      verifiedWinnerId = winnerId;
+      verifyMethod = "reporter_self_win_unverified";
+      winnerProgress = reporterProgress;
+      loserProgress = opponentProgress;
+      settledDurationMs = durationMs;
+    }
   }
 
   if (!verifiedWinnerId) {
@@ -683,9 +904,53 @@ export async function handleMatchReport(body, env) {
     settledDurationMs = 0;
   }
 
-  // 可疑但不足以拒绝的局: 保留最有说服力的原 verify_method 前缀, 追加标记
-  // durationImpossible 是服务端按赛制独立算出的, 与客户端摘要相互独立
-  if (integrity.flagged || durationImpossible) {
+  // 用时不可能直接拒绝结算
+  //
+  // 判定口径与客户端 PB 台账一致:
+  //   冲刺 (format 2): 60 秒起算
+  //   其余 (全山 / 天阶): 5 分钟起算
+  // 只有"声称完赛"的上报才受 duration 门槛约束; 未完赛的上报 durationMs 本来就是 0
+  const winnerClaimsFinish = winnerFinished && settledDurationMs > 0;
+  if (winnerClaimsFinish && durationImpossible) {
+    console.warn(
+      `[report] 拒绝结算 (完赛用时低于物理下限) key=${key} duration=${settledDurationMs}ms ` +
+        `floor=${durFloorMs}ms format=${format} room=${inviteCode} reporter=${reporterId}`,
+    );
+    await recordVoidSettlement(
+      env.DB,
+      key,
+      inviteCode,
+      seed,
+      reporterId,
+      opponentId,
+      levelIndex,
+      ascent,
+      format,
+      route,
+      settledDurationMs,
+      reporterProgress,
+      opponentProgress,
+      now,
+      `duration_impossible:${settledDurationMs}<${durFloorMs}`,
+    );
+    const p = await getOrCreatePlayer(env.DB, reporterId, reporterName, reporterSeedElo);
+    return respWithSnapshot(
+      env,
+      reporterId,
+      {
+        ok: true,
+        status: "settled_void",
+        verifyMethod: "duration_impossible",
+        isVoid: true,
+        elo: p.elo,
+        delta: 0,
+      },
+      200,
+    );
+  }
+
+  // 其余可疑信号只追加标记, 不拒绝结算
+  if (integrity.flagged) {
     verifyMethod = `${verifyMethod}:flagged_integrity`;
   }
 
