@@ -80,6 +80,8 @@ namespace PeakCSR
         public double[] AscentMultipliers;
         public double TenderfootMultiplier;
         public double BiomeSprintFactor;
+        // 单群系顶峰收尾路线 (route >= 4, 火山/雾沼) 的额外倍率
+        public double BiomeSprintSummitRouteFactor;
         public int PlacementMatches;
         [JsonProperty("kFactors")] public KFactors K;
         [JsonProperty("minWinDelta")] public WinFloor WinFloorSection;

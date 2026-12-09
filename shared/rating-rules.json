@@ -17,6 +17,8 @@
   "ascentMultipliers": [1.0, 1.06, 1.12, 1.18, 1.2, 1.35, 1.5, 1.6, 1.75],
   "tenderfootMultiplier": 0.75,
   "biomeSprintFactor": 0.22,
+  "biomeSprintSummitRouteFactor": 1.8,
+  "commentBiomeSprintSummitRouteFactor": "单群系路线 >= 4 (火山/雾沼) 的额外倍率",
   "placementMatches": 10,
   "kFactors": {
     "placement": 50,

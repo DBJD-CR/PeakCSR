@@ -9,11 +9,20 @@ export function getAscentMultiplier(ascent) {
   return a < 0 ? rules.tenderfootMultiplier : rules.ascentMultipliers[a] || 1.0;
 }
 
+// 单群系顶峰收尾路线
+export const SUMMIT_ROUTE_MIN = 4;
+
 // 与客户端 EloEngine.GetModeMultiplier 严格一致
-export function getModeMultiplier(format, ascent) {
+// route 省略 (=0) 表示全山, 不参与顶峰收尾加成
+export function getModeMultiplier(format, ascent, route) {
   const ascentMult = getAscentMultiplier(ascent);
   if (format === 2) {
-    return Math.round(rules.biomeSprintFactor * ascentMult * 100) / 100;
+    let factor = rules.biomeSprintFactor;
+    const r = Number(route) || 0;
+    if (r >= SUMMIT_ROUTE_MIN) {
+      factor *= rules.biomeSprintSummitRouteFactor || 1.0;
+    }
+    return Math.round(factor * ascentMult * 100) / 100;
   }
   return ascentMult;
 }
@@ -135,8 +144,8 @@ async function countRecentEncounters(db, selfId, opponentId, windowMinutes) {
 // ===== ELO 结算 (原 worker.js settleEloOnDb 核心计算抽离, 补齐 Anti-Boost) =====
 // 与客户端 EloEngine.ComputeDelta/ComputeProgressModifier 语义一致:
 //   weightFactor 只作用于基础分; antiBoostWeight <= 0.01 时不施加保底/上限
-export function computeSettlement(winPlayer, losePlayer, format, ascent, progress) {
-  const mult = getModeMultiplier(format, ascent);
+export function computeSettlement(winPlayer, losePlayer, format, ascent, route) {
+  const mult = getModeMultiplier(format, ascent, route);
   const winExpected = 1.0 / (1.0 + Math.pow(10.0, (losePlayer.elo - winPlayer.elo) / rules.elo.scaleDenominator));
   const loseExpected = 1.0 - winExpected;
 

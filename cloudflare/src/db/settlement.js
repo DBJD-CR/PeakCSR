@@ -44,7 +44,7 @@ export async function settleEloOnDb(
   const winPlayer = await getOrCreate(db, winnerId, winnerName, winnerSeedElo);
   const losePlayer = await getOrCreate(db, loserId, loserName, loserSeedElo);
 
-  const s = computeSettlement(winPlayer, losePlayer, format, ascent, {});
+  const s = computeSettlement(winPlayer, losePlayer, format, ascent, route);
   const mult = s.mult;
   const winExpected = s.winExpected;
   const loseExpected = s.loseExpected;

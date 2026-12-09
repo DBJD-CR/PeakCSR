@@ -39,15 +39,27 @@ namespace PeakCSR
             return table[clamped];
         }
 
+        // 单群系"顶峰收尾"路线的最小路线号
+        public const int SummitRouteMin = 4;
+
         // 计算模式与天阶难度 ELO 倍率：菜鸟新人(A-1)为 0.75x，全山顶峰(A0)为基准 1.00x，
-        // 天阶 1~8 递增，单群系冲刺乘 0.22x
+        // 天阶 1~8 递增，单群系冲刺乘 0.22x，其中顶峰收尾路线 (route >= 4) 再乘 1.80x
+        //
+        // route 省略时按全山 (0) 处理: 非单群系赛制不受 route 影响
         public static double GetModeMultiplier(PcsrRuleFormat format, int ascent)
+        {
+            return GetModeMultiplier(format, ascent, 0);
+        }
+
+        public static double GetModeMultiplier(PcsrRuleFormat format, int ascent, int route)
         {
             double ascentMult = GetAscentMultiplier(ascent);
             if (format == PcsrRuleFormat.BiomeSprint)
             {
+                double factor = R.BiomeSprintFactor;
+                if (route >= SummitRouteMin) factor *= R.BiomeSprintSummitRouteFactor;
                 // 与 Worker 的 Math.round(x*100)/100 同口径: .xx5 一律进位
-                return Math.Round(R.BiomeSprintFactor * ascentMult, 2, MidpointRounding.AwayFromZero);
+                return Math.Round(factor * ascentMult, 2, MidpointRounding.AwayFromZero);
             }
             return ascentMult;
         }
