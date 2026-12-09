@@ -12,7 +12,7 @@ namespace PeakCSR
     // 回主菜单的正确姿势来自游戏本体的被踢流程 (KickedState.Enter):
     //   Player.LeaveCurrentGame() -> SceneManager.LoadScene("Title")
     // 不能用 EndScreen.ReturnToAirport: 它只加载 Airport 场景,
-    // 而 Airport 是联机枢纽, 玩家会停在那里而不是主菜单。
+    // 而 Airport 是联机枢纽, 玩家会停在那里而不是主菜单
     public sealed class MatchTeardownService : MonoBehaviour
     {
         private static MatchTeardownService _instance;
@@ -75,8 +75,7 @@ namespace PeakCSR
                         {
                             s.EnteredMatchSceneOnce = true;
                             s.EnteredMatchSceneAt = Time.realtimeSinceStartup;
-                            // 日志窗口对玩家开放, 场景名等同地图身份, 结算前按闸门打码
-                            PcsrLog.LogInfo("[PeakCSR] 已进入对局地图场景 " + MapRevealGate.Mask(name) + "。");
+                            PcsrLog.LogInfo("[PeakCSR] 已进入对局地图场景。");
                         }
                         // 每次进图都记下场景名, 供地图一致性校验用
                         s.EnteredMatchSceneName = name;
@@ -180,7 +179,7 @@ namespace PeakCSR
         //   1) 开赛后服务端永久拒绝 join (Race already started)
         //   2) RaceProgress / RaceTimer / maxProgressPointReached 全是本地静态状态
         //   3) Photon 房间已离开, ClientTimeout 后无法重入原房间
-        // 所以"不在对局场景"是比连接探测更硬、更早、更可靠的作废信号。
+        // 所以"不在对局场景"是比连接探测更硬、更早、更可靠的作废信号
         public static bool IsInMatchScene()
         {
             try
@@ -201,7 +200,7 @@ namespace PeakCSR
             _queueAfterReturn = queueNextMatch;
 
             // 断线时原版载图协程会永久挂起, LoadingScreen 因为 DontDestroyOnLoad
-            // 会跨场景盖在主菜单上。切场景前先把它清掉。
+            // 会跨场景盖在主菜单上。切场景前先把它清掉
             PhotonResilience.ForceKillLoadingScreen();
 
             try
@@ -210,8 +209,17 @@ namespace PeakCSR
                 if (mc != null)
                 {
                     // 先退排位房: 否则 Photon 还挂在旧房间里, 场景切换会被 NetworkConnector 拦回。
-                    // LeaveMatch 内部已对 "过渡动作在飞" 做了串行化处理。
-                    mc.LeaveMatch();
+                    // LeaveMatch 内部已对 "过渡动作在飞" 做了串行化处理
+                    // 换图重开走的就是这条路, 放行换图流程锁
+                    mc.BeginInternalRematchTeardown();
+                    try
+                    {
+                        mc.LeaveMatch();
+                    }
+                    finally
+                    {
+                        mc.EndInternalRematchTeardown();
+                    }
                 }
             }
             catch (System.Exception ex)

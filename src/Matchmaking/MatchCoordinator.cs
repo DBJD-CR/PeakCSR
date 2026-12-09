@@ -169,6 +169,7 @@ namespace PeakCSR
             double actualScore,
             PcsrRuleFormat format,
             int ascent,
+            int route,
             bool isRated,
             float selfProgress01,
             float oppProgress01)
@@ -182,7 +183,7 @@ namespace PeakCSR
                 isRated, _store.SelfSteamId, opponentSteamId, opponentElo, rec.Elo, this, out antiBoostKey);
             string antiBoostNote = string.IsNullOrEmpty(antiBoostKey) ? "" : CsrLoc.T(antiBoostKey);
 
-            double modeMult = EloEngine.GetModeMultiplier(format, ascent);
+            double modeMult = EloEngine.GetModeMultiplier(format, ascent, route);
             double totalWeight = antiBoostWeight * modeMult;
 
             int totalGames = rec.TotalGames;
@@ -248,7 +249,7 @@ namespace PeakCSR
         }
 
         // 断线 / 无法确认结果的作废局: 不改动 ELO, 也不计入胜负场次
-        public SettlementDetail RecordVoid(PcsrRuleFormat format, int ascent, string reason)
+        public SettlementDetail RecordVoid(PcsrRuleFormat format, int ascent, int route, string reason)
         {
             PlayerRecord rec = _record;
             return new SettlementDetail
@@ -260,7 +261,7 @@ namespace PeakCSR
                 ProgressBonus = 0,
                 FloorAdjust = 0,
                 MinWinDelta = EloEngine.GetMinWinDelta(format, ascent, rec.Elo),
-                ModeMultiplier = EloEngine.GetModeMultiplier(format, ascent),
+                ModeMultiplier = EloEngine.GetModeMultiplier(format, ascent, route),
                 AntiBoostWeight = 1.0,
                 IsPlacement = rec.TotalGames < EloEngine.PlacementMatchesCount,
                 OldTierFull = TierCatalog.GetTierName(rec.Elo),
@@ -457,6 +458,80 @@ namespace PeakCSR
             return IsCurrentPeakCsrMatch();
         }
 
+        // ===== 换图流程锁 =====
+        private float _rerollLockUntil = -1f;
+        // 内部重开自用的闸门: 换图自身要调 ReturnToMainMenu -> LeaveMatch
+        private bool _internalRematchTeardown;
+
+        // 换图重开自身走收尾链路时临时放行流程锁
+        public void BeginInternalRematchTeardown()
+        {
+            _internalRematchTeardown = true;
+        }
+
+        public void EndInternalRematchTeardown()
+        {
+            _internalRematchTeardown = false;
+        }
+
+        // 投票期间或回城重开期间为 true
+        public bool RerollFlowLocked
+        {
+            get
+            {
+                MatchSession s = _currentSession;
+                if (s != null)
+                {
+                    if (s.MyRerollVoteActive || s.OppRerollVoteActive) return true;
+                    if (s.RerollRematchArmed) return true;
+                }
+                return _rerollLockUntil > 0f && Time.realtimeSinceStartup < _rerollLockUntil;
+            }
+        }
+
+        // 换图重开正在等待"撞回原对手": 这一状态下的自动排队必须放行
+        public bool HasRematchExpectation
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(_rematchExpectSteamId)) return false;
+                if (_rematchExpectUntil > 0f && Time.realtimeSinceStartup > _rematchExpectUntil) return false;
+                return true;
+            }
+        }
+
+        // 由 RerollVoteManager 在"发起投票/收到投票"时调用, 覆盖 30 秒投票期
+        public void LockRerollFlow(float seconds)
+        {
+            if (seconds <= 0f) return;
+            float until = Time.realtimeSinceStartup + seconds;
+            if (until > _rerollLockUntil) _rerollLockUntil = until;
+        }
+
+        private void ClearRerollFlowLock()
+        {
+            _rerollLockUntil = -1f;
+        }
+
+        // 拦截换图期间的流程变更, 返回 true 表示已拦下
+        //
+        // 面板每次重绘都可能走一遍 setter, 提示必须节流, 否则聊天框会被同一条刷屏
+        private float _nextRerollLockHintAt;
+
+        private bool BlockedByRerollFlow(string what)
+        {
+            if (!RerollFlowLocked) return false;
+            if (Time.realtimeSinceStartup >= _nextRerollLockHintAt)
+            {
+                _nextRerollLockHintAt = Time.realtimeSinceStartup + 3f;
+                string reason = CsrLoc.T("status.reroll_locked_flow");
+                PublishIdleStatus(reason);
+                try { Gateway.PushSystemChat(reason); } catch { }
+            }
+            PcsrLog.LogWarning("[PeakCSR] 换图流程进行中，已拒绝 " + what + "。");
+            return true;
+        }
+
         // ===== 面板偏好 =====
         // 每个赛制各自记住最后选的难度, 来回切赛制不会被强行重置
         // 下标 = PcsrRuleFormat, 初值取各赛制默认档
@@ -503,41 +578,76 @@ namespace PeakCSR
             return AscentBounds.Clamp(format, ascent);
         }
 
+        // UI 已经把按钮置灰, 这里再兜一层,
+        // 防止任何其它调用方绕过 UI 把偏好改掉
+        private bool BlockedByActiveQueue(string what)
+        {
+            MatchSession s = _currentSession;
+            if (s == null) return false;
+            if (s.State != CsMatchState.SearchingLobby && s.State != CsMatchState.WaitingOpponent) return false;
+            PcsrLog.LogInfo("[PeakCSR] 匹配进行中，已忽略 " + what + " 的切换请求。");
+            return true;
+        }
+
         public PcsrRuleFormat PreferredFormat
         {
             get { return _preferredFormat; }
-            set { ApplyFormat(value); }
+            set
+            {
+                if (value != _preferredFormat)
+                {
+                    if (BlockedByRerollFlow("切换赛制")) return;
+                    if (BlockedByActiveQueue("切换赛制")) return;
+                }
+                ApplyFormat(value);
+            }
         }
 
         public int PreferredAscent
         {
             get { return _preferredAscent; }
-            set { ApplyAscent(value); }
+            set
+            {
+                if (value != _preferredAscent)
+                {
+                    if (BlockedByRerollFlow("切换难度")) return;
+                    if (BlockedByActiveQueue("切换难度")) return;
+                }
+                ApplyAscent(value);
+            }
         }
 
         public bool PreferredIsRated
         {
             get { return _preferredIsRated; }
-            set { _preferredIsRated = value; }
+            set
+            {
+                if (value != _preferredIsRated)
+                {
+                    if (BlockedByRerollFlow("切换计分模式")) return;
+                    if (BlockedByActiveQueue("切换计分模式")) return;
+                }
+                _preferredIsRated = value;
+            }
         }
 
         // UI 兼容外观: Selected* 永远读写偏好值 (旧行为: Idle 才同步到房间值, 新架构里房间值在 Session 内)
         public PcsrRuleFormat SelectedFormat
         {
             get { return _preferredFormat; }
-            set { ApplyFormat(value); }
+            set { PreferredFormat = value; }
         }
 
         public int SelectedAscent
         {
             get { return _preferredAscent; }
-            set { ApplyAscent(value); }
+            set { PreferredAscent = value; }
         }
 
         public bool IsRatedMatch
         {
             get { return _preferredIsRated; }
-            set { _preferredIsRated = value; }
+            set { PreferredIsRated = value; }
         }
 
         // ===== UI 只读视图 =====
@@ -600,7 +710,7 @@ namespace PeakCSR
             }
         }
 
-        // 换图投票是否已解锁 (双方进图 + 开赛满 60 秒)
+        // 换图投票是否已解锁 (双方进图 + 开赛满 15 秒)
         public bool CanInitiateReroll
         {
             get
@@ -640,11 +750,18 @@ namespace PeakCSR
                 PublishIdleStatus(CsrLoc.T("status.not_ready"));
                 return;
             }
+            // 换图重开的自动重排必须放行: 那是流程自身的一步
+            bool rematchRequeue = _internalRematchTeardown || HasRematchExpectation;
+            if (!rematchRequeue && BlockedByRerollFlow("发起匹配")) return;
+            // 观战态 / 已有在局: 一律不许再发起匹配
+            if (BlockedBySpectatingOrInMatch()) return;
             // 版本过低直接拦在排队前: 让玩家先更新, 而不是进房才发现打不了
             if (BlockedByOutdatedVersion()) return;
             // 模组门禁: 只有计分排队才拦, 非计分房放行
             bool ratedQueue = _preferredIsRated;
             if (BlockedByUnallowedMods(ratedQueue)) return;
+            // 场景闸门: 停在原版的 Level_* 里排队会让本局无法重载到新图
+            if (BlockedByForeignScene()) return;
 
             StartNewSession(_preferredFormat, _preferredAscent, _preferredIsRated, strictRuleset: true);
             MatchSession s = _currentSession;
@@ -666,7 +783,9 @@ namespace PeakCSR
                 PublishIdleStatus(CsrLoc.T("status.not_ready"));
                 return;
             }
+            if (BlockedByRerollFlow("创建私房")) return;
             if (BlockedByOutdatedVersion()) return;
+            if (BlockedByForeignScene()) return;
 
             StartNewSession(_preferredFormat, _preferredAscent, rated: false, strictRuleset: false);
             Matchmaker.CreateNew1v1Lobby(_currentSession, isPublicLobby: false);
@@ -680,9 +799,11 @@ namespace PeakCSR
                 PublishIdleStatus(CsrLoc.T("status.not_ready"));
                 return;
             }
+            if (BlockedByRerollFlow("邀请码加入")) return;
             if (BlockedByOutdatedVersion()) return;
             // 邀请码进入的房可能是计分房: 按当前计分偏好判定
             if (BlockedByUnallowedMods(_preferredIsRated)) return;
+            if (BlockedByForeignScene()) return;
 
             string cleanCode = PcsrProtocol.SanitizeRoomCode(code);
             if (string.IsNullOrEmpty(cleanCode))
@@ -810,6 +931,8 @@ namespace PeakCSR
         {
             MatchSession s = _currentSession;
             if (s == null) return;
+            // 已进入换图收尾流程: 不再接受新的投票
+            if (s.RerollRematchArmed) return;
             if (!s.CanInitiateReroll)
             {
                 // 门槛未到: 给一条可读回执, 而不是点了没反应
@@ -893,6 +1016,8 @@ namespace PeakCSR
         {
             MatchSession s = _currentSession;
             if (s == null) return;
+            // 换图流程锁: 投票/回城期间不接受投降
+            if (BlockedByRerollFlow("投降")) return;
             if (s.State == CsMatchState.Idle || s.State == CsMatchState.SearchingLobby || s.State == CsMatchState.Finished) return;
 
             if (s.State == CsMatchState.WaitingOpponent)
@@ -934,6 +1059,8 @@ namespace PeakCSR
         public void LeaveMatch()
         {
             MatchSession s = _currentSession;
+            // 换图流程锁: 内部重开 (换图自己要走这条) 放行, 玩家手动取消则拦下
+            if (!_internalRematchTeardown && BlockedByRerollFlow("取消匹配/离开房间")) return;
             // 串行化: 若已有过渡动作在飞 (加入/退房/换房), 先等它结束, 避免 join 与 leave 响应乱序互相覆盖
             if (s != null && s.TransitionInFlight && Time.realtimeSinceStartup < s.TransitionDeadline)
             {
@@ -989,6 +1116,12 @@ namespace PeakCSR
             _currentSession.StrictRulesetJoin = strictRuleset;
             _currentSession.PendingFormat = format;
             _currentSession.PendingAscent = safeAscent;
+            // 换图重开: 把跨会话的"期望对手"落到新会话上, 由握手分支事后校验
+            if (TryTakeRematchExpectation(format, safeAscent, rated, _currentSession))
+            {
+                PcsrLog.LogInfo("[PeakCSR] 换图重开: 本次匹配期望对手 "
+                    + PcsrDisplayName.ForLog(_currentSession.ExpectedOpponentSteamId, "") + "。");
+            }
             // 开新局前重置进度修正状态、分段采集游标与原版分段兜底
             ProgressMonotonicState.Reset();
             SplitCapturePatch.ResetTracking();
@@ -999,6 +1132,120 @@ namespace PeakCSR
             // 已消耗实例台账同样按局清空: 上一局的终结 guid 不能影响新一局重开的同一套物品
             ConsumedItemLedger.Reset();
             Gateway.ClearLiveSplits();
+        }
+
+        // ===== 换图重开: 跨会话的期望对手 =====
+        private string _rematchExpectSteamId = "";
+        private PcsrRuleFormat _rematchExpectFormat;
+        private int _rematchExpectAscent;
+        private bool _rematchExpectRated;
+        private float _rematchExpectUntil = -1f;
+
+        // 双方同意换图时调用: 记下期望对手, 并开一个有限窗口
+        public void ArmRematchExpectation(string opponentSteamId, PcsrRuleFormat format, int ascent, bool rated)
+        {
+            if (string.IsNullOrEmpty(opponentSteamId))
+            {
+                PcsrLog.LogInfo("[PeakCSR] 换图重开: 对手 SteamId 未知，本次按普通匹配处理。");
+                _rematchExpectSteamId = "";
+                _rematchExpectUntil = -1f;
+                return;
+            }
+            _rematchExpectSteamId = opponentSteamId;
+            _rematchExpectFormat = format;
+            _rematchExpectAscent = ascent;
+            _rematchExpectRated = rated;
+            _rematchExpectUntil = Time.realtimeSinceStartup + MatchSession.RematchExpectWindowSeconds;
+        }
+
+        // 期望对手不符: 退掉当前房间并回到搜索队列, 让下一次轮询重新找房
+        private void DropMismatchedRematchRoom(MatchSession session)
+        {
+            if (session == null) return;
+            if (!ReferenceEquals(session, _currentSession)) return;
+
+            session.StatusMessage = CsrLoc.T("status.reroll_mismatch_requeue");
+            Gateway.PushSystemChat(CsrLoc.T("chat.reroll.mismatch_requeue"));
+            try
+            {
+                if (Gateway.InRace || Gateway.RaceIsOver) Gateway.LeaveRace();
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 换图重开退房失败 (可忽略): " + ex.Message);
+            }
+
+            session.OpponentSteamId = "";
+            session.OpponentName = "";
+            session.OpponentVerified = false;
+            session.HandshakeAcked = false;
+            session.InviteCode = "";
+            session.StartCountdownUntil = -1f;
+            session.HostStartRequested = false;
+            session.State = CsMatchState.SearchingLobby;
+            session.NextLobbyPollTime = 0f;
+            session.Notify();
+        }
+
+        // 新会话建立时取用: 命中即写入 ExpectedOpponentSteamId, 并消耗掉这份期望
+        private bool TryTakeRematchExpectation(PcsrRuleFormat format, int ascent, bool rated, MatchSession session)
+        {
+            if (session == null) return false;
+            if (string.IsNullOrEmpty(_rematchExpectSteamId)) return false;
+            if (_rematchExpectUntil > 0f && Time.realtimeSinceStartup > _rematchExpectUntil)
+            {
+                PcsrLog.LogInfo("[PeakCSR] 换图重开的期望对手已过期，按普通匹配处理。");
+                _rematchExpectSteamId = "";
+                _rematchExpectUntil = -1f;
+                return false;
+            }
+            // 赛制/难度/计分变了就不再约束: 玩家中途改了偏好, 说明他不在乎对手是谁
+            if (format != _rematchExpectFormat || ascent != _rematchExpectAscent || rated != _rematchExpectRated)
+            {
+                PcsrLog.LogInfo("[PeakCSR] 赛制已变更，换图重开的期望对手不再生效。");
+                _rematchExpectSteamId = "";
+                _rematchExpectUntil = -1f;
+                return false;
+            }
+            session.ExpectedOpponentSteamId = _rematchExpectSteamId;
+            _rematchExpectSteamId = "";
+            _rematchExpectUntil = -1f;
+            return true;
+        }
+
+        // 握手拿到对手后的身份校验: 返回 true 表示对手不符, 本机应退房重排
+        public bool RejectMismatchedOpponent(MatchSession session, string opponentSteamId)
+        {
+            if (session == null) return false;
+            if (string.IsNullOrEmpty(session.ExpectedOpponentSteamId)) return false;
+            if (string.IsNullOrEmpty(opponentSteamId)) return false;
+            if (string.Equals(opponentSteamId, session.ExpectedOpponentSteamId, StringComparison.Ordinal))
+            {
+                PcsrLog.LogInfo("[PeakCSR] 换图重开成功: 已重新匹配到原对手。");
+                session.ExpectedOpponentSteamId = "";
+                // 约束已达成: 立刻解除流程锁, 恢复正常操作
+                ClearRerollFlowLock();
+                return false;
+            }
+
+            session.RematchMismatchDrops++;
+            if (session.RematchMismatchDrops > MatchSession.MaxRematchMismatchDrops)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 换图重开已放弃 " + MatchSession.MaxRematchMismatchDrops
+                    + " 次不符的对手，解除约束按普通匹配继续。");
+                session.ExpectedOpponentSteamId = "";
+                _rematchExpectSteamId = "";
+                _rematchExpectUntil = -1f;
+                ClearRerollFlowLock();
+                return false;
+            }
+
+            PcsrLog.LogWarning("[PeakCSR] 换图重开: 本次撞到的不是原对手 (期望 "
+                + PcsrDisplayName.ForLog(session.ExpectedOpponentSteamId, "")
+                + ", 实际 " + PcsrDisplayName.ForLog(opponentSteamId, "")
+                + ")，退房重排 (第 " + session.RematchMismatchDrops
+                + "/" + MatchSession.MaxRematchMismatchDrops + " 次)。");
+            return true;
         }
 
         // 开新会话前补做被延后的离开: 只在过渡已经结束时才动网关,
@@ -1081,6 +1328,82 @@ namespace PeakCSR
             return true;
         }
 
+        // 排队前置"观战/在局"门禁
+        private bool BlockedBySpectatingOrInMatch()
+        {
+            try
+            {
+                MatchSession cur = _currentSession;
+
+                // 同一进程同时只能有一局: 本机会话已在实打实的对局阶段就不要再开新的
+                // 这一条比观战判定更硬, 先判它: 正在跑图的会话绝不允许被新匹配顶掉
+                if (cur != null
+                    && (cur.State == CsMatchState.LoadingLevel
+                        || cur.State == CsMatchState.Countdown
+                        || cur.State == CsMatchState.Running))
+                {
+                    string reason = CsrLoc.T("status.blocked_in_match");
+                    PublishIdleStatus(reason);
+                    PcsrLog.LogWarning("[PeakCSR] 排队前检测到本机已有进行中的对局 (状态 " + cur.State
+                        + "，房间=" + cur.InviteCode + ")，已拒绝本次排队。");
+                    return true;
+                }
+
+                // 纯观战 / 旁观别人的局: 本机没有参赛资格
+                //
+                // 例外: 自己那一局已经结算完 (Finished), 只是跑完顺手转了观战,
+                // 这时点"再来一局"放行, 否则玩家会被自己的观战态锁死
+                if (PcsrLiveRaceGate.IsWatchingOthers()
+                    && !(cur != null && cur.State == CsMatchState.Finished))
+                {
+                    string reason = CsrLoc.T("status.blocked_spectating");
+                    PublishIdleStatus(reason);
+                    PcsrLog.LogWarning("[PeakCSR] 排队前检测到本机正在观战，已拒绝本次排队"
+                        + " (观战态不能同时参赛)。");
+                    return true;
+                }
+                return false;
+            }
+            catch (Exception ex)
+            {
+                // 判定本身出错时放行: 宁可漏拦一次, 也不要让正常匹配进不去
+                PcsrLog.LogWarning("[PeakCSR] 观战/在局闸门判定异常 (放行): " + ex.Message);
+                return false;
+            }
+        }
+
+        // 排队前置场景门禁
+        //
+        // 处理: 只拒绝这一次排队, 不替玩家退出当前地图
+        // 返回 true 表示已拦截, 调用方必须立即返回
+        private bool BlockedByForeignScene()
+        {
+            try
+            {
+                if (!MatchTeardownService.IsInMatchScene()) return false;
+                // 已经在 PCSR 对局里: 这不是"从原版模式偷跑", 交给正常流程
+                if (PcsrLiveRaceGate.IsPcsrRoom()) return false;
+
+                string scene = "";
+                try { scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name ?? ""; }
+                catch { }
+
+                string reason = CsrLoc.T("status.blocked_foreign_scene");
+                PublishIdleStatus(reason);
+                try { Gateway.PushSystemChat(reason); } catch { }
+                PcsrLog.LogWarning("[PeakCSR] 排队前检测到本机仍停留在对局地图场景 [" + scene
+                    + "]，已拒绝本次排队。玩家需要自己返回主菜单后再匹配"
+                    + " (否则本局无法重载到新地图)。");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // 判定本身出错时放行: 宁可漏拦一次, 也不要让正常匹配进不去
+                PcsrLog.LogWarning("[PeakCSR] 场景门禁判定异常 (放行): " + ex.Message);
+                return false;
+            }
+        }
+
         // 排队前置模组门禁: 发现不在白名单的模组时给出提示并返回 true
         private bool BlockedByUnallowedMods(bool rated)
         {
@@ -1102,6 +1425,18 @@ namespace PeakCSR
 
         // 排队/建房意图窗口截止时刻
         private float _queueIntentUntil = -1f;
+
+        // 本机是否已经表达了"要再打一局"的意图, 让观战收尾让位逻辑排除这种情况
+        public bool HasPendingMatchIntent()
+        {
+            MatchSession cur = _currentSession;
+            if (cur != null
+                && (cur.State == CsMatchState.SearchingLobby || cur.State == CsMatchState.WaitingOpponent))
+            {
+                return true;
+            }
+            return _queueIntentUntil > 0f && Time.realtimeSinceStartup < _queueIntentUntil;
+        }
 
         public bool IsWithinQueueIntentWindow
         {
@@ -1293,7 +1628,22 @@ namespace PeakCSR
             if (MatchTeardownService.AutoReturnRequested) return;
 
             // 还没离开房间时不抢跑: LeaveRace 走完 (InRace/RaceIsOver 都为 false) 才切场景
-            if (Gateway.InRace || Gateway.RaceIsOver) return;
+            if (Gateway.InRace || Gateway.RaceIsOver)
+            {
+                // 结算后等太久仍然没退房: 不再等 AutoEndMs, 自己收场
+                if (s.SettledAt < 0f) return;
+                float waited = Time.realtimeSinceStartup - s.SettledAt;
+                if (waited < MatchSession.AutoReturnAfterSettleSeconds) return;
+
+                // 例外: 本机正在主动观战就让位, 但"点了匹配的观战者"不能算例外
+                if (PcsrLiveRaceGate.IsWatchingOthers() && !HasPendingMatchIntent()) return;
+
+                PcsrLog.LogWarning("[PeakCSR] 结算完成已 " + (int)waited
+                    + "s 仍未退房 (服务端 AutoEndMs 尚未到期)，强制执行返回主菜单。");
+                // ReturnToMainMenu 内部会 LeaveMatch + 断实时连接 + LoadScene("Title")
+                MatchTeardownService.ReturnToMainMenu(false);
+                return;
+            }
 
             PcsrLog.LogInfo("[PeakCSR] 房间已收尾且玩家仍停留在结算场景，自动返回主菜单。");
             MatchTeardownService.ReturnToMainMenu(false);
@@ -1462,16 +1812,18 @@ namespace PeakCSR
             // 赛前或赛中换图投票
             if (packet.Kind == PcsrPacketKind.VoteReq)
             {
+                // 已进入换图收尾流程: 忽略重复投票请求
+                if (s.RerollRematchArmed) return;
                 s.ProposedSeed = packet.Seed;
                 s.ProposedLevelIndex = packet.LevelIndex;
                 s.ProposedRoute = packet.Route;
                 s.OppRerollVoteActive = true;
                 s.RerollVoteDeadline = Time.realtimeSinceStartup + MatchSession.RerollVoteTimeoutSeconds;
-                PcsrLog.LogInfo("[PeakCSR] 收到对手的换图投票请求 (目标地图 #" + MapRevealGate.Mask(s.ProposedLevelIndex.ToString()) + ")");
-                Gateway.PushSystemChat(CsrLoc.T("chat.reroll.req_recv",
-                    s.OpponentName,
-                    MapRevealGate.Mask(s.ProposedLevelIndex.ToString()),
-                    MapRevealGate.Mask(Gateway.GetBiomeLabel(s.ProposedLevelIndex))));
+                // 投票期同样锁住流程变更, 与发起方保持一致
+                LockRerollFlow(MatchSession.RerollVoteTimeoutSeconds);
+                // 地图身份不落日志也不进聊天, 只报"有人请求换图"
+                PcsrLog.LogInfo("[PeakCSR] 收到对手的换图投票请求。");
+                Gateway.PushSystemChat(CsrLoc.T("chat.reroll.req_recv", s.OpponentName));
                 PcsrSfx.Play(PcsrSfxId.VoteStart);
                 NotifyStateChanged();
                 return;
@@ -1492,26 +1844,16 @@ namespace PeakCSR
                 s.ProposedSeed = packet.Seed;
                 s.ProposedLevelIndex = packet.LevelIndex;
                 s.ProposedRoute = packet.Route;
-                Reroll.ExecuteAgreedReroll(s, s.ProposedSeed, s.ProposedLevelIndex, s.ProposedRoute);
+                Reroll.ExecuteAgreedReroll(s);
                 return;
             }
 
-            // 换图四段握手第 3 步: 加入方确认就绪, 房主收到后才建房
-            // 这一段是"新房号能在旧 socket 被掐断前送达"的前提
-            if (packet.Kind == PcsrPacketKind.RerollReady)
+            if (packet.Kind == PcsrPacketKind.RerollReady
+                || packet.Kind == PcsrPacketKind.RerollRoom)
             {
-                PcsrLog.LogInfo("[PeakCSR] 收到对手的换图就绪确认。");
-                Reroll.HandlePeerReady(s);
-                return;
-            }
-
-            // 换图四段握手第 4 步: 房主下发新房号, 加入方主动进新房
-            if (packet.Kind == PcsrPacketKind.RerollRoom)
-            {
-                if (!string.IsNullOrEmpty(packet.RoomCode))
+                if (DiagOnce.First("reroll.legacy_packet"))
                 {
-                    PcsrLog.LogInfo("[PeakCSR] 收到房主换图新房号 [" + packet.RoomCode + "]，准备加入。");
-                    Reroll.JoinRerollRoom(s, packet.RoomCode, packet.Seed, packet.LevelIndex, packet.Route);
+                    PcsrLog.LogInfo("[PeakCSR] 收到旧版换图握手包 (" + packet.Kind + ")，新流程已不再使用，忽略。");
                 }
                 return;
             }
@@ -1538,7 +1880,7 @@ namespace PeakCSR
             }
 
             // 对手宣告本局作废 (掉线等无法确认结果的情况)
-            // 立刻跟进作废, 不必干等 45 秒观察窗到期
+            // 立刻跟进作废, 不必干等观察窗到期
             if (packet.Kind == PcsrPacketKind.Void)
             {
                 if (s.State != CsMatchState.Idle && !s.MatchVoided)
@@ -1592,6 +1934,26 @@ namespace PeakCSR
                 || packet.Kind == PcsrPacketKind.Unknown;
             if (isHandshakePacket)
             {
+                // ===== 对手身份锁定 (安全级) =====
+                bool fromKnownOpponent = string.IsNullOrEmpty(entry.SteamId)
+                    || string.IsNullOrEmpty(s.OpponentSteamId)
+                    || string.Equals(entry.SteamId, s.OpponentSteamId, StringComparison.Ordinal);
+
+                if (!fromKnownOpponent && IsOpponentIdentityLocked(s))
+                {
+                    string intruderKey = "match.intruder." + entry.SteamId;
+                    if (DiagOnce.First(intruderKey))
+                    {
+                        PcsrLog.LogWarning("[PeakCSR] 丢弃第三方握手包: 本局对手已确立为 "
+                            + PcsrDisplayName.ForLog(s.OpponentSteamId, s.OpponentName)
+                            + "，但收到来自 " + PcsrDisplayName.ForLog(entry.SteamId, entry.Name)
+                            + " 的 " + packet.Kind + " 包 (房间 " + s.InviteCode
+                            + ")，该玩家可能是观战者误点了匹配，已忽略。");
+                    }
+                    Gateway.PushSystemChat(CsrLoc.T("chat.intruder_ignored"));
+                    return;
+                }
+
                 if (packet.HasElo && packet.OpponentElo > 0)
                 {
                     int clamped = packet.OpponentElo;
@@ -1610,28 +1972,40 @@ namespace PeakCSR
                 }
 
                 // 自定义规则双端印证: 对手看到房间带自定义规则时, 本端立刻跟着降级
-                if (packet.HasDirtyRulesFlag && packet.DirtyRulesFlag && s.DowngradeToUnrated("对手报告规则非原版"))
+                if (packet.HasDirtyRulesFlag && packet.DirtyRulesFlag && s.DowngradeToUnrated(CsrLoc.T("custom_rules.opp_reported")))
                 {
                     PcsrLog.LogWarning("[PeakCSR] 对手报告本局房间带自定义规则，本局强制改为不计分。");
                     Gateway.PushSystemChat(CsrLoc.T("chat.custom_rules.opp_dirty"));
                     NotifyStateChanged();
                 }
 
-                if (!string.IsNullOrEmpty(entry.SteamId))
+                // 换图重开的事后校验: 期望对手不符就退房重排
+                if (!string.IsNullOrEmpty(entry.SteamId)
+                    && RejectMismatchedOpponent(s, entry.SteamId))
                 {
-                    s.OpponentSteamId = entry.SteamId;
+                    DropMismatchedRematchRoom(s);
+                    return;
                 }
-                if (!string.IsNullOrEmpty(entry.Name))
+
+                // 身份赋值只允许在"尚未确立"时发生, 否则等于把对手换掉
+                if (!IsOpponentIdentityLocked(s))
+                {
+                    if (!string.IsNullOrEmpty(entry.SteamId))
+                    {
+                        s.OpponentSteamId = entry.SteamId;
+                    }
+                }
+                if (!string.IsNullOrEmpty(entry.Name)
+                    && string.Equals(entry.SteamId, s.OpponentSteamId, StringComparison.Ordinal))
                 {
                     s.OpponentName = entry.Name;
                 }
 
-                // 算分基数以云端档案为准
-                // 无缓存时仍沿用自报值 (云端没有该玩家档案或还没拉到)
-                // 同时预热缓存, 让同一对手的下一局能用上正确基数
+                // 算分基数以云端档案为准, 但缓存必须新鲜
                 if (!string.IsNullOrEmpty(s.OpponentSteamId) && Ladder != null)
                 {
-                    CloudProfile cloudOpp = Ladder.CachedProfile(s.OpponentSteamId);
+                    bool cacheFresh = Ladder.IsOpponentProfileFresh(s.OpponentSteamId);
+                    CloudProfile cloudOpp = cacheFresh ? Ladder.CachedProfile(s.OpponentSteamId) : null;
                     if (cloudOpp != null && cloudOpp.Elo > 0)
                     {
                         int cloudElo = cloudOpp.Elo;
@@ -1646,10 +2020,23 @@ namespace PeakCSR
                     }
                     else if (!s.OpponentCloudEloRequested)
                     {
-                        // 预热: 本局结算可能来不及, 但同对手连战/下一局即可用上
-                        // 每局只拉一次
+                        // 缓存缺失或已过期: 立刻拉一次最新档案, 回来后原地修正算分基数
                         s.OpponentCloudEloRequested = true;
-                        Ladder.RequestProfile(s.OpponentSteamId, null);
+                        string requestSteamId = s.OpponentSteamId;
+                        Ladder.RequestProfile(requestSteamId, p =>
+                        {
+                            if (p == null || p.Elo <= 0) return;
+                            MatchSession cur = _currentSession;
+                            if (!ReferenceEquals(cur, s)) return;
+                            if (!string.Equals(cur.OpponentSteamId, requestSteamId, StringComparison.Ordinal)) return;
+                            if (cur.OpponentVerified && cur.State != CsMatchState.WaitingOpponent) return;
+                            int cloudElo = p.Elo;
+                            if (cloudElo < 100) cloudElo = 100;
+                            if (cloudElo > 5000) cloudElo = 5000;
+                            cur.OpponentElo = cloudElo;
+                            PcsrLog.LogInfo("[PeakCSR] 对手云端档案已刷新, 算分基数取云端值 " + cloudElo + "。");
+                            NotifyStateChanged();
+                        });
                     }
                 }
 
@@ -1701,6 +2088,20 @@ namespace PeakCSR
                     NotifyStateChanged();
                 }
             }
+        }
+
+        // 对手身份是否已经锁定: 锁定后不再接受任何其它 SteamId 的握手包
+        //
+        // 判据: 对手已完成握手校验, 或者本局已经越过"等人"阶段真正开打
+        private static bool IsOpponentIdentityLocked(MatchSession s)
+        {
+            if (s == null) return false;
+            if (string.IsNullOrEmpty(s.OpponentSteamId)) return false;
+            if (s.OpponentVerified) return true;
+            return s.State == CsMatchState.LoadingLevel
+                || s.State == CsMatchState.Countdown
+                || s.State == CsMatchState.Running
+                || s.State == CsMatchState.Finished;
         }
 
         // ===== 存活探测 (PING) =====
@@ -2280,6 +2681,9 @@ namespace PeakCSR
                 s.SelfPeakBroadcastAt = -1f;
                 s.AnnounceSelfPeak(s.SelfPeakMs);
             }
+
+            // 段边界快照补建
+            if (s.State == CsMatchState.Running) s.TickSegmentPlan();
 
             // 服务端提前收尾 race 后, RANKED 自己的 UpdateCore 会因 RaceIsOver 停摆,
             // 右上角状态面板与双端进度上报都会冻结。这里每帧补驱动一次, 直到本局真正结算
