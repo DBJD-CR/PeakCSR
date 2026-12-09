@@ -135,8 +135,10 @@ namespace PeakCSR
             Mark(SpeedImpossibleTicks > 0, "speed_impossible");
             Mark(StaminaNoDrainTicks > 0, "stamina_no_drain");
             Mark(StaminaOverMaxTicks > 0, "stamina_over_max");
-            Mark(WarpEvents > 0 || WarpRpcEvents > 0, "warp_event");
             Mark(ConsoleEvents > 0, "console_event");
+
+            // warp 不计入可疑, 只保留诊断计数, 不参与 Suspicious
+            // 真正的传送作弊由 TeleportTicks 覆盖, 那是基于位移速度的判定, 比事件计数硬得多
             // 物品生成事件: 正常玩法也会产生 (吃消耗品换新/烹饪替换),
             // 因此只作为可疑计数, 不单独阻断
             Mark(ItemSpawnEvents > 0, "item_spawn");
@@ -148,9 +150,6 @@ namespace PeakCSR
             {
                 Mark(true, "flagged_ratio");
             }
-
-            // 哨兵锚点缺失说明检测面不完整, 数据可信度下降
-            Mark(MissingAnchors > 0, "missing_anchors");
 
             // 完赛用时短于物理下限 (赛制未知时不判, 避免误伤)
             if (format.HasValue && GameElapsedMs > 0)
