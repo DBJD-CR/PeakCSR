@@ -135,7 +135,6 @@ namespace PeakCSR
                     PcsrLog.LogInfo("[PeakCSR] 大厅候选 [" + item.InviteCode + "] 状态=" + item.Status
                         + " 玩家=" + item.Players + "/" + item.MaxPlayers
                         + " 天阶=" + item.Ascent
-                        + " 路线=" + MapRevealGate.Mask(item.Route.ToString())
                         + " autoEnd=" + item.AutoEndMs + " 版本=" + item.GameVersion
                         + " 复活=" + item.ReviveDead + " 幽灵=" + item.GhostsVisible
                         + " 盲种=" + item.SecretSeed + " 兼容=" + item.Compatible);
@@ -547,11 +546,10 @@ namespace PeakCSR
                 ? SprintRoutePool.Roll(session.Ascent, Mathf.Max(2, _gw.SprintBiomeCount()), rng)
                 : 0;
 
-            string biomeLabel = _gw.GetBiomeLabel(session.LevelIndex);
-            // 开打前不透露群系
-            session.StatusMessage = CsrLoc.T(isPublicLobby ? "status.creating" : "status.creating_private",
-                MapRevealGate.Mask(biomeLabel));
-            PcsrLog.LogInfo("[PeakCSR] 正在创建 PCSR 1v1 房间 (公开=" + isPublicLobby + ", 地图=#" + MapRevealGate.Mask(session.LevelIndex.ToString()) + " " + MapRevealGate.Mask(biomeLabel) + ", 难度=" + MatchNaming.GetAscentDisplayName(session.Ascent) + ")...");
+            // 开打前不透露地图与群系, 日志里也不带
+            session.StatusMessage = CsrLoc.T(isPublicLobby ? "status.creating" : "status.creating_private");
+            PcsrLog.LogInfo("[PeakCSR] 正在创建 PCSR 1v1 房间 (公开=" + isPublicLobby
+                + ", 难度=" + MatchNaming.GetAscentDisplayName(session.Ascent) + ")...");
             session.Notify();
 
             int gen = BeginRoomOp(session, "create");

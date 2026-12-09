@@ -9,8 +9,40 @@ namespace PeakCSR
     // 这里在它之上再加一道"结算前一律遮蔽"的闸门, 所有面向玩家的展示点统一问这里
     public static class MapRevealGate
     {
-        // 遮蔽期占位文字, 与 RANKED 自身 board.info.secret 的语义保持一致
-        public const string HiddenText = "???";
+        // 遮蔽期占位文字: 按语义分开, 避免"种子/地图/路线"全被写成同一个词
+        private const string HiddenKey = "hud.map.hidden";
+        private const string SeedKey = "hud.seed.hidden";
+        private const string RouteKey = "hud.mask.route";
+
+        // 地图 / 群系 / 场景名占位
+        public static string HiddenText
+        {
+            get
+            {
+                string text = CsrLoc.T(HiddenKey);
+                return string.IsNullOrEmpty(text) ? "已隐藏地图" : text;
+            }
+        }
+
+        // 种子占位: 复用已有的"已隐藏 (盲打)", 与 MatchStatusPanel 保持一致
+        public static string SeedText
+        {
+            get
+            {
+                string text = CsrLoc.T(SeedKey);
+                return string.IsNullOrEmpty(text) ? "已隐藏 (盲打)" : text;
+            }
+        }
+
+        // 路线占位
+        public static string RouteText
+        {
+            get
+            {
+                string text = CsrLoc.T(RouteKey);
+                return string.IsNullOrEmpty(text) ? "已隐藏路线" : text;
+            }
+        }
 
         // 当前是否允许显示地图序号 / 群系
         //

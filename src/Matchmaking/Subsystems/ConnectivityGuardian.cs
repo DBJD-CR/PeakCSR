@@ -456,9 +456,11 @@ namespace PeakCSR
             session.ObservingDisconnect = true;
             session.ObservationNeedsLiveEvidence = requireLiveEvidence;
             session.DisconnectObserveUntil = Time.realtimeSinceStartup + MatchSession.DisconnectObserveSeconds;
+            // 内部 reason 码保持英文便于排查, 播报时再转成中文
             session.DisconnectReason = reason ?? "";
             session.StatusMessage = CsrLoc.T("status.reconnecting", Mathf.CeilToInt(MatchSession.DisconnectObserveSeconds));
-            PcsrLog.LogWarning("[PeakCSR] 对局连接疑似中断 (" + session.DisconnectReason + ")，进入 " + MatchSession.DisconnectObserveSeconds + " 秒观察窗，暂不结算。");
+            PcsrLog.LogWarning("[PeakCSR] 对局连接疑似中断 (" + PlayerFacingReason.Describe(session.DisconnectReason)
+                + ")，进入 " + MatchSession.DisconnectObserveSeconds + " 秒观察窗，暂不结算。");
             session.Notify();
         }
 
@@ -592,8 +594,9 @@ namespace PeakCSR
 
             // 我方已经登顶完赛、对手却始终没有宣告也连不回来:
             // 这是"我先到"的确定性结论, 不该被判作废
-            // 只有双方都无法确认结果时才走作废
-            if (session.SelfPeakMs > 0 && session.OppPeakMs <= 0 && !session.MatchVoided)
+            // 只有双方都无法确认结果时才走作废, 但先确认我的登顶宣告确实没送出去
+            if (session.SelfPeakMs > 0 && session.OppPeakMs <= 0 && !session.MatchVoided
+                && (session.SelfPeakBroadcasted || session.PeakDeliveryExhausted))
             {
                 PcsrLog.LogWarning("[PeakCSR] 观察窗到期，我方已登顶完毕且对手未宣告，判我方胜。");
                 _owner.Settlement.ConcludeMatch(session, true,
@@ -606,7 +609,8 @@ namespace PeakCSR
             _gw.PushSystemChat(CsrLoc.T("chat.void.announced"));
             // 本机掉线导致的作废也要有声音
             PcsrSfx.Play(PcsrSfxId.Disconnect);
-            _owner.Settlement.ConcludeVoid(session, CsrLoc.T("status.void_disconnect", session.DisconnectReason));
+            _owner.Settlement.ConcludeVoid(session,
+                CsrLoc.T("status.void_disconnect", PlayerFacingReason.Describe(session.DisconnectReason)));
         }
         private bool IsRecoveryEvidenced(MatchSession session)
         {

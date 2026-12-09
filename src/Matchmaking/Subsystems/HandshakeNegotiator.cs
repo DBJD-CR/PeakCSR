@@ -102,8 +102,8 @@ namespace PeakCSR
 
             // 移出前留一份可排查现场: 这一行能直接区分"我没发出去"和"对方真没收到"
             PcsrLog.LogWarning("[PeakCSR] 握手宽限 " + MatchSession.HandshakeGraceSeconds
-                + "s 内未收到对手任何 PCSR 包，移出房间。对手=" + session.OpponentName
-                + " steamId=" + session.OpponentSteamId
+                + "s 内未收到对手任何 PCSR 包，移出房间。对手="
+                + PcsrDisplayName.ForLog(session.OpponentSteamId, session.OpponentName)
                 + " 已重发SYN=" + session.HandshakeSendCount + "次"
                 + " 其中成功交给实时连接=" + session.HandshakeSendOkCount + "次"
                 + " 本机Live=" + (_gw.LiveConnected ? "已连" : "未连")
