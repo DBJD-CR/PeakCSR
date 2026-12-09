@@ -142,6 +142,25 @@ namespace PeakCSR
             return true;
         }
 
+        // 世界坐标 -> 沿链累计代价
+        public static bool TryProjectToCost(PreparedChain chain, float py, float pz, out float cost)
+        {
+            cost = 0f;
+            if (chain == null || chain.Count < 2) return false;
+            if (float.IsNaN(py) || float.IsNaN(pz)) return false;
+
+            float playerAxis = chain.Axis == AxisZ ? pz : py;
+            int seg = LocateSegmentIn(chain.AxisPos, chain.Count, playerAxis);
+            float t = SegmentCostRatioIn(chain.Own, chain.Kept, seg, py, pz);
+            float paid = chain.Cum[seg] + t * chain.Own[seg];
+
+            if (float.IsNaN(paid) || float.IsInfinity(paid)) return false;
+            if (paid < 0f) paid = 0f;
+            if (paid > chain.Total) paid = chain.Total;
+            cost = paid;
+            return true;
+        }
+
         // 与 ComputeByAnchors 数值完全一致, 只是跳过了链构建
         public static ProgressSample ComputeByPrepared(PreparedChain chain, float px, float py, float pz)
         {

@@ -721,6 +721,16 @@ namespace PeakCSR
         public bool TryGetCampfireZ(int boundaryPointIndex, out float z)
         {
             z = 0f;
+            SegmentPoint point;
+            if (!TryGetCampfirePoint(boundaryPointIndex, out point)) return false;
+            z = point.Z;
+            return true;
+        }
+
+        // 出口篝火的完整 (Y, Z)
+        public bool TryGetCampfirePoint(int boundaryPointIndex, out SegmentPoint point)
+        {
+            point = new SegmentPoint();
             try
             {
                 MountainProgressHandler handler = MountainProgressHandler.Instance;
@@ -737,7 +747,9 @@ namespace PeakCSR
                 Campfire fire = FindCampfireAdvancingTo(targetSegment);
                 if (fire == null) return false;
 
-                z = fire.transform.position.z;
+                Vector3 p = fire.transform.position;
+                point.Y = p.y;
+                point.Z = p.z;
                 return true;
             }
             catch (Exception ex)

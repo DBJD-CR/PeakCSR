@@ -84,6 +84,7 @@ namespace PeakCSR
         ProgressPointInfo[] GetProgressPoints();
         // 查询"某段终点进度点索引"对应的出口篝火 Z 坐标
         bool TryGetCampfireZ(int boundaryPointIndex, out float z);
+        bool TryGetCampfirePoint(int boundaryPointIndex, out SegmentPoint point);
         // 本局路线的进度点区间 (route 为 1-based 群系序号, 0 表示全山)
         bool TryResolveRouteSpanFor(int route, out int startIndex, out int endIndex);
         // 本局路线的锚点链 (入口篝火 + 沿途进度点 + 终点锚点), 用于 3D 弧长归一化
