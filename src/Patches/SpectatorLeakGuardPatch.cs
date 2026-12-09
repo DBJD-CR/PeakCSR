@@ -34,13 +34,18 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 对手摆放物拦截补丁异常: " + ex.Message);
+                if (DiagOnce.First("spectator.leak.place"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 对手摆放物拦截补丁异常: " + DiagOnce.Describe(ex, "spectator.leak.place"));
+                }
                 return true;
             }
         }
     }
 
     // 观战期不该由 F 触发计时器起步
+    //
+    // 判据必须同时满足"PCSR 房 + 正在看别人", 两个条件任一不成立就立刻放行
     [HarmonyPatch(typeof(TimerOverlay), "ControlInputDetected")]
     public static class SpectatorTimerInputGuardPatch
     {
@@ -55,8 +60,33 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 观战输入屏蔽补丁异常: " + ex.Message);
+                // 每帧检测一次输入, 必须一次性输出
+                if (DiagOnce.First("spectator.leak.input"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 观战输入屏蔽补丁异常: " + DiagOnce.Describe(ex, "spectator.leak.input"));
+                }
                 return true;
+            }
+        }
+    }
+
+    // 观战收尾把对话框状态带脏时, 顺手清一次
+    [HarmonyPatch(typeof(TimerOverlay), "Update")]
+    public static class SpectatorStaleModalGuardPatch
+    {
+        public static void Postfix()
+        {
+            try
+            {
+                if (!PcsrLiveRaceGate.IsPcsrRoom()) return;
+                ModalGuardLeak.Tick("计时器巡检");
+            }
+            catch (Exception ex)
+            {
+                if (DiagOnce.First("spectator.leak.modal"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 对话框兜底巡检异常: " + DiagOnce.Describe(ex, "spectator.leak.modal"));
+                }
             }
         }
     }

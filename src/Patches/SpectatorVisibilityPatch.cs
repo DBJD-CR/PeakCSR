@@ -40,7 +40,11 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 观战可见性补丁 A1 异常: " + ex.Message);
+                // 每帧调用, 确定性异常必须一次性输出, 否则按帧刷屏
+                if (DiagOnce.First("spectator.vis.a1"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 观战可见性补丁 A1 异常: " + DiagOnce.Describe(ex, "spectator.vis.a1"));
+                }
             }
         }
     }
@@ -68,7 +72,10 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 观战可见性补丁 A2 异常: " + ex.Message);
+                if (DiagOnce.First("spectator.vis.a2"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 观战可见性补丁 A2 异常: " + DiagOnce.Describe(ex, "spectator.vis.a2"));
+                }
             }
         }
     }
@@ -88,7 +95,10 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 观战可见性补丁 A3 异常: " + ex.Message);
+                if (DiagOnce.First("spectator.vis.a3"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 观战可见性补丁 A3 异常: " + DiagOnce.Describe(ex, "spectator.vis.a3"));
+                }
             }
         }
     }
@@ -121,7 +131,10 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                PcsrLog.LogWarning("[PeakCSR] 观战可见性补丁 A4 异常: " + ex.Message);
+                if (DiagOnce.First("spectator.vis.a4"))
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 观战可见性补丁 A4 异常: " + DiagOnce.Describe(ex, "spectator.vis.a4"));
+                }
                 return true;
             }
         }
