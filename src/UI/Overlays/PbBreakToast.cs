@@ -120,8 +120,6 @@ namespace PeakCSR
         private TextMeshProUGUI _nameLabel;
         private TextMeshProUGUI _valueLabel;
         private bool _built;
-        // 字体诊断只打一次, 避免每次突破都刷日志
-        private bool _diagnosed;
 
         public static void Ensure()
         {
@@ -603,8 +601,6 @@ namespace PeakCSR
                 string gain = PcsrColors.Wrap(HexOf(GainColor), "▲ -" + CsrFormat.FormatClockMs(item.GainMs));
                 _valueLabel.text = time + _colValueGain + gain;
             }
-
-            LogFontDiagnostics();
         }
 
         // 用 TMP 实际字宽截断, 保留省略号且避开 Ellipsis 的空网格问题
@@ -630,102 +626,7 @@ namespace PeakCSR
             label.text = text.Substring(0, low) + "…";
         }
 
-
-        // 一次性诊断: 打在文本赋值之后
-        // 第一行看字体, 第二行看渲染 (字形数/可见数/网格顶点), 第三行看布局遮挡
-        private void LogFontDiagnostics()
-        {
-            if (_diagnosed) return;
-            _diagnosed = true;
-            try
-            {
-                PcsrLog.LogInfo("[PeakCSR] PB toast 诊断: " + Describe(_titleLabel)
-                    + " | " + Describe(_nameLabel) + " | " + Describe(_valueLabel));
-                PcsrLog.LogInfo("[PeakCSR] PB toast 渲染: " + DescribeRender("title", _titleLabel)
-                    + " | " + DescribeRender("name", _nameLabel)
-                    + " | " + DescribeRender("value", _valueLabel));
-                PcsrLog.LogInfo("[PeakCSR] PB toast 布局: " + DescribeLayout("title", _titleLabel)
-                    + " | " + DescribeLayout("name", _nameLabel)
-                    + " | alpha=" + (_group != null ? _group.alpha.ToString("F2") : "?")
-                    + ", cardActive=" + (_card != null && _card.gameObject.activeInHierarchy)
-                    + ", canvasOrder=" + (_canvas != null ? _canvas.sortingOrder : -1));
-            }
-            catch { }
-        }
-
-        // 渲染层: 字形数 / 可见数 / 网格顶点数 / 实际使用的材质
-        private static string DescribeRender(string tag, TMP_Text label)
-        {
-            if (label == null) return tag + "<null>";
-            try
-            {
-                label.ForceMeshUpdate();
-                TMP_TextInfo ti = label.textInfo;
-                if (ti == null) return tag + ":noTextInfo";
-                int chars = ti.characterCount;
-                int visible = 0;
-                for (int i = 0; i < chars; i++) if (ti.characterInfo[i].isVisible) visible++;
-                int verts = 0;
-                Material mat = null;
-                if (ti.meshInfo != null && ti.meshInfo.Length > 0)
-                {
-                    verts = ti.meshInfo[0].vertexCount;
-                    mat = ti.meshInfo[0].material;
-                }
-                string texSize = "?";
-                if (mat != null && mat.mainTexture != null)
-                    texSize = mat.mainTexture.width + "x" + mat.mainTexture.height;
-                return tag + ":{chars=" + chars + ",vis=" + visible + ",verts=" + verts
-                    + ",tex=" + texSize + ",mat=" + (mat != null ? mat.name : "<null>") + "}";
-            }
-            catch (Exception ex)
-            {
-                return tag + ":ERR " + ex.Message;
-            }
-        }
-
-        // 布局层: 相对父级的位置与尺寸, 用来判断是否被兄弟节点遮挡
-        private static string DescribeLayout(string tag, TMP_Text label)
-        {
-            if (label == null) return tag + "<null>";
-            try
-            {
-                RectTransform rt = label.rectTransform;
-                Vector2 pos = rt.anchoredPosition;
-                Vector2 size = rt.sizeDelta;
-                int sibling = rt.GetSiblingIndex();
-                return tag + ":{pos=" + pos.x.ToString("0") + "," + pos.y.ToString("0")
-                    + ",size=" + size.x.ToString("0") + "x" + size.y.ToString("0")
-                    + ",sib=" + sibling + "}";
-            }
-            catch
-            {
-                return tag + ":?";
-            }
-        }
-
-        private static string Describe(TMP_Text label)
-        {
-            if (label == null) return "<null>";
-            try
-            {
-                string fontName = label.font != null ? label.font.name : "<null>";
-                string matName = label.fontSharedMaterial != null ? label.fontSharedMaterial.name : "<null>";
-                string text = label.text ?? "";
-                float prefW = 0f;
-                try { prefW = label.GetPreferredValues(text, 0f, 0f).x; } catch { }
-                float boxW = label.rectTransform.sizeDelta.x;
-                return "font=" + fontName + ",mat=" + matName
-                    + ",len=" + text.Length + ",prefW=" + prefW.ToString("0")
-                    + ",boxW=" + boxW.ToString("0");
-            }
-            catch
-            {
-                return "?";
-            }
-        }
-
-        // "标准全山" / "天阶 7" / "冲刺 · 雨林" / "赛段 · 雨林"
+        // "全山标准" / "天阶 7" / "冲刺 · 雨林" / "赛段 · 雨林"
         private static string DescribeKey(PbKey key, int biomeIndex, int ascent)
         {
             bool zh = CsrLoc.Current == CsrLanguage.ZhCn;
