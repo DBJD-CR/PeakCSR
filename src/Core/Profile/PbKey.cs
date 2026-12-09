@@ -5,7 +5,7 @@ namespace PeakCSR
     // PB 类别: 与 player_pbs.category 云端列一一对应
     public enum PbCategory
     {
-        // 标准全山 (主展示字段)
+        // 全山标准 (主展示字段)
         AllPeak = 0,
         // 天阶 N (subKey = 天阶号)
         Ascent = 1,

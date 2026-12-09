@@ -45,10 +45,21 @@ namespace PeakCSR
         {
             if (_loaded) return;
             _loaded = true;
-            _store.Load(_local);
+
+            // 台账与待上传队列在同一轮读完再决定是否回写
+            int dropped = _store.Load(_local);
+
             // 上次退出时没推成功的 PB 捡回来, 下次结算继续补传
             List<PersonalBest> restored = _store.LoadPending();
             if (restored != null) _pendingUpload.AddRange(restored);
+
+            if (dropped > 0)
+            {
+                PcsrLog.LogWarning("[PeakCSR] PB 台账在载入时剔除了 " + dropped
+                    + " 条低于物理下限的脏数据, 已按干净台账重新落盘。");
+                PersistAll();
+            }
+
             PcsrLog.LogInfo("[PeakCSR] 已加载本地 PB 台账 (" + _local.Count + " 条, 待补传 "
                 + _pendingUpload.Count + " 条)。");
         }
@@ -101,6 +112,13 @@ namespace PeakCSR
             // ---- 整局 PB (仅在自己真的登顶完赛时才算) ----
             // 判据必须是 SelfSummited, 不能只看 IWon
             bool summited = data.IWon && data.SelfSummited && data.MyTotalMs > 0;
+            // 整局用时不过物理下限, 一律拒绝落盘
+            if (summited && !IsRunTimePlausibleForData(data, data.MyTotalMs))
+            {
+                PcsrLog.LogWarning("[PeakCSR] 整局用时 " + data.MyTotalMs + "ms 未达物理下限 ("
+                    + data.Format + " 天阶" + data.Ascent + ")，本局 PB 与赛段全部丢弃。");
+                return 0;
+            }
             if (summited)
             {
                 refreshed += Upsert(BuildAllPeakPb(data, achievedAt));
@@ -125,7 +143,8 @@ namespace PeakCSR
                     // 单段净用时; 首段没有上一段, 用累计值
                     long segMs = i == 0 ? row.MyMs : row.MySegMs;
                     if (segMs <= 0) continue;
-                    if (segMs > PersonalBestLedger.MaxPlausibleMs) continue;
+                    // 赛段与整局共用同一套区间判定 (下限 1 分钟, 上限 6 小时)
+                    if (!PersonalBestLedger.IsRunTimePlausible(PbKey.BiomeSegment(biome), segMs)) continue;
 
                     // 赛段平均完成时间不要求胜负或完赛, 有有效到达数据就计入,
                     // 所以原料挂在 PB 条目上一起写入, 不单独再走一遍判定
@@ -157,7 +176,28 @@ namespace PeakCSR
             return refreshed;
         }
 
-        // 标准全山 PB: 只认"标准赛制 + 非天阶难度"
+        // 战报快照里的整局成绩该用哪一档下限
+        private static bool IsRunTimePlausibleForData(CsrPostMatchData data, long timeMs)
+        {
+            if (data == null || timeMs <= 0) return false;
+            PcsrRuleFormat format = data.Format;
+            if (format == PcsrRuleFormat.StandardAllPeak)
+            {
+                return PersonalBestLedger.IsRunTimePlausible(PbKey.AllPeak, timeMs);
+            }
+            if (format == PcsrRuleFormat.HardcoreAscent4)
+            {
+                return PersonalBestLedger.IsRunTimePlausible(PbKey.Ascent(data.Ascent), timeMs);
+            }
+            if (format == PcsrRuleFormat.BiomeSprint)
+            {
+                return PersonalBestLedger.IsRunTimePlausible(PbKey.SprintBiome(0), timeMs);
+            }
+            // 未知赛制: 至少过通用下限
+            return PersonalBestLedger.IsRunTimePlausible(PbKey.AllPeak, timeMs);
+        }
+
+        // 全山标准 PB: 只认"标准赛制 + 非天阶难度"
         private PersonalBest BuildAllPeakPb(CsrPostMatchData data, long achievedAt)
         {
             if (data.Format != PcsrRuleFormat.StandardAllPeak) return null;
@@ -377,6 +417,8 @@ namespace PeakCSR
             int summitedCount = 0;
             int segRowCount = 0;
             int timeBackfill = 0;
+            // 因用时低于物理下限而被整局丢弃的伪完赛局数
+            int dirtyRuns = 0;
             // 重扫全程只写临时台账
             PersonalBestLedger scanned = new PersonalBestLedger();
             for (int i = 0; i < all.Count; i++)
@@ -388,8 +430,15 @@ namespace PeakCSR
 
                 // 达成时间按这一局真实发生的时刻写回, 不能统一成"扫描时的当前时间"
                 long achievedAt = ResolveAchievedAt(data);
-                // 与实时采集同口径: 必须是"我方登顶完赛"才算有效成绩
-                if (data.IWon && data.SelfSummited && data.MyTotalMs > 0)
+                // 与实时采集同口径: 必须是"我方登顶完赛"且过物理下限才算有效成绩
+                // 用时不过门槛的局整局跳过
+                bool runSummited = data.IWon && data.SelfSummited && data.MyTotalMs > 0;
+                if (runSummited && !IsRunTimePlausibleForData(data, data.MyTotalMs))
+                {
+                    dirtyRuns++;
+                    continue;
+                }
+                if (runSummited)
                 {
                     summitedCount++;
                     // 整局样本随 PB 一起累加 (MakeRunPb 已带 Finishes=1 / TotalMs)
@@ -407,8 +456,8 @@ namespace PeakCSR
             PersistAll();
             PcsrLog.LogInfo("[PeakCSR] 历史重扫完成, PB 刷新 " + refreshed + " 条, 补达成时间 "
                 + timeBackfill + " 条 (归档 " + all.Count + " 局, 计分 " + ratedCount + " 局, 登顶 "
-                + summitedCount + " 局, 有效赛段行 " + segRowCount + ", 平均样本 " + sampleKeys
-                + " 项, 台账共 " + _local.Count + " 条)。");
+                + summitedCount + " 局, 丢弃伪完赛 " + dirtyRuns + " 局, 有效赛段行 " + segRowCount
+                + ", 平均样本 " + sampleKeys + " 项, 台账共 " + _local.Count + " 条)。");
             // 返回值要含平均样本: 只有样本变化时必须触发一次云端补传
             return refreshed + timeBackfill + sampleKeys;
         }
@@ -461,7 +510,8 @@ namespace PeakCSR
 
                 long segMs = row.MySegMs > 0 ? row.MySegMs : (i == 0 ? row.MyMs : 0L);
                 if (segMs <= 0) continue;
-                if (segMs > PersonalBestLedger.MaxPlausibleMs) continue;
+                // 与实时采集同口径: 赛段同样要过 1 分钟下限
+                if (!PersonalBestLedger.IsRunTimePlausible(PbKey.BiomeSegment(biome), segMs)) continue;
                 validRowCount++;
 
                 // 赛段平均完成时间不要求胜负或完赛, 有有效数据就计入, 样本随 PB 一起累加
@@ -557,9 +607,13 @@ namespace PeakCSR
             {
                 if (pb == null) continue;
                 // 带类别判定: 云端残留的脏值不得灌进本地台账
-                // 只有平均原料的条目没有最快值, 没有下限可判, 直接放行
-                if (pb.IsValid && !PersonalBestLedger.IsPlausible(pb.Key, pb.TimeMs)) continue;
-                if (!pb.IsValid && pb.Finishes <= 0) continue;
+                // 有最快值就用完整区间判定, 只有平均原料时只用上限兜底
+                if (pb.IsValid && !PersonalBestLedger.IsRunTimePlausible(pb.Key, pb.TimeMs)) continue;
+                if (!pb.IsValid)
+                {
+                    if (pb.Finishes <= 0 || pb.TotalMs <= 0) continue;
+                    if (pb.TotalMs / pb.Finishes > PersonalBestLedger.MaxPlausibleMs) continue;
+                }
 
                 // 平均用时原料先做单调合并 (按完赛次数取大), 与最快值互不干扰
                 if (pb.Finishes > 0 && pb.TotalMs > 0)

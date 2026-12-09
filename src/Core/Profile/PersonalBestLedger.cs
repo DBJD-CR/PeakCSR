@@ -7,11 +7,13 @@ namespace PeakCSR
     public sealed class PersonalBestLedger
     {
         // 通用合理性下限: 防止 0 值与异常跳变污染 PB
-        public const long MinPlausibleMs = 30L * 1000L;
+        public const long MinPlausibleMs = 60L * 1000L;
         // 全山 PB 的物理下限: 5 分钟以内不可能是真成绩，与云端保持一致
         public const long MinAllPeakMs = 5L * 60L * 1000L;
-        // 天阶 PB 的下限, 只拦明显不可能的值
-        public const long MinAscentPbMs = 2L * 60L * 1000L;
+        // 天阶 PB 的下限: 与全山同口径 5 分钟
+        public const long MinAscentPbMs = 5L * 60L * 1000L;
+        // 冲刺 PB 的下限: 单群系确实比全山短, 但 1 分钟以内不可能完成
+        public const long MinSprintPbMs = 60L * 1000L;
         // 合理性上限: 单局超过 6 小时视为脏数据
         public const long MaxPlausibleMs = 6L * 60L * 60L * 1000L;
 
@@ -46,12 +48,19 @@ namespace PeakCSR
             return timeMs >= MinPlausibleMs && timeMs <= MaxPlausibleMs;
         }
 
-        // 按类别取下限: 整局成绩有更强的物理约束, 赛段则沿用通用下限
+        // 按类别取下限: 整局与赛段一律不低于 1 分钟, 全山/天阶再加到 5 分钟
         public static long MinTimeFor(PbCategory category)
         {
             if (category == PbCategory.AllPeak) return MinAllPeakMs;
             if (category == PbCategory.Ascent) return MinAscentPbMs;
+            if (category == PbCategory.SprintBiome) return MinSprintPbMs;
             return MinPlausibleMs;
+        }
+
+        // 成绩是否通过物理下限 (整局与赛段共用同一套区间判定)
+        public static bool IsRunTimePlausible(PbKey key, long timeMs)
+        {
+            return timeMs >= MinTimeFor(key.Category) && timeMs <= MaxPlausibleMs;
         }
 
         // 带类别的可信判定
