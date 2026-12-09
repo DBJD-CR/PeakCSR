@@ -6,12 +6,13 @@ import { jsonResp } from "../lib/http.js";
 import { sha256Hex16, SHARED_SALT } from "../lib/crypto.js";
 
 const MAX_PBS_PER_PLAYER = 64;
-const MIN_TIME_MS = 30 * 1000;
+// 通用下限 (冲刺 / 赛段): 1 分钟, 与客户端一致
+const MIN_TIME_MS = 60 * 1000;
 const MAX_TIME_MS = 6 * 60 * 60 * 1000;
 // 全山 (category 0) 的物理下限: 任何 5 分钟以内的全山成绩都不可能是真的
 const MIN_ALLPEAK_MS = 5 * 60 * 1000;
-// 天阶 PB (category 1) 同理, 低天阶可以更快, 只拦明显不可能的值
-const MIN_ASCENT_MS = 2 * 60 * 1000;
+// 天阶 PB (category 1): 与全山同口径 5 分钟
+const MIN_ASCENT_MS = 5 * 60 * 1000;
 // 平均用时的样本次数上限: 只用于拦脏数据, 正常玩家远达不到
 const MAX_FINISHES = 1000000;
 

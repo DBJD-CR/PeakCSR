@@ -165,7 +165,7 @@ export async function handleProfileUpdate(body, env) {
     if (nickname !== "") {
       // 冷却只约束"改成新昵称": 首次命名或改名后 24h 内不能再次改名
       const lastChange = player.nickname_updated_at || 0;
-      if (currentNick !== "" && lastChange > 0 && now - lastChange < NICK_COOLDOWN_MS) {
+      if (lastChange > 0 && now - lastChange < NICK_COOLDOWN_MS) {
         const remainH = Math.ceil((NICK_COOLDOWN_MS - (now - lastChange)) / 3600000);
         return jsonResp(
           {
@@ -180,9 +180,9 @@ export async function handleProfileUpdate(body, env) {
       updates.push("nickname = ?", "nickname_updated_at = ?");
       binds.push(nickname, now);
     } else {
-      // 清空昵称随时允许, 且不消耗冷却窗口, 否则玩家手滑清空后要等一整天
-      updates.push("nickname = ?");
-      binds.push("");
+      // 清空昵称随时允许, 但同样记时间戳: 否则"清空 -> 立刻改名"能无限免费改名
+      updates.push("nickname = ?", "nickname_updated_at = ?");
+      binds.push("", now);
     }
     nickChanged = true;
   }
@@ -193,13 +193,20 @@ export async function handleProfileUpdate(body, env) {
 
   // 抢占昵称时把占用检查内联进 WHERE: SQLite 单条语句原子执行,
   // "查是否被占"与"写入"不会像先 SELECT 再 UPDATE 那样被并发穿过
+  //
+  // 占用域必须是 nickname 与 player_name 的并集, 不能只看 nickname 列
   let updateSql = "UPDATE players SET " + updates.join(", ") + " WHERE steam_id = ?";
   let updateBinds = binds;
-  if (claimNickname) {
+  // 占位名 (Player / Unknown) 不算被占用: 它们是兜底值而不是真实名字,
+  // 若算进去会让这两个常见词永远无法被选作昵称
+  if (claimNickname && !isPlaceholderName(nickname)) {
     updateSql +=
       " AND NOT EXISTS (SELECT 1 FROM players p2" +
-      " WHERE p2.nickname = ? COLLATE NOCASE AND p2.steam_id <> players.steam_id)";
-    updateBinds = binds.concat([nickname]);
+      " WHERE p2.steam_id <> players.steam_id" +
+      " AND (p2.nickname = ? COLLATE NOCASE" +
+      "      OR (p2.player_name = ? COLLATE NOCASE" +
+      "          AND LOWER(TRIM(p2.player_name)) NOT IN ('player','opponent','unknown','n/a'))))";
+    updateBinds = binds.concat([nickname, nickname]);
   }
 
   let changed = 0;

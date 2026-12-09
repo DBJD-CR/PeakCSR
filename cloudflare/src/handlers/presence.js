@@ -19,8 +19,11 @@ let _writesSincePurge = 0;
 
 // 聚合结果在 isolate 内短缓存: 高频心跳不必每次都跑一遍 GROUP BY
 const AGG_TTL_MS = 8 * 1000;
+// 写入触发的强制失效也有最小间隔
+const AGG_DIRTY_MIN_MS = 2 * 1000;
 let _aggCache = null;
 let _aggCachedAt = 0;
+let _aggDirty = false;
 
 const PHASES = { queued: "waiting", active: "active" };
 
@@ -53,7 +56,12 @@ function normalizeRoomCode(raw) {
 // 单次 GROUP BY 拿到 赛制 x 天阶 x 阶段 的人数, 再在内存里摊平成固定形状。
 // 形状固定对 UI 很关键: 面板不需要处理"某个天阶没人所以字段缺失"的情况。
 async function loadAggregate(env, now) {
-  if (_aggCache && now - _aggCachedAt < AGG_TTL_MS) return _aggCache;
+  if (_aggCache) {
+    const age = now - _aggCachedAt;
+    if (age < AGG_TTL_MS && !_aggDirty) return _aggCache;
+    // 脏了但还没到最小重算间隔: 先吃陈旧值, 避免高频写入把 GROUP BY 打成筛子
+    if (age < AGG_DIRTY_MIN_MS) return _aggCache;
+  }
 
   const since = now - PRESENCE_TTL_MS;
   const res = await env.DB.prepare(
@@ -101,8 +109,14 @@ async function loadAggregate(env, now) {
   }
 
   const ascents = Array.from(cells.values())
-    .map((c) => ({ format: c.format, ascent: c.ascent, waiting: c.waiting, active: c.active, players: c.waiting + c.active }))
-    .sort((a, b) => (a.format - b.format) || (a.ascent - b.ascent));
+    .map((c) => ({
+      format: c.format,
+      ascent: c.ascent,
+      waiting: c.waiting,
+      active: c.active,
+      players: c.waiting + c.active,
+    }))
+    .sort((a, b) => a.format - b.format || a.ascent - b.ascent);
 
   const byFormat = Array.from(formats.values())
     .map((f) => ({ format: f.format, waiting: f.waiting, active: f.active, players: f.waiting + f.active }))
@@ -117,6 +131,7 @@ async function loadAggregate(env, now) {
     generatedAt: now,
   };
   _aggCachedAt = now;
+  _aggDirty = false;
   return _aggCache;
 }
 
@@ -182,8 +197,8 @@ export async function handlePresencePost(body, env) {
     }
   }
 
-  // 自己的写入会改变聚合, 必须让缓存失效
-  _aggCache = null;
+  // 自己的写入会改变聚合: 标脏而不是直接丢弃, 由 loadAggregate 按最小间隔重算
+  _aggDirty = true;
   const agg = await loadAggregate(env, now);
   return jsonResp({ ok: true, stats: statsPayload(agg, now), serverNow: now }, 200, {
     // 心跳响应绝不进缓存, 否则会拿到别人的 last_seen
@@ -245,6 +260,7 @@ export async function handlePresenceScheduled(env) {
   const now = Date.now();
   // 定时任务必须读最新值, 不能吃 isolate 缓存
   _aggCache = null;
+  _aggDirty = false;
   const agg = await loadAggregate(env, now);
   const bucketAt = roundBucket(now);
 
