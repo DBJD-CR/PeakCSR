@@ -83,10 +83,17 @@ namespace PeakCSR
             }
         }
 
-        // 状态机变化时调用 (排队/开战/回主菜单): 立刻上报, 不等周期
+        // 两次"立即上报"之间的最小间隔: 阻止"开始/取消匹配"被连点时的上报抖动
+        private const float MinDirtyIntervalSeconds = 2f;
+        private float _lastDirtyFlushAt = -999f;
+
+        // 状态机变化时调用 (排队/开战/回主菜单): 尽快上报, 但受最小间隔约束
         public void MarkDirty()
         {
             _dirty = true;
+            float now = Time.realtimeSinceStartup;
+            // 距上次真实上报不足 2s: 只置脏标记, 交给下一次周期心跳带走
+            if (now - _lastDirtyFlushAt < MinDirtyIntervalSeconds) return;
             _nextHeartbeatAt = 0f;
         }
 
@@ -129,6 +136,7 @@ namespace PeakCSR
                 _inFlight = true;
                 _heartbeatStartedAt = now;
                 _dirty = false;
+                _lastDirtyFlushAt = now;
                 StartCoroutine(SummaryRoutine());
                 return;
             }
@@ -137,6 +145,7 @@ namespace PeakCSR
             _inFlight = true;
             _heartbeatStartedAt = now;
             _dirty = false;
+            _lastDirtyFlushAt = now;
             _lastSentPhase = phase;
             _lastSentWasCounted = phase == "queued" || phase == "active";
             StartCoroutine(HeartbeatRoutine(steamId, phase, (int)format, ascent, roomCode));

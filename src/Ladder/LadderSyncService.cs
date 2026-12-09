@@ -91,6 +91,12 @@ namespace PeakCSR
         private static readonly float[] PbsFetchRetrySeconds = { 1.5f, 4f };
         // 同一玩家的 PB 拉取在途去重
         private readonly HashSet<string> _pbsPullInFlight = new HashSet<string>(StringComparer.Ordinal);
+        // 同一玩家的档案拉取在途去重
+        private readonly HashSet<string> _profilePullInFlight = new HashSet<string>(StringComparer.Ordinal);
+        // 自身档案拉取在途去重
+        private readonly HashSet<string> _myProfileExInFlight = new HashSet<string>(StringComparer.Ordinal);
+        // 同一场战报详情的在途去重
+        private readonly HashSet<string> _reportDetailInFlight = new HashSet<string>(StringComparer.Ordinal);
         private float _lastHistoryFetchAt = -999f;
         private float _lastLeaderboardFetchAt = -999f;
         private readonly List<PendingReport> _pendingReports = new List<PendingReport>();
@@ -236,9 +242,10 @@ namespace PeakCSR
                 case CloudStatusKind.Loading: return CsrLoc.T("cloud.loading");
                 case CloudStatusKind.Updated: return CsrLoc.T("cloud.updated", s.Count);
                 case CloudStatusKind.Pending: return CsrLoc.T("cloud.pending");
-                case CloudStatusKind.Settled: return CsrLoc.T("cloud.settled", s.Elo, s.Detail);
+                // Detail / 验证方式都是内部码, 播报前统一转中文
+                case CloudStatusKind.Settled: return CsrLoc.T("cloud.settled", s.Elo, PlayerFacingReason.Describe(s.Detail));
                 case CloudStatusKind.Voided: return CsrLoc.T("cloud.voided", s.Elo);
-                case CloudStatusKind.Error: return CsrLoc.T("cloud.error", s.Detail);
+                case CloudStatusKind.Error: return CsrLoc.T("cloud.error", PlayerFacingReason.Describe(s.Detail));
                 default: return "";
             }
         }
@@ -261,7 +268,8 @@ namespace PeakCSR
             {
                 MatchCoordinator coordinator = MatchCoordinator.Instance;
                 if (coordinator == null) return;
-                string detail = string.IsNullOrEmpty(verifyMethod) ? "cloud" : verifyMethod;
+                string detail = PlayerFacingReason.Describe(
+                    string.IsNullOrEmpty(verifyMethod) ? "cloud" : verifyMethod);
                 coordinator.Gateway.PushSystemChat(CsrLoc.T("chat.match.settled", elo, detail));
             }
             catch
@@ -946,10 +954,9 @@ namespace PeakCSR
         }
 
         // force = false: 缓存还新鲜就直接复用, 避免每次回主菜单都打一次请求
+        // force = true 同样受最小间隔约束
         public void RefreshLeaderboard(bool force = true)
         {
-            // 玩家主动刷新: 重置兜底配额, 允许再试一轮
-            if (force) ResetEnsureQuota(true);
             if (!IsCloudConfigured())
             {
                 _cloudStatus = new CloudStatusView { Kind = CloudStatusKind.Unconfigured };
@@ -957,8 +964,31 @@ namespace PeakCSR
             }
             // 防止连点刷新导致多个协程并发覆盖 _entries
             if (_isLoading) return;
-            if (!force && Time.realtimeSinceStartup - _lastLeaderboardFetchAt < LeaderboardStaleSeconds) return;
+            if (force)
+            {
+                if (!AllowForceRefresh(ref _lastForceLeaderboardAt)) return;
+                // 玩家主动刷新: 重置兜底配额, 允许再试一轮
+                ResetEnsureQuota(true);
+            }
+            else if (Time.realtimeSinceStartup - _lastLeaderboardFetchAt < LeaderboardStaleSeconds)
+            {
+                return;
+            }
             StartCoroutine(FetchLeaderboardRoutine());
+        }
+
+        // 强制刷新的最小间隔: 人手连点与连点器都在这里被削平
+        private const float ForceRefreshMinSeconds = 3f;
+        private float _lastForceLeaderboardAt = -999f;
+        private float _lastForceHistoryAt = -999f;
+
+        // 冷却内拒绝; 放行时记录本次时刻
+        private static bool AllowForceRefresh(ref float lastAt)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (now - lastAt < ForceRefreshMinSeconds) return false;
+            lastAt = now;
+            return true;
         }
 
         public void SyncMyCloudProfile()
@@ -1105,6 +1135,12 @@ namespace PeakCSR
                 if (onDone != null) onDone(BuildReportFromHistory(entry), "history");
                 return;
             }
+            // 在途去重: 连点同一行只发一条请求, 先给历史行的基础信息
+            if (_reportDetailInFlight.Contains(entry.MatchKey))
+            {
+                if (onDone != null) onDone(BuildReportFromHistory(entry), "history");
+                return;
+            }
             StartCoroutine(FetchReportDetailRoutine(entry, onDone));
         }
 
@@ -1124,21 +1160,25 @@ namespace PeakCSR
         {
             CsrPostMatchData data = PostMatchReportView.LastPostMatch;
             if (data == null) return;
-            if (data.IsVoid) return;
             if (authElo <= 0) return;
 
-            // 云端口径的赛前分: 权威档案里带着结算后的分数, 但赛前分只能从差额反推
+            // 作废局: 分数不动, 但仍要落"已核验"标记, 回看时才分得清作废与未核验
+            if (data.IsVoid)
+            {
+                data.CloudSettled = true;
+                data.AuthNewElo = authElo;
+                data.CloudDrift = false;
+                PostMatchReportView.RepaintFromData();
+                return;
+            }
+
             int localOld = data.OldElo;
-
-            // 本地与云端都认为这是同一局, 且本地 after 与权威 after 一致: 无需修正
-            if (data.NewElo == authElo) return;
-
-            int appliedDelta = authElo - localOld;
-            // 若反推的差额落在"本局合理的单次变动"之外, 说明本地 before 已被其它
-            // 路径改写过 (例如同一会话内多次结算), 此时以权威 after 为唯一事实,
-            // 并把 before 抬到"权威 after - 本地已应用的差额", 保证两者自洽
             int localApplied = data.NewElo - localOld;
-            if (localApplied != 0 && Math.Abs(appliedDelta) > Math.Abs(localApplied) * 2 + 20)
+            bool sameAsLocal = data.NewElo == authElo;
+
+            // 反推的差额明显超出本地已应用的量: 以权威 after 为唯一事实重新对齐 before
+            if (!sameAsLocal && localApplied != 0
+                && Math.Abs(authElo - localOld) > Math.Abs(localApplied) * 2 + 20)
             {
                 data.OldElo = authElo - localApplied;
             }
@@ -1146,35 +1186,52 @@ namespace PeakCSR
             data.LocalEstimateNewElo = data.NewElo;
             data.AuthNewElo = authElo;
             data.CloudSettled = true;
-            data.CloudDrift = true;
+            data.CloudDrift = !sameAsLocal;
             data.NewElo = authElo;
             data.TotalDelta = authElo - data.OldElo;
             data.NewTier = TierCatalog.GetTierName(authElo);
-            PcsrLog.LogInfo("[PeakCSR] 战报已按云端权威结算校正: "
-                + data.OldElo + " -> " + authElo
-                + " (" + (data.TotalDelta >= 0 ? "+" : "") + data.TotalDelta + ")");
+
+            if (sameAsLocal)
+            {
+                PcsrLog.LogInfo("[PeakCSR] 战报已确认云端核验 (权威分与本地预估一致: " + authElo + ")。");
+            }
+            else
+            {
+                PcsrLog.LogInfo("[PeakCSR] 战报已按云端权威结算校正: "
+                    + data.OldElo + " -> " + authElo
+                    + " (" + (data.TotalDelta >= 0 ? "+" : "") + data.TotalDelta + ")");
+            }
+            PostMatchReportView.RepaintFromData();
         }
 
         private IEnumerator FetchReportDetailRoutine(CsrHistoryEntry entry, Action<CsrPostMatchData, string> onDone)
         {
-            List<CloudSplitDto> mine = null;
-            List<CloudSplitDto> theirs = null;
-            yield return _client.FetchReportDetail(entry.MatchKey, delegate (List<CloudSplitDto> m, List<CloudSplitDto> o)
+            _reportDetailInFlight.Add(entry.MatchKey);
+            try
             {
-                mine = m;
-                theirs = o;
-            });
+                List<CloudSplitDto> mine = null;
+                List<CloudSplitDto> theirs = null;
+                yield return _client.FetchReportDetail(entry.MatchKey, delegate (List<CloudSplitDto> m, List<CloudSplitDto> o)
+                {
+                    mine = m;
+                    theirs = o;
+                });
 
-            CsrPostMatchData data = BuildReportFromHistory(entry);
-            if (mine != null && mine.Count > 0)
-            {
-                ApplyCloudSplits(data, mine, theirs);
-                ApplyCloudEloVerdict(data, entry);
-                PcsrLog.LogInfo("[PeakCSR] 战报分段已从云端取回 (" + mine.Count + " 段)。");
-                if (onDone != null) onDone(data, "cloud");
-                yield break;
+                CsrPostMatchData data = BuildReportFromHistory(entry);
+                if (mine != null && mine.Count > 0)
+                {
+                    ApplyCloudSplits(data, mine, theirs);
+                    ApplyCloudEloVerdict(data, entry);
+                    PcsrLog.LogInfo("[PeakCSR] 战报分段已从云端取回 (" + mine.Count + " 段)。");
+                    if (onDone != null) onDone(data, "cloud");
+                    yield break;
+                }
+                if (onDone != null) onDone(data, "history");
             }
-            if (onDone != null) onDone(data, "history");
+            finally
+            {
+                _reportDetailInFlight.Remove(entry.MatchKey);
+            }
         }
 
         private IEnumerator PushPbsRoutine(List<PersonalBest> pending)
@@ -1320,8 +1377,6 @@ namespace PeakCSR
         // 拉取自己的云端历史战绩，按时间戳判过期, 只有"刚拉过且没过期"才跳过
         public void RefreshHistory(bool force = false)
         {
-            // 玩家主动刷新: 重置兜底配额
-            if (force) ResetEnsureQuota(false);
             if (!IsCloudConfigured()) return;
             if (_historyLoading)
             {
@@ -1329,7 +1384,16 @@ namespace PeakCSR
                 if (force) _historyForcePending = true;
                 return;
             }
-            if (!force && Time.realtimeSinceStartup - _lastHistoryFetchAt < HistoryStaleSeconds) return;
+            // 玩家主动刷新同样走最小间隔
+            if (force)
+            {
+                if (!AllowForceRefresh(ref _lastForceHistoryAt)) return;
+                ResetEnsureQuota(false);
+            }
+            else if (Time.realtimeSinceStartup - _lastHistoryFetchAt < HistoryStaleSeconds)
+            {
+                return;
+            }
             StartCoroutine(FetchHistoryRoutine());
         }
 
@@ -1355,6 +1419,8 @@ namespace PeakCSR
             if (hasCache && onDone != null) onDone(cached);
             // 仍新鲜就不必再打请求
             if (hasCache && IsProfileCacheFresh(steamId)) return;
+            // 在途去重: 同一 steamId 已有请求在飞就不再叠一条
+            if (_profilePullInFlight.Contains(steamId)) return;
 
             StartCoroutine(FetchProfileRoutine(steamId, p =>
             {
@@ -1369,6 +1435,12 @@ namespace PeakCSR
             CloudProfile p;
             if (!string.IsNullOrEmpty(steamId) && _profileCache.TryGetValue(steamId, out p)) return p;
             return null;
+        }
+
+        // 对手档案缓存是否仍在有效期内
+        public bool IsOpponentProfileFresh(string steamId)
+        {
+            return IsProfileCacheFresh(steamId);
         }
 
         // 结算后把"最常玩难度/模式"的推导结果同步到云端。
@@ -1486,6 +1558,12 @@ namespace PeakCSR
                 if (onDone != null) onDone(BuildLocalProfile(steamId, false));
                 return;
             }
+            // 在途去重: 标题栏"我的档案"可被连点, 已有请求在飞时用缓存顶一次
+            if (_myProfileExInFlight.Contains(steamId))
+            {
+                if (onDone != null) onDone(CachedProfile(steamId));
+                return;
+            }
             StartCoroutine(FetchMyProfileExRoutine(steamId, (p, requestFailed) =>
             {
                 if (p != null)
@@ -1513,19 +1591,27 @@ namespace PeakCSR
         // 拉自身档案, 额外回报"请求是否失败"
         private IEnumerator FetchMyProfileExRoutine(string steamId, Action<CloudProfile, bool> onDone)
         {
-            CloudProfile result = null;
-            bool requestFailed = true;
-            yield return _client.FetchProfileEx(steamId, delegate (CloudProfile p, int rank, bool failed)
+            _myProfileExInFlight.Add(steamId);
+            try
             {
-                result = p;
-                requestFailed = failed;
-                if (p != null)
+                CloudProfile result = null;
+                bool requestFailed = true;
+                yield return _client.FetchProfileEx(steamId, delegate (CloudProfile p, int rank, bool failed)
                 {
-                    try { CacheProfile(steamId, p); }
-                    catch (Exception ex) { PcsrLog.LogWarning("[PeakCSR] 缓存云端档案失败: " + ex.Message); }
-                }
-            });
-            if (onDone != null) onDone(result, requestFailed);
+                    result = p;
+                    requestFailed = failed;
+                    if (p != null)
+                    {
+                        try { CacheProfile(steamId, p); }
+                        catch (Exception ex) { PcsrLog.LogWarning("[PeakCSR] 缓存云端档案失败: " + ex.Message); }
+                    }
+                });
+                if (onDone != null) onDone(result, requestFailed);
+            }
+            finally
+            {
+                _myProfileExInFlight.Remove(steamId);
+            }
         }
 
         public void SubmitSignedMatchReport(
@@ -1787,22 +1873,30 @@ namespace PeakCSR
 
         private IEnumerator FetchProfileRoutine(string steamId, Action<CloudProfile> onDone)
         {
-            CloudProfile result = null;
-            // C# 不允许在带 catch 的 try 里 yield, 所以只把回调体包起来
-            yield return _client.FetchProfile(steamId, delegate (CloudProfile p, int rank)
+            _profilePullInFlight.Add(steamId);
+            try
             {
-                if (p == null) return;
-                try
+                CloudProfile result = null;
+                // C# 不允许在带 catch 的 try 里 yield, 所以只把回调体包起来
+                yield return _client.FetchProfile(steamId, delegate (CloudProfile p, int rank)
                 {
-                    result = p;
-                    CacheProfile(steamId, p);
-                }
-                catch (Exception ex)
-                {
-                    PcsrLog.LogWarning("[PeakCSR] 缓存云端档案失败: " + ex.Message);
-                }
-            });
-            if (onDone != null) onDone(result);
+                    if (p == null) return;
+                    try
+                    {
+                        result = p;
+                        CacheProfile(steamId, p);
+                    }
+                    catch (Exception ex)
+                    {
+                        PcsrLog.LogWarning("[PeakCSR] 缓存云端档案失败: " + ex.Message);
+                    }
+                });
+                if (onDone != null) onDone(result);
+            }
+            finally
+            {
+                _profilePullInFlight.Remove(steamId);
+            }
         }
 
         private IEnumerator FetchHistoryRoutine()
