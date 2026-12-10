@@ -115,8 +115,12 @@ namespace PeakCSR
             NativeUiFactory.EnsureTopMost();
 
             // 打开即拉一次, 之后交给手动刷新按钮
-            LadderSyncService svc = LadderSyncService.Instance;
-            if (svc != null) svc.RefreshLeaderboard();
+            // 与刷新按钮共用同一个冷却键: 两个入口不会叠成两次请求
+            if (ClickGuard.Allow("board.refresh", 3f))
+            {
+                LadderSyncService svc = LadderSyncService.Instance;
+                if (svc != null) svc.RefreshLeaderboard();
+            }
             Refresh();
         }
 
@@ -292,6 +296,7 @@ namespace PeakCSR
 
         private void OnRefreshClicked()
         {
+            if (!ClickGuard.Allow("board.refresh", 3f)) return;
             LadderSyncService svc = LadderSyncService.Instance;
             if (svc != null) svc.RefreshLeaderboard();
             Refresh();
@@ -302,6 +307,8 @@ namespace PeakCSR
             if (dataIndex < 0 || dataIndex >= _entries.Count) return;
             CloudRankEntry e = _entries[dataIndex];
             if (e == null || string.IsNullOrEmpty(e.SteamId)) return;
+            // 连点同一行只发一条档案请求
+            if (!ClickGuard.Allow("board.podium", e.SteamId, 1f)) return;
             ProfileCardView.ShowProfileByEntry(e);
         }
 

@@ -83,6 +83,7 @@ namespace PeakCSR
         private void OnActionClicked()
         {
             if (Mc == null) return;
+            if (!ClickGuard.Allow("match.action", 1.5f)) return;
             switch (Mc.State)
             {
                 case CsMatchState.SearchingLobby:
@@ -103,6 +104,7 @@ namespace PeakCSR
         private void OnRerollClicked()
         {
             if (Mc == null) return;
+            if (!ClickGuard.Allow("match.reroll", 1f)) return;
             Mc.InitiateRerollVote();
             _host.RefreshAll();
         }
@@ -110,6 +112,7 @@ namespace PeakCSR
         private void OnRerollAcceptClicked()
         {
             if (Mc == null) return;
+            if (!ClickGuard.Allow("match.reroll.answer", 1f)) return;
             Mc.RespondRerollVote(true);
             _host.RefreshAll();
         }
@@ -117,18 +120,39 @@ namespace PeakCSR
         private void OnRerollDeclineClicked()
         {
             if (Mc == null) return;
+            if (!ClickGuard.Allow("match.reroll.answer", 1f)) return;
             Mc.RespondRerollVote(false);
             _host.RefreshAll();
         }
 
+        // 投降确认的一次性闸门
+        private bool _forfeitSubmitted;
+
         private void OnForfeitClicked()
         {
             if (Mc == null) return;
+            if (_forfeitSubmitted) return;
+            if (!ClickGuard.Allow("match.forfeit", 1f)) return;
             PeakCsrPrompt.Confirm(CsrLoc.T("win.prompt.forfeit"), () =>
             {
-                if (Mc != null) Mc.ForfeitMatch();
+                if (Mc == null || _forfeitSubmitted) return;
+                _forfeitSubmitted = true;
+                Mc.ForfeitMatch();
                 _host.RefreshAll();
             });
+        }
+
+        // 离开对局阶段时复位投降闸门, 否则下一局就再也投不了降
+        private void ResetForfeitGateIfNeeded(CsMatchState state)
+        {
+            if (!_forfeitSubmitted) return;
+            if (state == CsMatchState.Idle
+                || state == CsMatchState.SearchingLobby
+                || state == CsMatchState.WaitingOpponent)
+            {
+                _forfeitSubmitted = false;
+                ClickGuard.Reset("match.forfeit");
+            }
         }
 
         public void RefreshStatus(MatchCoordinator mc)
@@ -167,11 +191,20 @@ namespace PeakCSR
                 {
                     // 结算前一律遮蔽地图序号/群系/种子: 开到一半也能按 F10 看面板, 不能给信息优势
                     bool revealed = MapRevealGate.IsRevealed();
-                    _lblRoom.text = CsrLoc.T("win.room.info", s.InviteCode,
-                        revealed ? s.LevelIndex.ToString() : MapRevealGate.HiddenText,
-                        revealed ? UiKit.SafeBiomeLabel(s.LevelIndex) : MapRevealGate.HiddenText,
-                        MatchNaming.GetAscentShortName(s.Ascent),
-                        revealed ? s.Seed.ToString() : CsrLoc.T("hud.seed.hidden"));
+                    if (revealed)
+                    {
+                        _lblRoom.text = CsrLoc.T("win.room.info", s.InviteCode,
+                            s.LevelIndex.ToString(),
+                            UiKit.SafeBiomeLabel(s.LevelIndex),
+                            MatchNaming.GetAscentShortName(s.Ascent),
+                            s.Seed.ToString());
+                    }
+                    else
+                    {
+                        // 遮蔽期直接不显示地图与种子两项
+                        _lblRoom.text = CsrLoc.T("win.room.blind", s.InviteCode,
+                            MatchNaming.GetAscentShortName(s.Ascent));
+                    }
                 }
             });
 
@@ -185,13 +218,12 @@ namespace PeakCSR
                 if (string.IsNullOrEmpty(oppName)) oppName = CsrLoc.T("win.opponent.placeholder");
                 string verify = verified ? CsrLoc.T("hud.verified.ok") : CsrLoc.T("hud.verified.wait");
                 string oppTier = TierCatalog.GetTierName(oppElo);
-                // 云端天梯里有这名玩家时优先显示其 PCSR 昵称, 否则用握手包里的 Steam 名
+                // 统一走 PcsrDisplayName: PCSR 昵称优先, 回退握手包里的 Steam 名
                 string oppSteamId = s != null ? s.OpponentSteamId : "";
-                LadderSyncService svc = LadderSyncService.Instance;
-                if (svc != null && !string.IsNullOrEmpty(oppSteamId))
+                if (!string.IsNullOrEmpty(oppSteamId))
                 {
-                    string nick = ResolveNickname(oppSteamId);
-                    if (!string.IsNullOrEmpty(nick)) oppName = nick;
+                    oppName = PcsrDisplayName.Resolve(oppSteamId, oppName);
+                    if (string.IsNullOrEmpty(oppName)) oppName = CsrLoc.T("win.opponent.placeholder");
                 }
                 _lblOpponent.text = CsrLoc.T("hud.opponent", oppName, oppElo, verify, oppTier);
             });
@@ -237,37 +269,6 @@ namespace PeakCSR
             });
         }
 
-        // 从云端天梯/档案缓存里找该玩家的 PCSR 昵称, 找不到返回空串
-        private static string ResolveNickname(string steamId)
-        {
-            if (string.IsNullOrEmpty(steamId)) return "";
-            LadderSyncService svc = LadderSyncService.Instance;
-            if (svc == null) return "";
-
-            CloudProfile cached = svc.CachedProfile(steamId);
-            if (cached != null)
-            {
-                string nick = RankedPeak.Services.PlayerNameSanitizer.Clean(cached.Nickname);
-                if (!string.IsNullOrEmpty(nick)) return nick;
-            }
-
-            IReadOnlyList<CloudRankEntry> entries = svc.Entries;
-            if (entries != null)
-            {
-                for (int i = 0; i < entries.Count; i++)
-                {
-                    CloudRankEntry e = entries[i];
-                    if (e != null && e.SteamId == steamId)
-                    {
-                        string nick = RankedPeak.Services.PlayerNameSanitizer.Clean(e.Nickname);
-                        if (!string.IsNullOrEmpty(nick)) return nick;
-                        break;
-                    }
-                }
-            }
-            return "";
-        }
-
         public void RefreshActionButtons(MatchCoordinator mc)
         {
             // 练习态: 排位动作按钮全部隐藏, 练习开关在左侧赛制框里
@@ -295,6 +296,7 @@ namespace PeakCSR
             string actionText;
             bool actionInteractable = true;
             CsMatchState state = mc != null ? mc.State : CsMatchState.Idle;
+            ResetForfeitGateIfNeeded(state);
             bool matchVoided = mc != null && mc.CurrentSession != null && mc.CurrentSession.MatchVoided;
             switch (state)
             {
@@ -329,7 +331,7 @@ namespace PeakCSR
             bool myVoting = mc != null && mc.CurrentSession != null && mc.CurrentSession.MyRerollVoteActive;
             bool oppVoting = mc != null && mc.CurrentSession != null && mc.CurrentSession.OppRerollVoteActive;
             int rerollRemain = mc != null ? Mathf.CeilToInt(mc.RerollVoteRemainingSeconds) : 0;
-            // 发起门槛: 双方进图 + 开赛满 60 秒; 应答不受限 (对方能发起就说明它已解锁)
+            // 发起门槛: 双方进图 + 开赛满 15 秒; 应答不受限 (对方能发起就说明它已解锁)
             bool rerollUnlocked = mc != null && mc.CanInitiateReroll;
             int rerollUnlockRemain = mc != null ? mc.RerollUnlockRemainingSeconds : 0;
 

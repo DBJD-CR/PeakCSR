@@ -810,12 +810,12 @@ namespace PeakCSR
             GameObject page = NewPage(body, "PageBests", titleH);
             RectTransform pt = (RectTransform)page.transform;
 
-            // 主展示字段: 标准全山 PB — 标签与时间同一行, 超大字号的视觉重心
+            // 主展示字段: 全山标准 PB — 标签与时间同一行, 超大字号的视觉重心
             RectTransform mainBox = PeakWindowStyle.CreateBox((RectTransform)pt, "AllPeakBox",
                 "", 26f, 8f, inner, 114f);
             _lblAllPeakCaption = UiKit.CreateText(mainBox, "AllPeakLabel", CsrLoc.T("profile.pb.allpeak"), 32f,
                 PeakWindowStyle.Heading, 24f, 18f, 320f, 60f);
-            // 标题随视图在 "标准全山 PB / 平均完赛时间" 之间切换, 不能挂 binder
+            // 标题随视图在 "全山标准 PB / 平均完赛时间" 之间切换, 不能挂 binder
             // 达成时间靠左, 平均完赛时间靠右, 同一行不抢超大号时间的位置
             _lblAllPeakAt = UiKit.CreateText(mainBox, "AllPeakAt", "", 13f,
                 PeakWindowStyle.TextMuted, 24f, 90f, (inner - 48f) * 0.55f, 20f);

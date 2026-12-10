@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Text;
 using HarmonyLib;
-using RankedPeak.Localization;
 using RankedPeak.Services;
 using RankedPeak.Ui.Native;
 
@@ -10,31 +10,9 @@ namespace PeakCSR
 {
     // 在原版大厅浏览器中为 PCSR 房间打上专属标识
     //
-    // 用 Postfix 直接改写渲染后的两个文本字段:
-    //   Title  -> 换成我们自己的赛制名 (原版只有 "xxx 的竞速", 不含赛制信息)
-    //   Detail -> 前缀追加 PCSR 标记 (原版那串地图/天阶/路线常常全是占位符)
-    [HarmonyPatch(typeof(RaceLobbyBrowser), "SetEntries")]
-    public static class LobbyBrowserTagPatch
-    {
-        public static void Prefix(List<RaceLobbyEntry> entries)
-        {
-            if (entries == null) return;
-            for (int i = 0; i < entries.Count; i++)
-            {
-                RaceLobbyEntry entry = entries[i];
-                // 只给本版本写入的 PCSR 房打标签, 避免把原版房误标成排位房
-                if (entry != null && RoomMagicCodec.IsCurrentCsrMagicMs(entry.AutoEndMs))
-                {
-                    if (!string.IsNullOrEmpty(entry.HostName) && !entry.HostName.StartsWith("[PCSR 1v1] ", StringComparison.Ordinal))
-                    {
-                        entry.HostName = "[PCSR 1v1] " + entry.HostName;
-                    }
-                }
-            }
-        }
-    }
-
-    // FillRow 的 Postfix: 改写已经算好的 Title / Detail
+    // 文本按信息价值从高到低排, 长度压进可见区
+    //   Title  -> 赛制短名 · 难度短名 · 房主名   (纯文本, 房主名放最后可被省略)
+    //   Detail -> PCSR 1v1 · 计分/不计分 · 无幽灵 [· 自定义规则][· 语音]
     [HarmonyPatch(typeof(RaceLobbyBrowser), "FillRow")]
     public static class LobbyBrowserRowRenderPatch
     {
@@ -55,6 +33,9 @@ namespace PeakCSR
                 RaceLobbyEntry entry = _rowEntry.GetValue(row) as RaceLobbyEntry;
                 if (entry == null) return;
                 if (!RoomMagicCodec.IsCurrentCsrMagicMs(entry.AutoEndMs)) return;
+                // 版本不兼容的房: 原版会用 Reason 控件写明原因并把标题变灰,
+                // 这里不接管, 免得盖掉那句最需要被看到的提示
+                if (!entry.Compatible) return;
 
                 PcsrRuleFormat format;
                 int ascent;
@@ -65,14 +46,14 @@ namespace PeakCSR
                 if (titleObj != null)
                 {
                     // Title 是 TextMeshProUGUI, richText=false, 只能写纯文本
-                    SetPlainText(titleObj, BuildTitle(entry, format, ascent, rated));
+                    SetPlainText(titleObj, BuildTitle(entry, format, ascent));
                 }
 
                 object detailObj = _rowDetail.GetValue(row);
                 if (detailObj != null)
                 {
-                    // Detail 没关 richText, 可以用来上色
-                    AppendDetail(detailObj, BuildTag(format, ascent, rated, entry));
+                    // Detail 没关 richText, 可以用颜色区分计分状态
+                    SetPlainText(detailObj, BuildDetail(rated, entry));
                 }
             }
             catch
@@ -104,26 +85,52 @@ namespace PeakCSR
             return true;
         }
 
-        // 标题: 赛制全名 + 房主名
-        private static string BuildTitle(RaceLobbyEntry entry, PcsrRuleFormat format, int ascent, bool rated)
+        // 赛制短名: 与赛制全名区分, 不用 "局 (难度)" 这种长句
+        private static string ShortFormatName(PcsrRuleFormat format)
         {
-            string fmtName = MatchNaming.GetFormatDisplayName(format, ascent);
-            string host = string.IsNullOrEmpty(entry.HostName) ? "?" : entry.HostName;
-            // 去掉 Prefix 里加过的旧前缀, 避免 "PCSR" 重复出现
-            const string oldPrefix = "[PCSR 1v1] ";
-            if (host.StartsWith(oldPrefix, StringComparison.Ordinal)) host = host.Substring(oldPrefix.Length);
-            return "[PCSR 1v1] " + fmtName + " · " + host;
+            switch (format)
+            {
+                case PcsrRuleFormat.HardcoreAscent4:
+                    return CsrLoc.T("format.short.hardcore");
+                case PcsrRuleFormat.BiomeSprint:
+                    return CsrLoc.T("format.short.sprint");
+                default:
+                    return CsrLoc.T("format.short.standard");
+            }
         }
 
-        // 详情行: PCSR 标记 + 是否计分 + 原版那串信息
-        private static string BuildTag(PcsrRuleFormat format, int ascent, bool rated, RaceLobbyEntry entry)
+        // 标题: 赛制短名 · 难度短名 · 房主名
+        // 房主名刻意放最后: 超宽时被省略的是它, 赛制与难度永远可见
+        private static string BuildTitle(RaceLobbyEntry entry, PcsrRuleFormat format, int ascent)
         {
-            string tag = PcsrColors.WrapBold(PcsrColors.AccentBlue, "PCSR 1v1");
-            string rating = rated
-                ? PcsrColors.Wrap(PcsrColors.Positive, "计分")
-                : PcsrColors.Wrap(PcsrColors.Muted, "不计分");
-            string asc = MatchNaming.GetAscentDisplayName(ascent);
-            return tag + "   " + rating + "   " + asc + "   ";
+            string host = string.IsNullOrEmpty(entry.HostName) ? "?" : entry.HostName;
+            return ShortFormatName(format) + " · " + MatchNaming.GetAscentShortName(ascent) + " · " + host;
+        }
+
+        // 详情行: 完全替换原版长串, 只保留 PCSR 语义上的关键信息
+        private static string BuildDetail(bool rated, RaceLobbyEntry entry)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append(PcsrColors.WrapBold(PcsrColors.AccentBlue, "PCSR 1v1"));
+            sb.Append(" · ");
+            sb.Append(rated
+                ? PcsrColors.Wrap(PcsrColors.Positive, CsrLoc.T("browse.pcsr.rated"))
+                : PcsrColors.Wrap(PcsrColors.Muted, CsrLoc.T("browse.pcsr.unrated")));
+            sb.Append(" · ");
+            sb.Append(CsrLoc.T("browse.pcsr.noghost"));
+
+            // 房主能改规则/开语音时, 这是玩家进房前唯一能看到的警讯
+            if (entry.CustomRules > 0)
+            {
+                sb.Append(" · ");
+                sb.Append(PcsrColors.Wrap(PcsrColors.Danger, CsrLoc.T("browse.pcsr.custom")));
+            }
+            if (entry.VoiceChat)
+            {
+                sb.Append(" · ");
+                sb.Append(CsrLoc.T("browse.pcsr.voice"));
+            }
+            return sb.ToString();
         }
 
         private static void SetPlainText(object textMeshPro, string value)
@@ -134,21 +141,6 @@ namespace PeakCSR
             {
                 prop.SetValue(textMeshPro, value, null);
             }
-        }
-
-        private static void AppendDetail(object textMeshPro, string prefix)
-        {
-            PropertyInfo prop = textMeshPro.GetType().GetProperty("text");
-            if (prop == null) return;
-            string current = prop.GetValue(textMeshPro, null) as string;
-            if (string.IsNullOrEmpty(current))
-            {
-                if (prop.CanWrite) prop.SetValue(textMeshPro, prefix, null);
-                return;
-            }
-            // 已经加过就不要重复叠加 (Render 会被反复调用)
-            if (current.StartsWith(prefix, StringComparison.Ordinal)) return;
-            if (prop.CanWrite) prop.SetValue(textMeshPro, prefix + current, null);
         }
     }
 }

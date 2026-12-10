@@ -31,6 +31,12 @@ namespace PeakCSR
         private const float ColTimeX = 398f;
         private const float ColTimeW = 184f;
 
+        // ===== 过滤 chip (与元信息同一行, 贴右缘) =====
+        private const float FilterY = 50f;
+        private const float FilterChipW = 58f;
+        private const float FilterChipH = 28f;
+        private const float FilterGap = 4f;
+
         // 版式纵向断点 (相对 Box 左上角)
         private const float HeaderY = 88f;
         private const float ListY = 118f;
@@ -47,6 +53,17 @@ namespace PeakCSR
 
         private TextMeshProUGUI _lblMeta;
         private PcsrScrollList _list;
+
+        // ===== 过滤状态: 三个类别互不排斥, 全不选等于全选 =====
+        private bool _showWin = true;
+        private bool _showLoss = true;
+        private bool _showVoid = true;
+        private Button _chipWin;
+        private Button _chipLoss;
+        private Button _chipVoid;
+
+        // 过滤后的原始下标表: _visible[i] = svc.History 里的下标
+        private readonly List<int> _visible = new List<int>();
 
         // 行池由 PcsrScrollList 按视口自动扩容
         private sealed class HistoryRow
@@ -83,6 +100,8 @@ namespace PeakCSR
             LocalizedTextBinder.BindPill(btnRefresh, "hud.btn.refresh_history");
             UiKit.ShortenBoxHeading(Box, w, 176f + 12f);
 
+            BuildFilters(inner);
+
             PeakWindowStyle.CreateSeparator(Box, "HistorySep", BoxPad, 82f, inner);
 
             BuildHeader(inner);
@@ -98,6 +117,83 @@ namespace PeakCSR
 
             PeakWindowStyle.CreateSeparator(Box, "ChartSep", BoxPad, ChartSepY, inner);
             BuildChart(inner, h);
+        }
+
+        // 三个类别 chip: 胜 / 负 / 作废, 多选, 全灭时视为全选
+        private void BuildFilters(float inner)
+        {
+            float totalW = FilterChipW * 3f + FilterGap * 2f;
+            float startX = BoxPad + inner - totalW;
+            _chipWin = MakeFilterChip("HistFilterWin", startX, "win.history.win");
+            _chipLoss = MakeFilterChip("HistFilterLoss", startX + FilterChipW + FilterGap, "win.history.loss");
+            _chipVoid = MakeFilterChip("HistFilterVoid", startX + (FilterChipW + FilterGap) * 2f, "win.history.void");
+
+            _chipWin.onClick.AddListener(new UnityAction(delegate { ToggleFilter(0); }));
+            _chipLoss.onClick.AddListener(new UnityAction(delegate { ToggleFilter(1); }));
+            _chipVoid.onClick.AddListener(new UnityAction(delegate { ToggleFilter(2); }));
+        }
+
+        private Button MakeFilterChip(string name, float x, string locKey)
+        {
+            Button btn = PeakWindowStyle.CreatePill(Box, name, CsrLoc.T(locKey), x, FilterY, FilterChipW, FilterChipH, 15f);
+            LocalizedTextBinder.BindPill(btn, locKey);
+            return btn;
+        }
+
+        private void ToggleFilter(int kind)
+        {
+            if (kind == 0) _showWin = !_showWin;
+            else if (kind == 1) _showLoss = !_showLoss;
+            else _showVoid = !_showVoid;
+
+            // 三类全灭时约定为"全选", 避免列表空得莫名其妙
+            if (!_showWin && !_showLoss && !_showVoid)
+            {
+                _showWin = true;
+                _showLoss = true;
+                _showVoid = true;
+            }
+
+            ApplyChipStates();
+            // 过滤变了强制重排: 指纹判断只盯条数/语言, 这里直接复位
+            _boundCount = -1;
+            _host.RefreshDynamic();
+        }
+
+        private void ApplyChipStates()
+        {
+            bool all = _showWin && _showLoss && _showVoid;
+            PeakWindowStyle.SetPillSelected(_chipWin, all || _showWin);
+            PeakWindowStyle.SetPillSelected(_chipLoss, all || _showLoss);
+            PeakWindowStyle.SetPillSelected(_chipVoid, all || _showVoid);
+        }
+
+        private bool Accept(CsrHistoryEntry h)
+        {
+            if (h == null) return false;
+            if (h.IsVoid) return _showVoid;
+            return h.Won ? _showWin : _showLoss;
+        }
+
+        // 重建过滤下标表
+        private void RebuildVisible(LadderSyncService svc)
+        {
+            _visible.Clear();
+            if (svc == null || svc.History == null) return;
+            IReadOnlyList<CsrHistoryEntry> hist = svc.History;
+            for (int i = 0; i < hist.Count; i++)
+            {
+                if (Accept(hist[i])) _visible.Add(i);
+            }
+        }
+
+        private CsrHistoryEntry SourceAt(LadderSyncService svc, int visibleIndex)
+        {
+            if (svc == null || svc.History == null) return null;
+            if (visibleIndex < 0 || visibleIndex >= _visible.Count) return null;
+            int src = _visible[visibleIndex];
+            if (src < 0 || src >= svc.History.Count) return null;
+            return svc.History[src];
         }
 
         // 表头与数据行同构: 同样挂在一个整行容器下, 用同样的左右拉伸锚点和行高
@@ -185,18 +281,21 @@ namespace PeakCSR
 
         private void OnRefreshClicked()
         {
+            if (!ClickGuard.Allow("history.refresh", 3f)) return;
             LadderSyncService svc = LadderSyncService.Instance;
             if (svc != null) svc.RefreshHistory(true);
             _host.RefreshDynamic();
         }
 
         // 点行: 打开该场战报 (本地归档 → 云端分段 → 基础降级)
-        private void OnRowClicked(int dataIndex)
+        private void OnRowClicked(int visibleIndex)
         {
             LadderSyncService svc = LadderSyncService.Instance;
-            if (svc == null || svc.History == null) return;
-            if (dataIndex < 0 || dataIndex >= svc.History.Count) return;
-            _host.OpenHistoryReport(svc.History[dataIndex]);
+            CsrHistoryEntry entry = SourceAt(svc, visibleIndex);
+            if (entry == null) return;
+            // 连点同一行只开一次战报, 避免重复请求 /api/reportdetail
+            if (!ClickGuard.Allow("history.row", entry.InviteCode + "|" + entry.Seed, 1f)) return;
+            _host.OpenHistoryReport(entry);
         }
 
         public void Refresh(MatchCoordinator mc)
@@ -217,18 +316,21 @@ namespace PeakCSR
                 _boundLoading = loading;
                 _boundLang = lang;
                 ApplyHeaderText();
+                ApplyChipStates();
+
+                RebuildVisible(svc);
 
                 if (_lblMeta != null)
                 {
-                    _lblMeta.text = loading
-                        ? CsrLoc.T("win.history.loading")
-                        : CsrLoc.T("win.history.count_scroll", count);
+                    if (loading) _lblMeta.text = CsrLoc.T("win.history.loading");
+                    else if (_visible.Count == count) _lblMeta.text = CsrLoc.T("win.history.count_scroll", count);
+                    else _lblMeta.text = CsrLoc.T("win.history.count_filtered", _visible.Count, count);
                 }
                 if (_list == null) return;
 
-                _list.SetItemCount(count);
-                FillRows(svc, count);
-                RefreshChart(svc, count);
+                _list.SetItemCount(_visible.Count);
+                FillRows(svc);
+                RefreshChart(svc);
             });
         }
 
@@ -240,35 +342,43 @@ namespace PeakCSR
         // 滚动后按当前可视起点重绘 (数据源用最新缓存)
         private void RefillFromCurrentScroll()
         {
-            LadderSyncService svc = LadderSyncService.Instance;
-            int count = svc != null && svc.History != null ? svc.History.Count : 0;
-            FillRows(svc, count);
+            FillRows(LadderSyncService.Instance);
         }
 
         // 滚动绕开 Refresh 的指纹判断, 直接重绘: 条数没变但可视起点变了
-        private void FillRows(LadderSyncService svc, int count)
+        private void FillRows(LadderSyncService svc)
         {
             bool zh = CsrLoc.Current == CsrLanguage.ZhCn;
             int first = _list != null ? _list.VisibleStartIndex : 0;
+            int total = _visible.Count;
 
             for (int i = 0; i < _rows.Count; i++)
             {
                 HistoryRow rw = _rows[i];
                 if (rw == null) continue;
-                int dataIndex = first + i;
+                int visibleIndex = first + i;
 
-                if (svc == null || svc.History == null || dataIndex >= count)
+                if (visibleIndex >= total)
                 {
                     ClearRow(rw);
                     // 空状态只在"完全没有数据"时显示一次
-                    if (i == 0 && count == 0)
+                    if (i == 0 && total == 0)
                     {
-                        rw.Verdict.text = PcsrColors.Wrap(PcsrColors.Muted, CsrLoc.T("win.history.empty"));
+                        string key = svc != null && svc.History != null && svc.History.Count > 0
+                            ? "win.history.filter.empty"
+                            : "win.history.empty";
+                        rw.Verdict.text = PcsrColors.Wrap(PcsrColors.Muted, CsrLoc.T(key));
                     }
                     continue;
                 }
 
-                FillRow(rw, svc.History[dataIndex], zh);
+                CsrHistoryEntry entry = SourceAt(svc, visibleIndex);
+                if (entry == null)
+                {
+                    ClearRow(rw);
+                    continue;
+                }
+                FillRow(rw, entry, zh);
             }
         }
 
@@ -365,18 +475,18 @@ namespace PeakCSR
             _chartLayer.offsetMax = Vector2.zero;
         }
 
-        private void RefreshChart(LadderSyncService svc, int count)
+        // 走势图始终画全量历史, 不跟随胜负过滤
+        private void RefreshChart(LadderSyncService svc)
         {
             if (_chartLayer == null) return;
 
+            int total = svc != null && svc.History != null ? svc.History.Count : 0;
+
             // 条数或最新一条时间变了才重建, 避免 0.2s 反复销毁重建
             long newest = 0;
-            if (svc != null && svc.History != null && count > 0)
-            {
-                newest = svc.History[0].SettledAtMs;
-            }
-            if (count == _chartPoints && newest == _chartNewestAt) return;
-            _chartPoints = count;
+            if (svc != null && svc.History != null && total > 0) newest = svc.History[0].SettledAtMs;
+            if (total == _chartPoints && newest == _chartNewestAt) return;
+            _chartPoints = total;
             _chartNewestAt = newest;
 
             for (int i = _chartLayer.childCount - 1; i >= 0; i--)
@@ -389,7 +499,7 @@ namespace PeakCSR
             if (svc != null && svc.History != null)
             {
                 // 只画"最近的" ChartMaxPoints 局: 从头部取前 limit 条再倒着走回正序
-                int limit = Mathf.Min(count, ChartMaxPoints);
+                int limit = Mathf.Min(total, ChartMaxPoints);
                 for (int i = limit - 1; i >= 0; i--)
                 {
                     CsrHistoryEntry h = svc.History[i];

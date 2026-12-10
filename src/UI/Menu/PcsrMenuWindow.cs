@@ -271,6 +271,8 @@ namespace PeakCSR
 
         private void OnMyProfileClicked()
         {
+            // 打开档案会拉自身档案 + PB, 连点会连发两条读请求
+            if (!ClickGuard.Allow("menu.myprofile", 1f)) return;
             ProfileCardView.ShowMyProfile();
         }
 

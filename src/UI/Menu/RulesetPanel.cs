@@ -187,6 +187,13 @@ namespace PeakCSR
             UiKit.SetActive(_lblAscent, true);
             UiKit.SetActive(_lblMultiplier, true);
 
+            // 排队/对局进行中不允许改赛制与计分
+            bool canSwitch = idle || Mc.State == CsMatchState.Finished;
+            if (_btnStandard != null) _btnStandard.interactable = canSwitch;
+            if (_btnHardcore != null) _btnHardcore.interactable = canSwitch;
+            if (_btnSprint != null) _btnSprint.interactable = canSwitch;
+            if (_btnRated != null) _btnRated.interactable = canSwitch;
+
             // 到区间边界时按钮变灰: 保留可见, 让玩家看到"到头了", 而不是点了没反应
             int minAscent, maxAscent;
             AscentBounds.GetRange(Mc.SelectedFormat, out minAscent, out maxAscent);
