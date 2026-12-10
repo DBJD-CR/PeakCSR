@@ -22,6 +22,9 @@ namespace PeakCSR
         public BepInEx.Configuration.ConfigEntry<bool> PreferChineseUi;
         public BepInEx.Configuration.ConfigEntry<string> CloudApiUrl;
         public BepInEx.Configuration.ConfigEntry<bool> VerboseHttpLog;
+        // RANKED 后端改道: 把 followme-peak 的 HTTPS/WSS 转到我们自己的中转
+        public BepInEx.Configuration.ConfigEntry<bool> RankedRelayEnabled;
+        public BepInEx.Configuration.ConfigEntry<string> RankedRelayUrl;
         // 云端接入点策略, 手册设置页可实时切换
         public BepInEx.Configuration.ConfigEntry<int> CloudEndpointMode;
 
@@ -54,6 +57,8 @@ namespace PeakCSR
             PreferChineseUi = _config.PreferChineseUi;
             CloudApiUrl = _config.CloudApiUrl;
             VerboseHttpLog = _config.VerboseHttpLog;
+            RankedRelayEnabled = _config.RankedRelayEnabled;
+            RankedRelayUrl = _config.RankedRelayUrl;
             CloudEndpointMode = _config.CloudEndpointMode;
             EnableSfx = _config.EnableSfx;
             SfxVolume = _config.SfxVolume;
@@ -67,6 +72,7 @@ namespace PeakCSR
             CsrLoc.Initialize(PreferChineseUi.Value);
             PcsrLog.Initialize(Logger);
             TierCatalog.SetLocalizer(CsrLoc.T);
+            CustomRuleGuard.SetLocalizer(CsrLoc.T);
             // Core 层零 Boot 依赖: 进度修正的警告输出经此注入
             ProgressMonotonicState.WarnSink = message => PcsrLog.LogWarning(message);
             MatchNaming.Bind(
@@ -321,6 +327,8 @@ namespace PeakCSR
             LogTailWindow.Close();
             // 国旗 Sprite/Texture2D 是静态缓存, 不随 UI 树销毁, 这里显式释放
             FlagSprites.Clear();
+            // 手册内二维码图片同理
+            QrSprites.Clear();
             if (_coordinator != null)
             {
                 _coordinator.Dispose();

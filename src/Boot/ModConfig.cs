@@ -19,6 +19,9 @@ namespace PeakCSR
         // 旧版自建樱花隧道: 已不再是默认通道, 仅保留为手册里的高级手动选项
         public const string LegacySelfHostUrl = "https://api.u3676236.nyat.app:41339";
 
+        // ===== RANKED 后端改道 =====
+        public const string DefaultRankedRelayUrl = DefaultRelayUrl;
+
         // 模组内置默认值 (官方优先中转)
         public const string DefaultCloudApiUrl = DefaultRelayUrl;
 
@@ -36,6 +39,10 @@ namespace PeakCSR
         public readonly ConfigEntry<string> CloudApiUrl;
         // 排查期打开: 每次云端 GET/POST 都打一行耗时与字节数
         public readonly ConfigEntry<bool> VerboseHttpLog;
+
+        // RANKED 后端改道开关与中转基址 (留空则不改道, 恢复 RANKED 原生行为)
+        public readonly ConfigEntry<bool> RankedRelayEnabled;
+        public readonly ConfigEntry<string> RankedRelayUrl;
 
         // ===== 云端接入点策略 =====
         // 0 = 自动 (官方优先中转 -> Cloudflare 直连, 默认)
@@ -80,6 +87,12 @@ namespace PeakCSR
 
             VerboseHttpLog = file.Bind("Cloud", "VerboseHttpLog", false,
                 "true = 每次云端请求都打印耗时/状态码/字节数 (排查中转问题时才开, 平时保持 false 免得刷屏)");
+
+            // RANKED 后端改道: 默认开启, 只在 URL 命中 followme-peak 时才生效
+            RankedRelayEnabled = file.Bind("Ranked", "RelayEnabled", true,
+                "true = 把 RANKED 自己后端的请求改走中转地址 (国内直连 followme-peak 会失败时用它)");
+            RankedRelayUrl = file.Bind("Ranked", "RelayUrl", DefaultRankedRelayUrl,
+                "RANKED 后端中转基址。留空或关闭则不改道, 恢复 RANKED 原生行为");
 
             CloudEndpointMode = file.Bind("Cloud", "EndpointMode", EndpointAuto,
                 new ConfigDescription(
