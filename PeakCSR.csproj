@@ -49,6 +49,9 @@
     <EmbeddedResource Include="assets\tips\vanilla-tips.txt" LogicalName="PeakCSR.vanilla-tips.txt" />
     <!-- 国旗位图: 不写 LogicalName, 交给 SDK 默认命名 -->
     <EmbeddedResource Include="assets\flags\*.png" />
+    <!-- 手册内赞助/社区二维码: 显式 LogicalName, 由 QrSprites 按常量读取 -->
+    <EmbeddedResource Include="assets\sponsor\wechat-pay.png" LogicalName="PeakCSR.qr.wechat-pay" />
+    <EmbeddedResource Include="assets\community\qq-group.jpg" LogicalName="PeakCSR.qr.qq-group" />
   </ItemGroup>
 
   <!-- 音效源文件: 不嵌入 DLL, 由 build.ps1 复制到 BepInEx/plugins/<包名>/audio/,
@@ -105,6 +108,11 @@
     <!-- AudioClip / AudioSource / AudioMixerGroup: 音效门面 PcsrSfx 依赖 -->
     <Reference Include="UnityEngine.AudioModule">
       <HintPath>$(GameManagedDir)\UnityEngine.AudioModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <!-- ParticleSystem: 观战风暴视觉补丁要按观战焦点启停雨雪粒子 -->
+    <Reference Include="UnityEngine.ParticleSystemModule">
+      <HintPath>$(GameManagedDir)\UnityEngine.ParticleSystemModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <!-- UnityWebRequestMultimedia.GetAudioClip: OGG/MP3 的唯一公开加载路径 -->

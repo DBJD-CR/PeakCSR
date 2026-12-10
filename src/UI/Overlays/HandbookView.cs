@@ -43,6 +43,12 @@ namespace PeakCSR
         private const string DevPassword = "pcsr-dev";
         private string _devMessage;
 
+        // 手册内展示给玩家的公开链接 (URL 只在这里维护一份)
+        private const string PortalSiteUrl = "https://pcsr.dbjd.cafenya.top";
+        private const string GitHubUrl = "https://github.com/DBJD-CR/PeakCSR";
+        private const string AfdianUrl = "https://afdian.com/a/pancakeslabs";
+        private const string QqGroupId = "2158085874";
+
         private Button _tabQuick;
         private Button _tabRules;
         private Button _tabSettings;
@@ -380,6 +386,15 @@ namespace PeakCSR
                 double mult = EloEngine.GetModeMultiplier(PcsrRuleFormat.StandardAllPeak, ascent);
                 flow.AppendTableRow(name, mult.ToString("F2") + "x");
             }
+            // 单群系冲刺: 普通路线与火山/雾沼 (顶峰收尾) 两条口径
+            int sprintAscent = 0;
+            flow.AppendTableRow(
+                CsrLoc.T("handbook.rules.mult.sprint"),
+                EloEngine.GetModeMultiplier(PcsrRuleFormat.BiomeSprint, sprintAscent).ToString("F2") + "x");
+            flow.AppendTableRow(
+                CsrLoc.T("handbook.rules.mult.sprint_summit"),
+                EloEngine.GetModeMultiplier(PcsrRuleFormat.BiomeSprint, sprintAscent, EloEngine.SummitRouteMin)
+                    .ToString("F2") + "x");
             flow.Gap(12f);
 
             // 二、核心对局法则
@@ -495,6 +510,7 @@ namespace PeakCSR
                         delegate { return plugin.CloudEndpointMode.Value; },
                         delegate (int i)
                         {
+                            if (!ClickGuard.Allow("handbook.endpoint", 1.5f)) return;
                             plugin.CloudEndpointMode.Value = i;
                             // 先清掉旧接入点的缓存与在途标记, 否则 Refresh* 会被挡回
                             CloudLadderClient.ResetChannelState();
@@ -644,13 +660,45 @@ namespace PeakCSR
             flow.Paragraph(CsrLoc.T("handbook.about.credit.title"), 22f, PeakWindowStyle.Heading, 12f, true);
             flow.Paragraph(CsrLoc.T("handbook.about.credit.body"));
 
-            flow.Paragraph(CsrLoc.T("handbook.about.deps.title"), 22f, PeakWindowStyle.Heading, 12f, true);
-            flow.Paragraph(CsrLoc.T("handbook.about.deps.body"));
+            // ---- 社区、门户与反馈: 真超链接 + 一键复制 ----
+            flow.Paragraph(CsrLoc.T("handbook.about.portal.title"), 22f, PeakWindowStyle.Heading, 12f, true);
+            flow.Paragraph(CsrLoc.T("handbook.about.portal.body"));
+            flow.LinkRow(CsrLoc.T("handbook.about.portal.site"), PortalSiteUrl);
+            flow.LinkRow(CsrLoc.T("handbook.about.portal.github"), GitHubUrl);
+            flow.LinkRow(CsrLoc.T("handbook.about.portal.afdian"), AfdianUrl);
 
-            flow.Paragraph(CsrLoc.T("handbook.about.community.title"), 22f, PeakWindowStyle.Heading, 12f, true);
-            flow.Paragraph(CsrLoc.T("handbook.about.community.body"), 19f, null, 30f);
+            // QQ 群: 群号只能复制, 但下方的交流群二维码可以直接扫
+            flow.InfoLine(CsrLoc.T("handbook.about.portal.qq_hint"), "");
+            flow.ActionButton(CsrLoc.T("handbook.about.portal.qq"), delegate
+            {
+                PcsrSettingsFlow.CopyToClipboard(QqGroupId);
+            }, 260f);
+            flow.Note(CsrLoc.T("handbook.about.portal.qq_qr"), 17f, PeakWindowStyle.TextMuted, 10f);
+            ShowQr(flow, QrSprites.CommunityQqGroup, 300f, CsrLoc.T("handbook.about.sponsor.missing"));
+
+            // ---- 赞助支持: 爱发电 + 微信收款码 ----
+            flow.Paragraph(CsrLoc.T("handbook.about.sponsor.title"), 22f, PeakWindowStyle.Heading, 12f, true);
+            flow.Paragraph(CsrLoc.T("handbook.about.sponsor.body"));
+            flow.LinkRow(CsrLoc.T("handbook.about.sponsor.afdian"), AfdianUrl);
+            flow.Note(CsrLoc.T("handbook.about.sponsor.wechat"), 17f, PeakWindowStyle.TextMuted, 10f);
+            ShowQr(flow, QrSprites.SponsorWechatPay, 380f, CsrLoc.T("handbook.about.sponsor.missing"));
+
+            // ---- 免责声明 ----
+            flow.Paragraph(CsrLoc.T("handbook.about.notice.title"), 22f, PeakWindowStyle.Heading, 12f, true);
+            flow.Paragraph(CsrLoc.T("handbook.about.notice.affiliation"));
+            flow.Paragraph(CsrLoc.T("handbook.about.notice.sfx"), 19f, null, 30f);
 
             EndFlow(area, flow);
+        }
+
+        // 统一取二维码并排版; 资源缺失时退化成一句提示, 不会出现空卡片
+        private static void ShowQr(PcsrSettingsFlow flow, string resName, float maxHeight, string missingHint)
+        {
+            Sprite qr = QrSprites.Get(resName);
+            if (!flow.ImageBlock(qr, maxHeight))
+            {
+                flow.Note(missingHint, 16f, PeakWindowStyle.TextMuted, 12f);
+            }
         }
 
         private void SetTab(Tab tab)

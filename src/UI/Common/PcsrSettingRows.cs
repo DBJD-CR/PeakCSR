@@ -431,6 +431,103 @@ namespace PeakCSR
             _y = fieldY + 40f + RowGap;
         }
 
+        // ===== 图片块 (赞助/社区二维码) =====
+        // sprite 为 null 时整块跳过并返回 false, 调用方据此决定是否补一句"资源缺失"提示
+        public bool ImageBlock(Sprite sprite, float maxHeight, float bottomGap = 18f)
+        {
+            if (sprite == null) return false;
+
+            float innerW = _width - SidePad * 2f;
+            float srcW = Mathf.Max(1f, sprite.rect.width);
+            float srcH = Mathf.Max(1f, sprite.rect.height);
+            float aspect = srcW / srcH;
+
+            // 先按高度约束算宽, 再按可用宽度回夹, 保证整图完整可见不裁切
+            float imgW = maxHeight * aspect;
+            float imgH = maxHeight;
+            if (imgW > innerW - 24f)
+            {
+                imgW = innerW - 24f;
+                imgH = imgW / aspect;
+            }
+
+            float cardH = imgH + 24f;
+            RectTransform card = UiKit.CreateCard(_host, "FlowImgCard" + Mathf.RoundToInt(_y), "",
+                SidePad, _y, innerW, cardH);
+
+            GameObject go = new GameObject("FlowQr", typeof(RectTransform), typeof(Image));
+            go.transform.SetParent(card, false);
+            Image img = go.GetComponent<Image>();
+            img.type = Image.Type.Simple;
+            img.sprite = sprite;
+            img.color = Color.white;
+            img.preserveAspect = true;
+            img.raycastTarget = false;
+            NativeUiFactory.Place((RectTransform)img.transform,
+                (innerW - imgW) * 0.5f, 12f, imgW, imgH);
+
+            _y += cardH + bottomGap;
+            return true;
+        }
+
+        // ===== 外链行: 点按钮直接拉系统浏览器, 旁边配一键复制 =====
+        public void LinkRow(string label, string url, string desc = null)
+        {
+            float w = _width - SidePad * 2f;
+
+            if (!string.IsNullOrEmpty(desc))
+            {
+                float dh = MeasureText(desc, DescSize, w);
+                TextMeshProUGUI d = UiKit.CreateText(_host, "FlowLinkDesc" + Mathf.RoundToInt(_y),
+                    desc, DescSize, PeakWindowStyle.TextMuted, SidePad, _y, w, dh, wrap: true);
+                d.lineSpacing = 4f;
+                _y += dh + 6f;
+            }
+
+            const float copyW = 96f;
+            float btnW = Mathf.Max(160f, Mathf.Min(400f, w - copyW - 8f));
+            Button open = PeakWindowStyle.CreatePill(_host, "FlowLink" + Mathf.RoundToInt(_y),
+                label, SidePad, _y, btnW, 38f, 17f);
+            open.onClick.AddListener(new UnityAction(delegate { OpenUrl(url); }));
+
+            Button copy = PeakWindowStyle.CreatePill(_host, "FlowCopy" + Mathf.RoundToInt(_y),
+                CsrLoc.T("common.copy"), SidePad + btnW + 8f, _y, copyW, 38f, 16f);
+            copy.onClick.AddListener(new UnityAction(delegate { CopyToClipboard(url); }));
+
+            _y += 38f + RowGap;
+        }
+
+        // 打开外部网址: 失败(或平台不支持)时退回复制, 玩家至少能手动粘贴打开
+        public static void OpenUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return;
+            try
+            {
+                Application.OpenURL(url);
+                PcsrSfx.Play(PcsrSfxId.UiClick);
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 打开外部链接失败 (" + url + "): " + ex.Message);
+                CopyToClipboard(url);
+            }
+        }
+
+        // 复制到系统剪贴板, 供手册内所有需要抄写的内容统一复用
+        public static void CopyToClipboard(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            try
+            {
+                GUIUtility.systemCopyBuffer = text;
+                PcsrSfx.Play(PcsrSfxId.UiClick);
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 复制到剪贴板失败: " + ex.Message);
+            }
+        }
+
         // 动作按钮行: 整行里放一个左对齐按钮, 用于触发一次性操作
         public void ActionButton(string text, Action onClick, float width = 0f)
         {
