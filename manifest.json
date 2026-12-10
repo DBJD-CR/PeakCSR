@@ -1,6 +1,6 @@
 {
   "name": "PeakCSR",
-  "version_number": "0.6.20",
+  "version_number": "0.6.28",
   "website_url": "https://github.com/DBJD-CR/PeakCSR",
   "description": "An MCSR-inspired real-time, same-seed 1v1 head-to-head competitive speedrunning ranked ladder extension mod for PEAK.",
   "dependencies": [

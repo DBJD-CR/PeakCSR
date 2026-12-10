@@ -22,6 +22,15 @@
   <img src="https://img.shields.io/badge/QQ_Group-2158085874-12B7F3.svg" alt="QQ Group">
 </p>
 
+<p align="center">
+  <a href="https://pcsr.dbjd.cafenya.top"><img src="https://img.shields.io/badge/Portal-PeakCSR%20Ladder-296BE6?style=for-the-badge" alt="PeakCSR Ladder Portal"></a>
+  <a href="https://afdian.com/a/pancakeslabs"><img src="https://img.shields.io/badge/Afdian!-%234ea94b.svg?style=for-the-badge&logo=coffee&logoColor=white" alt="Afdian"></a>
+</p>
+
+> [!TIP]
+> **☕ If PeakCSR made your ranked climbs more fun, you are welcome to buy the author a coffee on [Afdian](https://afdian.com/a/pancakeslabs).**
+> The mod is completely free with no paid unlocks - donations are entirely voluntary and never affect gameplay or the update cadence. You can also browse the live ladder on the [PeakCSR Portal](https://pcsr.dbjd.cafenya.top).
+
 [![Moe Counter](https://count.getloli.com/get/@DBJD-CR9?theme=moebooru)](https://github.com/DBJD-CR/PeakCSR)
 <img width="256" height="256" align="right" alt="logo" src="https://github.com/user-attachments/assets/f4df664b-37f0-4f9b-b87c-535342a74d1a" />
 
@@ -66,7 +75,7 @@ Built upon the rock-solid `Live Race` infrastructure, `PeakCSR (PCSR)` deeply in
 | **Matchmaking & Hosting** | Manual lobby browsing & custom room creation only | **One-Click Ranked Queue + Room Magic Isolation + Auto Lobby Convergence** |
 | **Queue Waiting Experience** | Idly waiting inside a lobby for an opponent | **Practice While Queuing: Offline solo practice + background auto-matchmaking & handoff** |
 | **Survival & Stakes** | Respawns enabled by default or standard race timing | **Sudden Death (no respawns; dying or quitting to menu results in an immediate loss)** |
-| **In-Match Map Reroll** | No in-match mutual seed reroll mechanism | **30s Two-Player Reroll Vote + Three-Way Handshake Auto-Room Migration** |
+| **In-Match Map Reroll** | No in-match mutual seed reroll mechanism | **30s Two-Player Reroll Vote + Void & Auto-Rematch from Main Menu** |
 | **Blind-Run Protection** | Masks map only in lobby; reveals seed & biome once started | **Full Blind-Run Masking until match conclusion** |
 | **In-Match Racer Privacy** | Renders up to 4 opponent ghosts; HUD shows opponent items & extra stamina | **Racer view forcibly hides opponent 3D ghosts, item slots, and extra stamina bar** |
 | **Climb Progress Accuracy** | 4% abnormal jump when lighting campfires; single-biome summit stops at 81.4% | **Custom geometric algorithm computing continuous progress via weighted arc length along the route** |
@@ -86,8 +95,8 @@ Built upon the rock-solid `Live Race` infrastructure, `PeakCSR (PCSR)` deeply in
 ### ⚡ Match Lifecycle & In-Match Interactions
 
 - **Sudden Death Rules**: Respawning is strictly disabled in ranked matches. If either player dies during a run, clicks Forfeit, or presses `ESC` to return to the main menu before summiting (triggering the `LEAVE` protocol), the opponent is immediately awarded the victory.
-- **Millisecond Summit Arbitration**: Driven by the native `stats.won` summit signal and `PEAK` protocol timestamps with a `1.5s` symmetric acknowledgment window. If both players finish within **`100ms` (approx. 3–6 frames)** of each other, the match is ruled a rare "Simultaneous Summit Tie" and voided (`±0` ELO).
-- **30s Two-Player Reroll Vote**: After 60 seconds into a match, either player can initiate a 30-second map reroll vote. Once accepted by the opponent, the host automatically rolls a fresh authentic map and seed, seamlessly pulling both players into the new room via a three-step `REROLL_ROOM` handshake.
+- **Millisecond Summit Arbitration**: Driven by the native `stats.won` summit signal and `PEAK` protocol timestamps with a `1.5s` symmetric acknowledgment window. If both players finish within **`16ms` (one frame of sampling resolution)** of each other, the match is ruled a rare "Simultaneous Summit Tie" and voided (`±0` ELO).
+- **30s Two-Player Reroll Vote**: After 15 seconds into a match, either player can initiate a 30-second map reroll vote. Once accepted, the match is settled as void (no ELO for either side); both players return to the main menu after **3 seconds** and automatically re-queue with the same ruleset, preferring the original opponent. If a different opponent is matched, the room is dropped and the search retries (up to 3 times).
 - **Dedicated Post-Match Report Window**: Pops up symmetrically the moment a match concludes, featuring **animated ELO number rolling** and **dual pre-/post-match progress bar tweening**. It displays base ELO delta, progress compensation, floor adjustments, per-segment and cumulative split times with color-coded diffs, and one-click buttons for `Main Menu` or `Rematch`.
 
 ## ⚔️ Rulesets, Tiers & Zero-Sum ELO System
@@ -100,7 +109,7 @@ Both the C# client and the Cloudflare Worker backend share a single source of tr
 | --- | --- | --- | --- |
 | **Standard All-Peak** | `StandardAllPeak` | Full-mountain standard speedrun from Shore all the way to the Peak | `1.00x` (`0.75x` on `Tenderfoot`) |
 | **Hardcore Ascent** | `HardcoreAscent4` | Full-mountain climb under high Ascent modifiers, granting higher ELO multipliers as Ascent increases | `1.06x` ~ `1.75x` by Ascent |
-| **Biome Sprint** | `BiomeSprint` | Fast-paced short dash across a randomly selected single biome segment | `0.22x` × Ascent Multiplier |
+| **Biome Sprint** | `BiomeSprint` | Fast-paced short dash across a randomly selected single biome segment | `0.22x` × Ascent Multiplier; × `1.80x` more on the CALDERA/Gloom route |
 
 #### 📈 Ascent Multipliers & Win/Loss Floors
 
@@ -118,6 +127,7 @@ Both the C# client and the Cloudflare Worker backend share a single source of tr
 - **Minimum Win ELO Floor**:
   - Standard All-Peak / Hardcore Ascent: `8 × Ascent Multiplier` (rounded; e.g., `+8` on `Peak`, `+14` on `Ascent 8`; capped at `+12` for high-ELO players at `1650+`).
   - Biome Sprint: `2 × Ascent Multiplier` (floored; e.g., `+2` on `Peak`, `+3` on `Ascent 8`).
+- **Biome Sprint Summit-Route Weighting**: The CALDERA / Gloom route has no exit campfire, effectively a double-biome climb. Its mode factor is therefore `0.22x × 1.80x` (i.e. `0.396x` × Ascent Multiplier). The bonus applies to every summit-finishing route (`route >= 4`).
 - **Minimum Loss ELO Floor**:
   - Standard All-Peak / Hardcore Ascent: At least `-6` ELO on loss; Biome Sprint: base `-1` ELO on loss. Does not scale with Ascent multipliers.
   - When the ELO gap between players exceeds `650`, the `-6` floor is reduced to `-3` (retaining a minimum deduction of `1` point), offering leniency when lower-rated players challenge top-tier opponents.
@@ -294,6 +304,7 @@ If you have any questions, suggestions, or bug reports regarding this mod, feel 
   - Audio files under `assets/sfx/` are **not** covered by the open-source license above. Those sound effects are © `Mojang / Microsoft` and are included solely for internal runtime playback within this mod; do not extract or redistribute them for any other purpose.
   - Website display font [Darumadrop One](https://github.com/ManiackersDesign/darumadrop) © 2020 The Darumadrop Project Authors, designed by Maniackers Design, licensed under the SIL Open Font License 1.1. License text: [OFL.txt](https://github.com/DBJD-CR/PeakCSR/blob/main/website/assets/fonts/OFL.txt).
 - **Special Thanks**:
+  - Thanks to [@wuhuly](https://github.com/wuhuly) for reporting and testing a large number of bugs.
   - Huge thanks to **ThomasAusHH**, author of `PEAK RANKED`, for providing the community with an exceptional Live Race networking and native UI foundation.
   - Thanks to the **MCSR (Minecraft Speedrunning Ranked)** community for inspiring the design of PeakCSR.
 

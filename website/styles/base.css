@@ -170,6 +170,34 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
+.footer-links {
+  padding: 14px 2px 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 10px;
+}
+.footer-links a {
+  padding: 7px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: rgba(19, 24, 40, .3);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: border-color .15s ease, color .15s ease, background .15s ease;
+}
+.footer-links a:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+  background: rgba(41, 107, 230, .18);
+}
+.footer-links a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .footer-meta {
   padding: 17px 2px 0;
   display: flex;
