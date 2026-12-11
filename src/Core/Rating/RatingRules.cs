@@ -39,7 +39,10 @@ namespace PeakCSR
         {
             public double SprintScale;
             public double TenderfootScale;
-            public Range LeadBonus;
+            // 胜方领先奖励满额值: 常规期与定级期同额, 不随赛制折减与天阶倍率缩放
+            public FormatRange LeadBonus;
+            // 领先幅度(进度差)达到该比例即拉满
+            public double LeadCapDiff;
             public Range CompletionRelief;
             public double CompletionStart;
             public double CompletionSpan;
@@ -50,6 +53,13 @@ namespace PeakCSR
             {
                 public double Placement;
                 public double Regular;
+            }
+
+            // 按赛制(全山/单群系)分档的固定值
+            public sealed class FormatRange
+            {
+                public double FullPeak;
+                public double BiomeSprint;
             }
 
             public sealed class CapRange

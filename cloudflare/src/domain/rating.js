@@ -81,8 +81,12 @@ export function computeProgressModifier(
 
   let bonus = 0;
   if (actualScore > 0.75) {
-    const leadMax = isPlacement ? pc.leadBonus.placement : pc.leadBonus.regular;
-    bonus = Math.max(0, diff) * leadMax * scale;
+    // 胜方: 领先幅度达 leadCapDiff(25%) 即拉满, 满额为固定值(全山 6 / 单群系 2)
+    // 这一路不乘 scale: 定级与常规同额, 不随赛制折减与天阶倍率缩放
+    const leadMax = format === 2 ? pc.leadBonus.biomeSprint : pc.leadBonus.fullPeak;
+    const leadCapDiff = Number(pc.leadCapDiff) > 0 ? Number(pc.leadCapDiff) : 0.25;
+    const leadFactor = Math.max(0, Math.min(1, Math.max(0, diff) / leadCapDiff));
+    bonus = leadFactor * leadMax;
   } else if (actualScore < 0.25) {
     const completionReliefMax = isPlacement ? pc.completionRelief.placement : pc.completionRelief.regular;
     const completionFactor = Math.max(0, Math.min(1, (myP - pc.completionStart) / pc.completionSpan));

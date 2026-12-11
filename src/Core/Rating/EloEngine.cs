@@ -147,9 +147,14 @@ namespace PeakCSR
             double bonus = 0.0;
             if (actualScore > 0.75)
             {
-                // 胜方：若大幅领先对手登顶 (如对手还在半山腰)，额外奖励最多 +4 分 (定级 +6)
-                double leadMax = isPlacement ? pc.LeadBonus.Placement : pc.LeadBonus.Regular;
-                bonus = Math.Max(0.0, diff) * leadMax * scale;
+                // 胜方：领先幅度达 LeadCapDiff (25%) 即拉满，满额为固定值 (全山 6 / 单群系 2)
+                // 这一路不乘 scale: 常规期与定级期同额，不随赛制折减与天阶倍率缩放
+                double leadMax = format == PcsrRuleFormat.BiomeSprint
+                    ? pc.LeadBonus.BiomeSprint
+                    : pc.LeadBonus.FullPeak;
+                double leadCapDiff = pc.LeadCapDiff > 0.0 ? pc.LeadCapDiff : 0.25;
+                double leadFactor = Clamp01((float)(Math.Max(0.0, diff) / leadCapDiff));
+                bonus = leadFactor * leadMax;
             }
             else if (actualScore < 0.25)
             {

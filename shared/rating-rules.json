@@ -40,7 +40,10 @@
   "progressCompensation": {
     "sprintScale": 0.35,
     "tenderfootScale": 0.75,
-    "leadBonus": { "placement": 6.0, "regular": 4.0 },
+    "leadBonus": { "fullPeak": 6.0, "biomeSprint": 2.0 },
+    "leadCapDiff": 0.25,
+    "commentLeadBonus": "胜方领先奖励的满额值(全山/单群系), 常规期与定级期同额, 且不随赛制折减与天阶倍率缩放",
+    "commentLeadCapDiff": "领先幅度(进度差)达到该比例即拉满",
     "completionRelief": { "placement": 12.0, "regular": 6.0 },
     "completionStart": 0.30,
     "completionSpan": 0.70,
