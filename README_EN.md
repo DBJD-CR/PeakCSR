@@ -150,7 +150,7 @@ Tier thresholds and color palettes follow the classic MCSR style: Gray / White /
 - **Vanilla RANKED Seed Soft-Reset**: When entering PCSR for the first time with no match history, your initial seed ELO is automatically soft-calculated from your vanilla `PEAK RANKED` rating using `1000 + (VanillaELO - 1000) × 0.5` (clamped between `850 ~ 1500`).
 - **Three-Stage Dynamic K-Factor**: `K = 50` during the first `10` Placement Matches; `K = 40` for regular matches; `K = 32` for high-ELO players at `1650+` (scale denominator `550.0`, total ELO clamped to `100 ~ 5000`).
 - **Climb Completion & Height-Gap Compensation**:
-  - **Dominant Win Bonus**: Winners who summit with a substantial lead over their opponent earn up to `+4` bonus ELO (`+6` during placement).
+  - **Dominant Win Bonus**: Winners who summit with a lead earn a supplementary bonus scaled linearly by the progress gap; it maxes out once the lead reaches `25%`, worth `+6` on full-peak and `+2` on biome sprint (identical in placement and regular play, and not scaled by ascent multipliers).
   - **Close-Loss & Completion Relief**: Losers who climb past `30%` receive ELO loss relief scaled by their completion percentage (up to `+12` relief in placement, `+6` in regular play), further adjusted by the progress gap between both players (narrow losses lose less ELO; total modifier capped at `±14` in placement and `±7` in regular play, and never exceeds the minimum loss floor).
 - **Anti-Boost Policy**:
   - **Same-Opponent Frequency Cap**: Playing the same opponent for the 3rd time within a `30-minute` window (after 2 prior matches) reduces ELO weight to **`0.5x`**; the 4th match onward within that window carries **`0.0x` weight (no ELO change)**.
