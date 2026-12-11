@@ -400,9 +400,7 @@ export async function handleMatchReport(body, env) {
     // 幂等冲突升级: 已落库的胜者与我这次的主张相反
     // 把冲突写进审计表并回给客户端 needsReview, 让线上能看见并人工复核
     // 不自动改判: 结算已完成, 回滚要重算后续所有局, 由 admin 显式执行
-    const claimsOpposite = !existingSettled.is_void
-      && !!winnerId
-      && winnerId !== existingSettled.winner_steam_id;
+    const claimsOpposite = !existingSettled.is_void && !!winnerId && winnerId !== existingSettled.winner_steam_id;
     if (claimsOpposite) {
       console.warn(
         `[report] 结算冲突 key=${key} 库内胜者=${existingSettled.winner_steam_id} ` +

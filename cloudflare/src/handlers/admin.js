@@ -104,8 +104,18 @@ export async function handleAdmin(request, body, env) {
 
     const winTotal = (w.wins || 0) + (w.losses || 0) + (w.draws || 0);
     const loseTotal = (l.wins || 0) + (l.losses || 0) + (l.draws || 0);
-    const winK = winTotal < RULES.placementMatches ? RULES.kFactors.placement : w.elo >= RULES.highEloFloor.threshold ? RULES.kFactors.highElo : RULES.kFactors.regular;
-    const loseK = loseTotal < RULES.placementMatches ? RULES.kFactors.placement : l.elo >= RULES.highEloFloor.threshold ? RULES.kFactors.highElo : RULES.kFactors.regular;
+    const winK =
+      winTotal < RULES.placementMatches
+        ? RULES.kFactors.placement
+        : w.elo >= RULES.highEloFloor.threshold
+          ? RULES.kFactors.highElo
+          : RULES.kFactors.regular;
+    const loseK =
+      loseTotal < RULES.placementMatches
+        ? RULES.kFactors.placement
+        : l.elo >= RULES.highEloFloor.threshold
+          ? RULES.kFactors.highElo
+          : RULES.kFactors.regular;
     const winIsPlacement = winTotal < RULES.placementMatches;
     const loseIsPlacement = loseTotal < RULES.placementMatches;
 
@@ -117,8 +127,12 @@ export async function handleAdmin(request, body, env) {
     if (winWeight > 0.01) winBase = Math.max(winMin, winBase);
     if (loseWeight > 0.01 && loseBase > -1) loseBase = -1;
 
-    const winBonus = winWeight > 0.01 ? computeProgressModifier(1.0, winProg, loseProg, format, ascent, winIsPlacement, winWeight) : 0;
-    const loseBonus = loseWeight > 0.01 ? computeProgressModifier(0.0, loseProg, winProg, format, ascent, loseIsPlacement, loseWeight) : 0;
+    const winBonus =
+      winWeight > 0.01 ? computeProgressModifier(1.0, winProg, loseProg, format, ascent, winIsPlacement, winWeight) : 0;
+    const loseBonus =
+      loseWeight > 0.01
+        ? computeProgressModifier(0.0, loseProg, winProg, format, ascent, loseIsPlacement, loseWeight)
+        : 0;
 
     let winDelta = winBase + winBonus;
     let loseDelta = loseBase + loseBonus;
@@ -134,14 +148,30 @@ export async function handleAdmin(request, body, env) {
         ok: true,
         dryRun: true,
         winner: {
-          steamId: winnerId, name: w.player_name, eloBefore: w.elo, eloAfter: newWinElo,
-          delta: newWinElo - w.elo, base: winBase, bonus: winBonus, minWin: winMin,
-          antiBoostWeight: winWeight, k: winK, placement: winIsPlacement,
+          steamId: winnerId,
+          name: w.player_name,
+          eloBefore: w.elo,
+          eloAfter: newWinElo,
+          delta: newWinElo - w.elo,
+          base: winBase,
+          bonus: winBonus,
+          minWin: winMin,
+          antiBoostWeight: winWeight,
+          k: winK,
+          placement: winIsPlacement,
         },
         loser: {
-          steamId: loserId, name: l.player_name, eloBefore: l.elo, eloAfter: newLoseElo,
-          delta: newLoseElo - l.elo, base: loseBase, bonus: loseBonus, minLose: looseMin,
-          antiBoostWeight: loseWeight, k: loseK, placement: loseIsPlacement,
+          steamId: loserId,
+          name: l.player_name,
+          eloBefore: l.elo,
+          eloAfter: newLoseElo,
+          delta: newLoseElo - l.elo,
+          base: loseBase,
+          bonus: loseBonus,
+          minLose: looseMin,
+          antiBoostWeight: loseWeight,
+          k: loseK,
+          placement: loseIsPlacement,
         },
         modeMultiplier: mult,
         inputs: { format, ascent, winnerProgress: winProg, loserProgress: loseProg },
@@ -166,7 +196,10 @@ export async function handleAdmin(request, body, env) {
               duration_ms, reporter_progress, opponent_progress, is_void, created_at
        FROM match_reports WHERE invite_code = ? AND seed = ? ORDER BY created_at DESC`,
     )
-      .bind(settled ? settled.invite_code : String(body.inviteCode || "").toUpperCase(), settled ? settled.seed : parseInt(body.seed || "0", 10))
+      .bind(
+        settled ? settled.invite_code : String(body.inviteCode || "").toUpperCase(),
+        settled ? settled.seed : parseInt(body.seed || "0", 10),
+      )
       .all();
     const splitRow = await env.DB.prepare("SELECT * FROM match_splits WHERE match_key = ?").bind(key).first();
     const integrity = await env.DB.prepare(
@@ -180,7 +213,7 @@ export async function handleAdmin(request, body, env) {
       if (settled.winner_steam_id) ids.push(settled.winner_steam_id);
       if (settled.loser_steam_id) ids.push(settled.loser_steam_id);
     }
-    for (const r of (reports.results || [])) {
+    for (const r of reports.results || []) {
       if (ids.indexOf(r.reporter_steam_id) < 0) ids.push(r.reporter_steam_id);
       if (ids.indexOf(r.opponent_steam_id) < 0) ids.push(r.opponent_steam_id);
     }
@@ -352,7 +385,9 @@ export async function handleAdmin(request, body, env) {
     const steamId = String(body.steamId || "").trim();
     if (!steamId) return jsonResp({ ok: false, error: "Missing steamId" }, 400);
 
-    const p = await env.DB.prepare("SELECT steam_id, player_name, nickname, nickname_updated_at FROM players WHERE steam_id = ?")
+    const p = await env.DB.prepare(
+      "SELECT steam_id, player_name, nickname, nickname_updated_at FROM players WHERE steam_id = ?",
+    )
       .bind(steamId)
       .first();
     if (!p) return jsonResp({ ok: false, error: "Player not found" }, 404);
@@ -415,7 +450,13 @@ export async function handleAdmin(request, body, env) {
     await audit(
       env,
       action,
-      JSON.stringify({ steamId, before: p.nickname || "", after: nickname, resetCooldown, forced: body.force === true }),
+      JSON.stringify({
+        steamId,
+        before: p.nickname || "",
+        after: nickname,
+        resetCooldown,
+        forced: body.force === true,
+      }),
       note,
       now,
     );
@@ -685,12 +726,7 @@ export async function handleAdmin(request, body, env) {
            ${gameMode} = MAX(0, ${gameMode} - 1),
            updated_at = ?
          WHERE steam_id = ? AND elo = ?`,
-      ).bind(
-        Number(row.lose_elo_before) || 0,
-        now,
-        row.loser_steam_id,
-        Number(row.lose_elo_after) || 0,
-      ),
+      ).bind(Number(row.lose_elo_before) || 0, now, row.loser_steam_id, Number(row.lose_elo_after) || 0),
       env.DB.prepare("DELETE FROM settled_matches WHERE match_key = ?").bind(key),
       env.DB.prepare("DELETE FROM match_splits WHERE match_key = ?").bind(key),
     ]);
