@@ -6,9 +6,19 @@
     "clampMin": 100,
     "clampMax": 5000
   },
+  "tiers": [
+    { "key": "sherpa", "floor": 2000, "div2Floor": 2000, "div3Floor": 2000, "noDivision": true, "progFloor": 2000, "progCeil": 2200 },
+    { "key": "alpinist", "floor": 1500, "div2Floor": 1650, "div3Floor": 1800, "progFloor": 1500, "progCeil": 2000 },
+    { "key": "climber", "floor": 1200, "div2Floor": 1300, "div3Floor": 1400, "progFloor": 1200, "progCeil": 1500 },
+    { "key": "hiker", "floor": 900, "div2Floor": 1000, "div3Floor": 1100, "progFloor": 900, "progCeil": 1200 },
+    { "key": "scout", "floor": 600, "div2Floor": 700, "div3Floor": 800, "progFloor": 600, "progCeil": 900 },
+    { "key": "tenderfoot", "floor": 0, "div2Floor": 400, "div3Floor": 500, "progFloor": 0, "progCeil": 600 }
+  ],
   "ascentMultipliers": [1.0, 1.06, 1.12, 1.18, 1.2, 1.35, 1.5, 1.6, 1.75],
   "tenderfootMultiplier": 0.75,
   "biomeSprintFactor": 0.22,
+  "biomeSprintSummitRouteFactor": 1.8,
+  "commentBiomeSprintSummitRouteFactor": "单群系路线 >= 4 (火山/雾沼) 的额外倍率",
   "placementMatches": 10,
   "kFactors": {
     "placement": 50,
@@ -18,6 +28,10 @@
   "minWinDelta": {
     "fullPeak": 8,
     "biomeSprint": 2
+  },
+  "minLoseDelta": {
+    "fullPeak": 6,
+    "biomeSprint": 1
   },
   "highEloFloor": {
     "threshold": 1650,

@@ -45,14 +45,31 @@ namespace PeakCSR
             _btnAction = PeakWindowStyle.CreatePill(Box, "BtnAction", CsrLoc.T("hud.btn.queue"), BoxPad, 240f, 300f, 42f, 18f);
             _btnAction.onClick.AddListener(new UnityAction(OnActionClicked));
 
-            _btnReroll = PeakWindowStyle.CreatePill(Box, "BtnReroll", CsrLoc.T("hud.btn.reroll"), BoxPad, 296f, 250f, 40f, 17f);
+            // 换图行三段贴排, 投降放最右且给足宽度
+            const float rowY = 296f;
+            const float rowH = 40f;
+            const float rerollW = 232f;
+            const float rerollGap = 12f;
+            const float declineW = 150f;
+            const float forfeitW = 176f;
+
+            _btnReroll = PeakWindowStyle.CreatePill(Box, "BtnReroll", CsrLoc.T("hud.btn.reroll"), BoxPad, rowY, rerollW, rowH, 17f);
             _btnReroll.onClick.AddListener(new UnityAction(OnRerollClicked));
-            _btnRerollAccept = PeakWindowStyle.CreatePill(Box, "BtnRerollAccept", CsrLoc.T("hud.btn.reroll_accept"), BoxPad, 296f, 250f, 40f, 17f);
+            _btnRerollAccept = PeakWindowStyle.CreatePill(Box, "BtnRerollAccept", CsrLoc.T("hud.btn.reroll_accept"), BoxPad, rowY, rerollW, rowH, 17f);
             _btnRerollAccept.onClick.AddListener(new UnityAction(OnRerollAcceptClicked));
-            _btnRerollDecline = PeakWindowStyle.CreatePill(Box, "BtnRerollDecline", CsrLoc.T("hud.btn.reroll_decline"), BoxPad + 262f, 296f, 180f, 40f, 17f);
+            _btnRerollDecline = PeakWindowStyle.CreatePill(Box, "BtnRerollDecline", CsrLoc.T("hud.btn.reroll_decline"),
+                BoxPad + rerollW + rerollGap, rowY, declineW, rowH, 17f);
             _btnRerollDecline.onClick.AddListener(new UnityAction(OnRerollDeclineClicked));
-            _btnForfeit = PeakWindowStyle.CreatePill(Box, "BtnForfeit", CsrLoc.T("hud.btn.forfeit"), BoxPad + 454f, 296f, 128f, 40f, 16f);
+            _btnForfeit = PeakWindowStyle.CreatePill(Box, "BtnForfeit", CsrLoc.T("hud.btn.forfeit"),
+                BoxPad + rerollW + rerollGap + declineW + rerollGap, rowY, forfeitW, rowH, 16f);
             _btnForfeit.onClick.AddListener(new UnityAction(OnForfeitClicked));
+            // 投降文案较长, 强制单行
+            TMP_Text forfeitLabel = _btnForfeit.GetComponentInChildren<TMP_Text>(true);
+            if (forfeitLabel != null)
+            {
+                forfeitLabel.textWrappingMode = TextWrappingModes.NoWrap;
+                forfeitLabel.overflowMode = TextOverflowModes.Ellipsis;
+            }
             // 换图/投降按钮文字由 RefreshActionButtons 按状态动态改写, 这里只绑初始 key,
             // 语言切换时先恢复默认文案, 随后 0.2s 内动态刷新会按当前状态重写
             LocalizedTextBinder.BindPill(_btnReroll, "hud.btn.reroll");
@@ -66,6 +83,7 @@ namespace PeakCSR
         private void OnActionClicked()
         {
             if (Mc == null) return;
+            if (!ClickGuard.Allow("match.action", 1.5f)) return;
             switch (Mc.State)
             {
                 case CsMatchState.SearchingLobby:
@@ -86,6 +104,7 @@ namespace PeakCSR
         private void OnRerollClicked()
         {
             if (Mc == null) return;
+            if (!ClickGuard.Allow("match.reroll", 1f)) return;
             Mc.InitiateRerollVote();
             _host.RefreshAll();
         }
@@ -93,6 +112,7 @@ namespace PeakCSR
         private void OnRerollAcceptClicked()
         {
             if (Mc == null) return;
+            if (!ClickGuard.Allow("match.reroll.answer", 1f)) return;
             Mc.RespondRerollVote(true);
             _host.RefreshAll();
         }
@@ -100,18 +120,39 @@ namespace PeakCSR
         private void OnRerollDeclineClicked()
         {
             if (Mc == null) return;
+            if (!ClickGuard.Allow("match.reroll.answer", 1f)) return;
             Mc.RespondRerollVote(false);
             _host.RefreshAll();
         }
 
+        // 投降确认的一次性闸门
+        private bool _forfeitSubmitted;
+
         private void OnForfeitClicked()
         {
             if (Mc == null) return;
+            if (_forfeitSubmitted) return;
+            if (!ClickGuard.Allow("match.forfeit", 1f)) return;
             PeakCsrPrompt.Confirm(CsrLoc.T("win.prompt.forfeit"), () =>
             {
-                if (Mc != null) Mc.ForfeitMatch();
+                if (Mc == null || _forfeitSubmitted) return;
+                _forfeitSubmitted = true;
+                Mc.ForfeitMatch();
                 _host.RefreshAll();
             });
+        }
+
+        // 离开对局阶段时复位投降闸门, 否则下一局就再也投不了降
+        private void ResetForfeitGateIfNeeded(CsMatchState state)
+        {
+            if (!_forfeitSubmitted) return;
+            if (state == CsMatchState.Idle
+                || state == CsMatchState.SearchingLobby
+                || state == CsMatchState.WaitingOpponent)
+            {
+                _forfeitSubmitted = false;
+                ClickGuard.Reset("match.forfeit");
+            }
         }
 
         public void RefreshStatus(MatchCoordinator mc)
@@ -148,10 +189,22 @@ namespace PeakCSR
                 }
                 else
                 {
-                    bool seedRevealed = s.State == CsMatchState.Running || s.State == CsMatchState.Finished;
-                    _lblRoom.text = CsrLoc.T("win.room.info", s.InviteCode, s.LevelIndex, UiKit.SafeBiomeLabel(s.LevelIndex),
-                        MatchNaming.GetAscentShortName(s.Ascent),
-                        seedRevealed ? s.Seed.ToString() : CsrLoc.T("hud.seed.hidden"));
+                    // 结算前一律遮蔽地图序号/群系/种子: 开到一半也能按 F10 看面板, 不能给信息优势
+                    bool revealed = MapRevealGate.IsRevealed();
+                    if (revealed)
+                    {
+                        _lblRoom.text = CsrLoc.T("win.room.info", s.InviteCode,
+                            s.LevelIndex.ToString(),
+                            UiKit.SafeBiomeLabel(s.LevelIndex),
+                            MatchNaming.GetAscentShortName(s.Ascent),
+                            s.Seed.ToString());
+                    }
+                    else
+                    {
+                        // 遮蔽期直接不显示地图与种子两项
+                        _lblRoom.text = CsrLoc.T("win.room.blind", s.InviteCode,
+                            MatchNaming.GetAscentShortName(s.Ascent));
+                    }
                 }
             });
 
@@ -165,13 +218,12 @@ namespace PeakCSR
                 if (string.IsNullOrEmpty(oppName)) oppName = CsrLoc.T("win.opponent.placeholder");
                 string verify = verified ? CsrLoc.T("hud.verified.ok") : CsrLoc.T("hud.verified.wait");
                 string oppTier = TierCatalog.GetTierName(oppElo);
-                // 云端天梯里有这名玩家时优先显示其 PCSR 昵称, 否则用握手包里的 Steam 名
+                // 统一走 PcsrDisplayName: PCSR 昵称优先, 回退握手包里的 Steam 名
                 string oppSteamId = s != null ? s.OpponentSteamId : "";
-                LadderSyncService svc = LadderSyncService.Instance;
-                if (svc != null && !string.IsNullOrEmpty(oppSteamId))
+                if (!string.IsNullOrEmpty(oppSteamId))
                 {
-                    string nick = ResolveNickname(oppSteamId);
-                    if (!string.IsNullOrEmpty(nick)) oppName = nick;
+                    oppName = PcsrDisplayName.Resolve(oppSteamId, oppName);
+                    if (string.IsNullOrEmpty(oppName)) oppName = CsrLoc.T("win.opponent.placeholder");
                 }
                 _lblOpponent.text = CsrLoc.T("hud.opponent", oppName, oppElo, verify, oppTier);
             });
@@ -217,37 +269,6 @@ namespace PeakCSR
             });
         }
 
-        // 从云端天梯/档案缓存里找该玩家的 PCSR 昵称, 找不到返回空串
-        private static string ResolveNickname(string steamId)
-        {
-            if (string.IsNullOrEmpty(steamId)) return "";
-            LadderSyncService svc = LadderSyncService.Instance;
-            if (svc == null) return "";
-
-            CloudProfile cached = svc.CachedProfile(steamId);
-            if (cached != null)
-            {
-                string nick = RankedPeak.Services.PlayerNameSanitizer.Clean(cached.Nickname);
-                if (!string.IsNullOrEmpty(nick)) return nick;
-            }
-
-            IReadOnlyList<CloudRankEntry> entries = svc.Entries;
-            if (entries != null)
-            {
-                for (int i = 0; i < entries.Count; i++)
-                {
-                    CloudRankEntry e = entries[i];
-                    if (e != null && e.SteamId == steamId)
-                    {
-                        string nick = RankedPeak.Services.PlayerNameSanitizer.Clean(e.Nickname);
-                        if (!string.IsNullOrEmpty(nick)) return nick;
-                        break;
-                    }
-                }
-            }
-            return "";
-        }
-
         public void RefreshActionButtons(MatchCoordinator mc)
         {
             // 练习态: 排位动作按钮全部隐藏, 练习开关在左侧赛制框里
@@ -275,6 +296,7 @@ namespace PeakCSR
             string actionText;
             bool actionInteractable = true;
             CsMatchState state = mc != null ? mc.State : CsMatchState.Idle;
+            ResetForfeitGateIfNeeded(state);
             bool matchVoided = mc != null && mc.CurrentSession != null && mc.CurrentSession.MatchVoided;
             switch (state)
             {
@@ -303,11 +325,15 @@ namespace PeakCSR
             bool inMatch = state == CsMatchState.LoadingLevel
                 || state == CsMatchState.Countdown
                 || state == CsMatchState.Running;
+            // 赛前等待期也保留换图区, 让玩家知道这功能存在, 只是暂时不可用
             bool showRerollZone = inMatch || state == CsMatchState.WaitingOpponent;
 
             bool myVoting = mc != null && mc.CurrentSession != null && mc.CurrentSession.MyRerollVoteActive;
             bool oppVoting = mc != null && mc.CurrentSession != null && mc.CurrentSession.OppRerollVoteActive;
             int rerollRemain = mc != null ? Mathf.CeilToInt(mc.RerollVoteRemainingSeconds) : 0;
+            // 发起门槛: 双方进图 + 开赛满 15 秒; 应答不受限 (对方能发起就说明它已解锁)
+            bool rerollUnlocked = mc != null && mc.CanInitiateReroll;
+            int rerollUnlockRemain = mc != null ? mc.RerollUnlockRemainingSeconds : 0;
 
             // 收到对手换图请求时, 拆成 同意 / 拒绝 双按钮
             bool voting = showRerollZone && oppVoting;
@@ -326,6 +352,14 @@ namespace PeakCSR
                 if (myVoting)
                 {
                     PeakWindowStyle.SetPillText(_btnReroll, CsrLoc.T("hud.btn.reroll_waiting", rerollRemain));
+                    _btnReroll.interactable = false;
+                }
+                else if (!rerollUnlocked)
+                {
+                    // 未解锁时明确告诉玩家还差多久, 而不是给个点不动的按钮
+                    PeakWindowStyle.SetPillText(_btnReroll, rerollUnlockRemain > 0
+                        ? CsrLoc.T("hud.btn.reroll_unlock", rerollUnlockRemain)
+                        : CsrLoc.T("hud.btn.reroll_locked"));
                     _btnReroll.interactable = false;
                 }
                 else

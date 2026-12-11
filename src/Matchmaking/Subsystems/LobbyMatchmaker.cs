@@ -13,11 +13,6 @@ namespace PeakCSR
         private readonly MatchCoordinator _owner;
         public readonly CsrQueueStats QueueStats = new CsrQueueStats();
 
-        // 队列情报独立心跳: 即使不在排队也要定期刷新, 否则面板人数会一直定格
-        private const float QueueHeartbeatSeconds = 8f;
-        private bool _queueHeartbeatInFlight;
-        private float _nextQueueHeartbeatTime;
-
         public LobbyMatchmaker(IRankedPeakGateway gw, MatchCoordinator owner)
         {
             _gw = gw;
@@ -122,7 +117,6 @@ namespace PeakCSR
         private void OnQueueLobbies(MatchSession session, List<RaceLobbyEntry> entries)
         {
             session.LobbyFetchInFlight = false;
-            UpdateQueueStats(entries);
 
             // 已取消/已被替换的搜索: 这个回调既不能发起 join, 也不能拆会话
             if (!IsStillCurrent(session)) return;
@@ -137,9 +131,10 @@ namespace PeakCSR
                     RaceLobbyEntry item = entries[i];
                     if (item == null) continue;
 
+                    // 路线号能直接反查群系, 日志窗口对玩家开放, 结算前同样打码
                     PcsrLog.LogInfo("[PeakCSR] 大厅候选 [" + item.InviteCode + "] 状态=" + item.Status
                         + " 玩家=" + item.Players + "/" + item.MaxPlayers
-                        + " 天阶=" + item.Ascent + " 路线=" + item.Route
+                        + " 天阶=" + item.Ascent
                         + " autoEnd=" + item.AutoEndMs + " 版本=" + item.GameVersion
                         + " 复活=" + item.ReviveDead + " 幽灵=" + item.GhostsVisible
                         + " 盲种=" + item.SecretSeed + " 兼容=" + item.Compatible);
@@ -147,7 +142,7 @@ namespace PeakCSR
                     if (!item.Compatible)
                     {
                         // 只有"本来可以加入"的房间 (lobby 且有空位) 才算环境不匹配
-                        if (RoomMagicCodec.IsCsrMagicMs(item.AutoEndMs)
+                        if (RoomMagicCodec.IsCurrentCsrMagicMs(item.AutoEndMs)
                             && item.AutoEndMs == RoomMagicCodec.GetMagicAutoEndMs(
                                 session.Format, session.Ascent, session.IsRatedMatch)
                             && item.Status == "lobby"
@@ -160,6 +155,9 @@ namespace PeakCSR
 
                     if (!LobbyFilter.MatchesQueue(item, session.PendingFormat, session.PendingAscent,
                             session.LastOwnedRaceCode, session.IsRatedMatch)) continue;
+
+                    // 加入前必须确认本机没有挂在别的 Race 上下文里
+                    if (!EnsureNoForeignRaceContext(session, item.InviteCode)) return;
 
                     session.StatusMessage = CsrLoc.T("status.found_joining", item.InviteCode);
                     PcsrLog.LogInfo("[PeakCSR] 找到匹配的 PCSR 1v1 房间 [" + item.InviteCode + "]，正在加入...");
@@ -198,19 +196,7 @@ namespace PeakCSR
             }
 
             // 建房前最后一道闸: 本机若还挂在某个房间里, 先退掉再建
-            if (_gw.InRace || _gw.RaceIsOver)
-            {
-                PcsrLog.LogWarning("[PeakCSR] 建房前检测到本机仍停留在房间 ["
-                    + session.InviteCode + "]，先退出该房间再新建。");
-                try
-                {
-                    _gw.LeaveRace();
-                }
-                catch (Exception ex)
-                {
-                    PcsrLog.LogWarning("[PeakCSR] 建房前退房失败 (继续新建): " + ex.Message);
-                }
-            }
+            EnsureNoForeignRaceContext(session, null);
 
             PcsrLog.LogInfo("[PeakCSR] 当前没有符合赛制的大厅，创建新的 PCSR 1v1 房间。");
             session.State = CsMatchState.SearchingLobby;
@@ -221,6 +207,87 @@ namespace PeakCSR
         {
             if (!IsStillCurrent(session)) return;
             OnLobbyError(session, err, "lobby_poll");
+        }
+
+        // 加入/建房前的统一前置: 确保本机不在别人的 Race 上下文里
+        private bool EnsureNoForeignRaceContext(MatchSession session, string targetInviteCode)
+        {
+            bool inRace;
+            bool raceOver;
+            try
+            {
+                inRace = _gw.InRace;
+                raceOver = _gw.RaceIsOver;
+            }
+            catch
+            {
+                // 读不到状态时不阻断: 与其它容器状态判定的容错口径保持一致
+                return true;
+            }
+            if (!inRace && !raceOver) return true;
+
+            RankedPeak.Services.RaceInfo current = null;
+            try { current = _gw.CurrentRace; } catch { }
+
+            // 已经站在本次要加入的那个房间里: 正常流程, 不当作异常
+            if (!string.IsNullOrEmpty(targetInviteCode) && current != null
+                && string.Equals(current.InviteCode, targetInviteCode, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // 本机当前所在的房不是本版本 PCSR 房: 这就是"绕去原版实时竞速"的现场,
+            // 必须整局丢弃, 连会话都不能留 —— 否则下一次加入会带着上一张图的场景继续跑
+            bool foreign = current == null
+                || !RoomMagicCodec.IsCurrentCsrMagicMs(current.AutoEndMs)
+                || (!string.IsNullOrEmpty(targetInviteCode)
+                    && !string.Equals(current.InviteCode, targetInviteCode, StringComparison.OrdinalIgnoreCase));
+
+            if (foreign)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 匹配前检测到本机仍挂在外部房间 ["
+                    + (current != null ? current.InviteCode : "?")
+                    + "]，autoEnd=" + (current != null ? current.AutoEndMs.ToString() : "?")
+                    + "，先退出该房间再继续。");
+            }
+            else
+            {
+                PcsrLog.LogWarning("[PeakCSR] 建房前检测到本机仍停留在房间 ["
+                    + session.InviteCode + "]，先退出该房间再新建。");
+            }
+
+            // 旧房号必须留底: 服务端可能还挂着它, 退回搜索时绝不能再捡回自己
+            if (!string.IsNullOrEmpty(session.InviteCode))
+            {
+                session.LastOwnedRaceCode = session.InviteCode;
+            }
+            session.InviteCode = "";
+
+            // 退房会同步触发 RaceUpdated(null)。那是预期内的关闭
+            session.SuppressRaceClosedUntil =
+                Time.realtimeSinceStartup + MatchSession.SuppressRaceClosedWindowSeconds;
+            try
+            {
+                _gw.LeaveRace();
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 退房失败: " + ex.Message);
+            }
+
+            // 外面那个房是别人的残局: 本机场景很可能还停在它的 Level_*,
+            // 直接加入会让双方跑不同的图。回主菜单把场景彻底洗干净再重来
+            if (foreign)
+            {
+                session.StatusMessage = CsrLoc.T("status.blocked_foreign_race");
+                PcsrLog.LogWarning("[PeakCSR] 已发现本机停留在外部房间，本局不再继续加入，"
+                    + "退回待机并清理场景。");
+                _owner.TearDownSession("foreign_race_context");
+                MatchTeardownService.EnsureInitialized();
+                MatchTeardownService.ReturnToMainMenu(false);
+                return false;
+            }
+            return true;
         }
 
         // 回调可能属于一个已经被取消/替换掉的搜索: 用会话身份与状态双重过滤
@@ -270,7 +337,6 @@ namespace PeakCSR
         private void OnConvergeLobbies(MatchSession session, List<RaceLobbyEntry> entries)
         {
             session.ConvergeFetchInFlight = false;
-            UpdateQueueStats(entries);
 
             if (!IsStillCurrent(session)) return;
             if (session.State != CsMatchState.WaitingOpponent) return;
@@ -361,30 +427,104 @@ namespace PeakCSR
             session.Notify();
         }
 
-        // ===== 队列情报独立心跳 =====
+        // ===== 队列情报 (数据源: PCSR 云端 presence, 不再碰 RANKED 大厅) =====
+        // 心跳本身由 CloudPresenceService 驱动, 这里只负责把云端聚合摊平成面板结构
         public void TickQueueHeartbeat()
         {
-            if (_queueHeartbeatInFlight) return;
-            if (Time.realtimeSinceStartup < _nextQueueHeartbeatTime) return;
-            if (_gw.ServiceAvailable == false) return;
+            CloudPresenceService presence = CloudPresenceService.Instance;
+            if (presence == null) return;
 
-            // 正在排队时复用主轮询, 避免双请求
-            MatchSession session = _owner.CurrentSession;
-            if (session != null && session.LobbyFetchInFlight) return;
+            PresenceSnapshot snap = presence.LastSnapshot;
+            if (snap != null && presence.HasFreshData)
+            {
+                ApplyCloudSnapshot(snap);
+                return;
+            }
 
-            _nextQueueHeartbeatTime = Time.realtimeSinceStartup + QueueHeartbeatSeconds;
-            _queueHeartbeatInFlight = true;
-            _gw.FetchLobbies((entries, total) =>
+            // 云端还没回执: 先把自机算进去, 保证面板不会显示 0 人
+            ApplyLocalFallback();
+        }
+
+        // 云端聚合 -> 面板结构 (含赛制 x 天阶分桶)
+        public void ApplyCloudSnapshot(PresenceSnapshot snap)
+        {
+            CsrQueueStats q = QueueStats;
+            q.OnlinePlayers = snap.Online;
+            q.WaitingPlayers = snap.Waiting;
+            q.ActivePlayers = snap.Active;
+            q.StdPlayers = q.AscPlayers = q.SprPlayers = 0;
+            q.StdWaiting = q.AscWaiting = q.SprWaiting = 0;
+            q.StdActive = q.AscActive = q.SprActive = 0;
+            q.ClearCells();
+
+            for (int i = 0; i < snap.Formats.Count; i++)
             {
-                _queueHeartbeatInFlight = false;
-                UpdateQueueStats(entries);
-                session2Notify();
-            }, err =>
+                PresenceFormatRow f = snap.Formats[i];
+                if (f.Format == (int)PcsrRuleFormat.StandardAllPeak)
+                {
+                    q.StdPlayers = f.Players; q.StdWaiting = f.Waiting; q.StdActive = f.Active;
+                }
+                else if (f.Format == (int)PcsrRuleFormat.HardcoreAscent4)
+                {
+                    q.AscPlayers = f.Players; q.AscWaiting = f.Waiting; q.AscActive = f.Active;
+                }
+                else if (f.Format == (int)PcsrRuleFormat.BiomeSprint)
+                {
+                    q.SprPlayers = f.Players; q.SprWaiting = f.Waiting; q.SprActive = f.Active;
+                }
+            }
+
+            for (int i = 0; i < snap.Cells.Count; i++)
             {
-                _queueHeartbeatInFlight = false;
-                // 静默失败: 心跳不应打断主流程, 只推迟下次尝试
-                _nextQueueHeartbeatTime = Time.realtimeSinceStartup + QueueHeartbeatSeconds;
-            });
+                PresenceCellRow c = snap.Cells[i];
+                if (!AscentBounds.IsKnownFormat((PcsrRuleFormat)c.Format)) continue;
+                q.SetCell((PcsrRuleFormat)c.Format, c.Ascent, c.Waiting, c.Active);
+            }
+
+            q.RefreshedAtUtcMs = snap.RefreshedAtMs;
+            q.HasData = true;
+            q.FromCloud = true;
+            q.UpdatedAt = Time.realtimeSinceStartup;
+        }
+
+        // 云端不可达时的兜底: 只显示自己, 至少证明"我在排队"这件事是真实的
+        public void ApplyLocalFallback()
+        {
+            CsrQueueStats q = QueueStats;
+            MatchSession s = _owner.CurrentSession;
+            if (s == null)
+            {
+                q.ResetToSelf(0, 0, 0);
+                q.HasData = false;
+                return;
+            }
+
+            bool waiting = s.State == CsMatchState.SearchingLobby || s.State == CsMatchState.WaitingOpponent;
+            bool active = s.State == CsMatchState.LoadingLevel
+                || s.State == CsMatchState.Countdown || s.State == CsMatchState.Running;
+            if (!waiting && !active)
+            {
+                q.ResetToSelf(0, 0, 0);
+                q.HasData = false;
+                return;
+            }
+
+            q.ResetToSelf(1, waiting ? 1 : 0, active ? 1 : 0);
+            PcsrRuleFormat fmt = s.Format;
+            if (fmt == PcsrRuleFormat.StandardAllPeak)
+            {
+                q.StdPlayers = 1; q.StdWaiting = waiting ? 1 : 0; q.StdActive = active ? 1 : 0;
+            }
+            else if (fmt == PcsrRuleFormat.HardcoreAscent4)
+            {
+                q.AscPlayers = 1; q.AscWaiting = waiting ? 1 : 0; q.AscActive = active ? 1 : 0;
+            }
+            else
+            {
+                q.SprPlayers = 1; q.SprWaiting = waiting ? 1 : 0; q.SprActive = active ? 1 : 0;
+            }
+            q.SetCell(fmt, s.Ascent, waiting ? 1 : 0, active ? 1 : 0);
+            q.HasData = true;
         }
 
         private void session2Notify()
@@ -401,11 +541,15 @@ namespace PeakCSR
             session.Ascent = session.PendingAscent >= 0 || session.PendingAscent == RoomMagicCodec.MinAscent
                 ? session.PendingAscent
                 : session.Ascent;
-            session.Route = session.Format == PcsrRuleFormat.BiomeSprint ? rng.Next(1, Mathf.Max(2, _gw.SprintBiomeCount())) : 0;
+            // 取路口径统一走 SprintRoutePool: 天阶 8 会剔除没有出口篝火的 route 4
+            session.Route = session.Format == PcsrRuleFormat.BiomeSprint
+                ? SprintRoutePool.Roll(session.Ascent, Mathf.Max(2, _gw.SprintBiomeCount()), rng)
+                : 0;
 
-            string biomeLabel = _gw.GetBiomeLabel(session.LevelIndex);
-            session.StatusMessage = CsrLoc.T(isPublicLobby ? "status.creating" : "status.creating_private", biomeLabel);
-            PcsrLog.LogInfo("[PeakCSR] 正在创建 PCSR 1v1 房间 (公开=" + isPublicLobby + ", 地图=#" + session.LevelIndex + " " + biomeLabel + ", 难度=" + MatchNaming.GetAscentDisplayName(session.Ascent) + ")...");
+            // 开打前不透露地图与群系, 日志里也不带
+            session.StatusMessage = CsrLoc.T(isPublicLobby ? "status.creating" : "status.creating_private");
+            PcsrLog.LogInfo("[PeakCSR] 正在创建 PCSR 1v1 房间 (公开=" + isPublicLobby
+                + ", 难度=" + MatchNaming.GetAscentDisplayName(session.Ascent) + ")...");
             session.Notify();
 
             int gen = BeginRoomOp(session, "create");
@@ -442,101 +586,6 @@ namespace PeakCSR
             session.LastOwnedRaceCode = session.InviteCode;
         }
 
-        // ===== 队列统计 =====
-        public void UpdateQueueStats(List<RaceLobbyEntry> entries)
-        {
-            int waitingPlayers = 0, activePlayers = 0;
-            // std/asc/spr = 该赛制匹配中人数, stdActive/... = 该赛制激战中人数
-            int std = 0, asc = 0, spr = 0;
-            int stdPlayers = 0, ascPlayers = 0, sprPlayers = 0;
-            int stdActive = 0, ascActive = 0, sprActive = 0;
-
-            // 同一房号只统计一次 (按房号去重; 空房号是服务端异常数据, 直接丢弃)
-            HashSet<string> seenRooms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            MatchSession selfSession = _owner.CurrentSession;
-            string selfRoom = selfSession != null ? selfSession.InviteCode : "";
-            // 已经放弃 / 已作废的自己旧房: 服务端可能还挂着, 不再算进在线人数
-            string retiredRoom = selfSession != null ? selfSession.LastOwnedRaceCode : "";
-            // 本机真实所在地: 在大厅里被服务端计数, 但不算"别人"
-            bool selfPresent = !string.IsNullOrEmpty(selfRoom);
-
-            if (entries != null)
-            {
-                for (int i = 0; i < entries.Count; i++)
-                {
-                    RaceLobbyEntry e = entries[i];
-                    if (e == null) continue;
-                    if (!RoomMagicCodec.IsCsrMagicMs(e.AutoEndMs)) continue;
-                    if (string.IsNullOrEmpty(e.InviteCode)) continue;
-                    if (!seenRooms.Add(e.InviteCode)) continue;
-
-                    bool isSelfRoom = !string.IsNullOrEmpty(selfRoom)
-                        && string.Equals(e.InviteCode, selfRoom, StringComparison.OrdinalIgnoreCase);
-                    bool isRetiredGhost = !isSelfRoom
-                        && !string.IsNullOrEmpty(retiredRoom)
-                        && string.Equals(e.InviteCode, retiredRoom, StringComparison.OrdinalIgnoreCase);
-
-                    // 已放弃的旧房是幽灵, 整条不计
-                    if (isRetiredGhost) continue;
-
-                    PcsrRuleFormat fmt;
-                    int ascVal;
-                    RoomMagicCodec.ParseMagicAutoEndMs(e.AutoEndMs, out fmt, out ascVal);
-
-                    bool isWaiting = e.Status == "lobby" && !e.IsFull;
-                    bool isActive = e.Status == "running" || e.Status == "countdown" || e.Status == "loading" || e.IsFull;
-
-                    // 人数口径: 2 人房的进行中对局固定算 2 人
-                    // 服务端在房主用 kick/1 席 RoomPrivacy 收房时会把 players 掉到 1,
-                    // 但"开打中"这个事实本身意味着双方都在, 所以按 2 补正。
-                    int reported = Mathf.Max(0, e.Players);
-                    int cap = e.MaxPlayers > 0 ? e.MaxPlayers : reported;
-                    int roomPlayers = reported;
-                    if (isActive && cap == 2 && reported == 1)
-                    {
-                        roomPlayers = 2;
-                    }
-                    if (isWaiting && roomPlayers < 1)
-                    {
-                        // 空位房至少有一个房主在等, 不能让"匹配中"显示 0 人
-                        roomPlayers = 1;
-                    }
-
-                    if (isWaiting)
-                    {
-                        waitingPlayers += roomPlayers;
-                        if (fmt == PcsrRuleFormat.StandardAllPeak) { std += roomPlayers; stdPlayers += roomPlayers; }
-                        else if (fmt == PcsrRuleFormat.BiomeSprint) { spr += roomPlayers; sprPlayers += roomPlayers; }
-                        else { asc += roomPlayers; ascPlayers += roomPlayers; }
-                    }
-                    else if (isActive)
-                    {
-                        activePlayers += roomPlayers;
-                        if (fmt == PcsrRuleFormat.StandardAllPeak) { stdPlayers += roomPlayers; stdActive += roomPlayers; }
-                        else if (fmt == PcsrRuleFormat.BiomeSprint) { sprPlayers += roomPlayers; sprActive += roomPlayers; }
-                        else { ascPlayers += roomPlayers; ascActive += roomPlayers; }
-                    }
-                }
-            }
-
-            // 人数优先: 匹配中 + 激战中 = 正在玩的 PCSR 人数
-            QueueStats.WaitingPlayers = waitingPlayers;
-            QueueStats.ActivePlayers = activePlayers;
-            QueueStats.OnlinePlayers = waitingPlayers + activePlayers;
-            QueueStats.StdWaiting = std;
-            QueueStats.AscWaiting = asc;
-            QueueStats.SprWaiting = spr;
-            QueueStats.StdPlayers = stdPlayers;
-            QueueStats.AscPlayers = ascPlayers;
-            QueueStats.SprPlayers = sprPlayers;
-            QueueStats.StdActive = stdActive;
-            QueueStats.AscActive = ascActive;
-            QueueStats.SprActive = sprActive;
-            QueueStats.UpdatedAt = Time.realtimeSinceStartup;
-            QueueStats.RefreshedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            QueueStats.HasData = true;
-        }
-
         // ===== 加入流程 (原 OnRaceJoined 中除幽灵房/赛制校验外的登记逻辑) =====
         public void RegisterRoomEntry(MatchSession session, RaceInfo race)
         {
@@ -556,13 +605,19 @@ namespace PeakCSR
                 session.LastOwnedRaceCode = race.InviteCode;
             }
 
-            if (RoomMagicCodec.IsCsrMagicMs(race.AutoEndMs))
+            // 进房后按房间自带的魔数校正本局赛制
+            if (RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs))
             {
                 PcsrRuleFormat fmt;
                 int asc;
-                RoomMagicCodec.ParseMagicAutoEndMs(race.AutoEndMs, out fmt, out asc);
+                bool rated;
+                RoomMagicCodec.ParseMagicAutoEndMs(race.AutoEndMs, out fmt, out asc, out rated);
                 session.Format = fmt;
                 session.Ascent = asc;
+                // rated 只允许降级, 绝不升级:
+                //   加入非计分房 (如私房) 时本机必须跟着不计分, 否则握手会误报"计分设置不一致"
+                //   但玩家明确选了不计分却加入了计分房时, 保留本机的 false
+                session.IsRatedMatch = session.IsRatedMatch && rated;
             }
             else
             {
@@ -587,7 +642,8 @@ namespace PeakCSR
         // kind: 失败来自哪一步 (join / create / converge / lobby_poll)
         public void OnLobbyError(MatchSession session, string err, string kind = "")
         {
-            session.SwitchingRerollRoom = false;
+            // 迁移期不许这条通用错误路径解除换房拦截
+            if (!session.RerollMigrating) session.SwitchingRerollRoom = false;
             session.LobbyFetchInFlight = false;
             session.LobbyFetchStartedAt = -1f;
             session.RoomOpInFlight = false;

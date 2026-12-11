@@ -1,0 +1,90 @@
+name: '🎉 功能建议'
+description: 提交建议帮助我们改进。
+title: '[Feature] '
+labels: [ 'type/feat' ]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢您抽出时间提出新功能建议，请准确解释您的想法。
+
+  - type: textarea
+    attributes:
+      label: 功能描述
+      description: 简短描述你希望新增、改进或调整的功能。
+      placeholder: >
+        如: 希望赛后战报中显示本局与上次同对手交手的分数变化对比。
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 使用场景
+      description: 这个功能解决了什么问题？在什么情况下会用到？
+      placeholder: >
+        如: 玩家与同一对手连续交手时，难以判断当前是否已进入防刷分衰减区间。
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 期望的行为
+      description: 请具体描述你期望看到的效果。
+      placeholder: >
+        如: 在战报窗口中增加一行提示，显示“本局权重 x0.5（30 分钟内第 3 次交手）”。
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 建议归属的模块
+      description: 请选择最接近的一项。
+      options:
+        - '客户端模组本体'
+        - '匹配与对局流程'
+        - 'ELO 结算与段位体系'
+        - 'PB 台账与 BPT 推算'
+        - '云端天梯与数据接口'
+        - 'UI 布局、文案与中英切换'
+        - '反作弊与完整性校验'
+        - '其他'
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 是否影响计分规则或云端口径
+      description: 评分规则位于 shared/rating-rules.json，客户端与 Worker 共用，改动需双端同步。
+      options:
+        - '不影响，只是展示或交互层改动'
+        - '影响，且需要同步修改 shared/rating-rules.json'
+        - '影响，且可能需要新增或调整云端数据字段'
+        - '不确定'
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: 补充说明（可选）
+      description: 参考截图、竞品实现、相关 Issue 链接或你已经想好的实现思路，都可以写在这里。
+      placeholder: >
+        如: MCSR 的结算界面是这样处理的……；另见 #123。
+
+  - type: checkboxes
+    attributes:
+      label: 你愿意提交 PR 吗？
+      description: 这不是必须的，但我们欢迎您的贡献。
+      options:
+        - label: 是的，我愿意提交 PR!
+
+  - type: checkboxes
+    attributes:
+      label: 行为准则
+      options:
+        - label: >
+            我已阅读并同意遵守该项目的 [贡献指南](https://github.com/DBJD-CR/PeakCSR/blob/main/CONTRIBUTING.md) 与 [行为准则](https://github.com/DBJD-CR/PeakCSR/blob/main/CODE_OF_CONDUCT.md)。
+          required: true
+
+  - type: markdown
+    attributes:
+      value: '感谢您填写我们的表单！'

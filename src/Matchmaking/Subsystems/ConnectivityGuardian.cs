@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 
 namespace PeakCSR
@@ -109,6 +110,9 @@ namespace PeakCSR
                     PcsrLog.LogInfo("[PeakCSR] 本机连接已恢复，撤销连接异常计时。");
                 }
                 session.ConnectivityDownSince = -1f;
+                // 连接恢复不等于对局还活着: 留下痕迹并提示玩家,
+                // 本地成绩与实时通道由 RaceAbortGuard 保住, 胜负继续按 PCSR 协议判定
+                NoteServerRetiredRace(session);
                 return;
             }
 
@@ -139,8 +143,9 @@ namespace PeakCSR
                 && session.State != CsMatchState.Running) return false;
             if (string.IsNullOrEmpty(session.InviteCode)) return false;
             // 换图迁移中会主动退房再进新房, 期间场景必然短暂离开 Level_*,
-            // 那不是掉线, 不能拿它当"已离开地图"的证据
+            // 不能拿它当"已离开地图"的证据, 迁移期同时看时间戳闸门
             if (session.SwitchingRerollRoom) return false;
+            if (session.RerollMigrating) return false;
             return true;
         }
 
@@ -264,6 +269,13 @@ namespace PeakCSR
             if (!IsOpponentHeartbeatRelevant(session))
             {
                 session.OpponentHeartbeatStaleSince = -1f;
+                return;
+            }
+            // 迁移期不累积 stale 计时
+            if (session.RerollMigrating)
+            {
+                session.OpponentHeartbeatStaleSince = -1f;
+                session.OpponentHeartbeatStaleProbeCount = 0;
                 return;
             }
             if (!PhotonConnectivityProbe.IsLiveConnected()
@@ -427,7 +439,9 @@ namespace PeakCSR
             if (session.OppPeakMs > 0 || session.OppDiedReceived) return false;
             if (string.IsNullOrEmpty(session.OpponentSteamId)) return false;
             if (string.IsNullOrEmpty(session.InviteCode)) return false;
+            // 换图迁移期对手的 Live 通道会短暂消失, 那不是掉线
             if (session.SwitchingRerollRoom) return false;
+            if (session.RerollMigrating) return false;
             return true;
         }
 
@@ -442,10 +456,41 @@ namespace PeakCSR
             session.ObservingDisconnect = true;
             session.ObservationNeedsLiveEvidence = requireLiveEvidence;
             session.DisconnectObserveUntil = Time.realtimeSinceStartup + MatchSession.DisconnectObserveSeconds;
+            // 内部 reason 码保持英文便于排查, 播报时再转成中文
             session.DisconnectReason = reason ?? "";
             session.StatusMessage = CsrLoc.T("status.reconnecting", Mathf.CeilToInt(MatchSession.DisconnectObserveSeconds));
-            PcsrLog.LogWarning("[PeakCSR] 对局连接疑似中断 (" + session.DisconnectReason + ")，进入 " + MatchSession.DisconnectObserveSeconds + " 秒观察窗，暂不结算。");
+            PcsrLog.LogWarning("[PeakCSR] 对局连接疑似中断 (" + PlayerFacingReason.Describe(session.DisconnectReason)
+                + ")，进入 " + MatchSession.DisconnectObserveSeconds + " 秒观察窗，暂不结算。");
             session.Notify();
+        }
+
+        // 识别"服务端已提前收尾本场 race"
+        private void NoteServerRetiredRace(MatchSession session)
+        {
+            if (session == null) return;
+            if (session.RaceRetiredByServer) return;
+            if (session.State != CsMatchState.Running) return;
+            if (!session.EnteredMatchSceneOnce) return;
+            if (session.MatchVoided || session.VoidSubmitted) return;
+
+            RankedPeak.Services.RaceInfo race = null;
+            try { race = _gw.CurrentRace; } catch { }
+            if (race == null) return;
+            if (!string.Equals(race.Status, "finished", StringComparison.OrdinalIgnoreCase)) return;
+            // 我方已登顶/对手已宣告: 那是正常收尾, 不是提前收尾
+            if (session.SelfPeaked || session.OppPeakMs > 0) return;
+            // 本机 run 已经停了 (阵亡/完赛): 也属于正常收尾
+            if (!RaceAbortGuard.IsLocalRunStillTicking()) return;
+
+            session.RaceRetiredByServer = true;
+            session.RaceRetiredAt = Time.realtimeSinceStartup;
+            PcsrLog.LogWarning("[PeakCSR] 本机连接虽已恢复，但服务端已在抖动期间收尾本场 race"
+                + " (双方可能都被标成未完成)。本机仍在跑图: 保留成绩与实时通道，继续按 PCSR 协议判定胜负。");
+            if (!session.RaceRetiredAnnounced)
+            {
+                session.RaceRetiredAnnounced = true;
+                _gw.PushSystemChat(CsrLoc.T("chat.race_retired_by_server"));
+            }
         }
 
         // 观察窗恢复判定的唯一实现: RaceUpdated 回调与 guardian tick 必须共用同一套证据
@@ -454,8 +499,25 @@ namespace PeakCSR
         {
             if (session == null || !session.ObservingDisconnect) return false;
             if (race == null) return false;
-            // 已经收尾的房间不算"恢复": 那份快照属于旧局, 拿它续局会按旧数据结算
-            if (race.Status == "finished") return false;
+
+            // 已经收尾的房间通常不算"恢复": 那份快照属于旧局, 拿它续局会按旧数据结算
+            //
+            // 但有一个放行的例外: 服务端在抖动期间把整场 race 收尾了 (双方同时被标
+            // dnf), 而我们两人的本地 run 都还在跑。此时本地成绩与胜负完全由 PCSR 协议决定
+            bool retiredByServer = string.Equals(race.Status, "finished", StringComparison.OrdinalIgnoreCase)
+                && RaceAbortGuard.IsLocalRunStillTicking()
+                && session.SelfPeakMs <= 0
+                && session.OppPeakMs <= 0;
+            if (retiredByServer)
+            {
+                // 走完下面同一套恢复证据校验; 通过后按"服务端已收尾但继续跑"续局
+                NoteServerRetiredRace(session);
+            }
+            else if (string.Equals(race.Status, "finished", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
             if (session.EnteredMatchSceneOnce && !MatchTeardownService.IsInMatchScene()) return false;
             if (!IsRecoveryEvidenced(session)) return false;
             if (!IsLocalConnectivityHealthy(session)) return false;
@@ -532,8 +594,9 @@ namespace PeakCSR
 
             // 我方已经登顶完赛、对手却始终没有宣告也连不回来:
             // 这是"我先到"的确定性结论, 不该被判作废
-            // 只有双方都无法确认结果时才走作废
-            if (session.SelfPeakMs > 0 && session.OppPeakMs <= 0 && !session.MatchVoided)
+            // 只有双方都无法确认结果时才走作废, 但先确认我的登顶宣告确实没送出去
+            if (session.SelfPeakMs > 0 && session.OppPeakMs <= 0 && !session.MatchVoided
+                && (session.SelfPeakBroadcasted || session.PeakDeliveryExhausted))
             {
                 PcsrLog.LogWarning("[PeakCSR] 观察窗到期，我方已登顶完毕且对手未宣告，判我方胜。");
                 _owner.Settlement.ConcludeMatch(session, true,
@@ -544,7 +607,10 @@ namespace PeakCSR
             PcsrLog.LogWarning("[PeakCSR] 观察窗到期仍未恢复，本局作废（双方不计分、不计胜负）。");
             // 作废播报放在这里: 只有真正到期才播, 避免抖动期误报
             _gw.PushSystemChat(CsrLoc.T("chat.void.announced"));
-            _owner.Settlement.ConcludeVoid(session, CsrLoc.T("status.void_disconnect", session.DisconnectReason));
+            // 本机掉线导致的作废也要有声音
+            PcsrSfx.Play(PcsrSfxId.Disconnect);
+            _owner.Settlement.ConcludeVoid(session,
+                CsrLoc.T("status.void_disconnect", PlayerFacingReason.Describe(session.DisconnectReason)));
         }
         private bool IsRecoveryEvidenced(MatchSession session)
         {

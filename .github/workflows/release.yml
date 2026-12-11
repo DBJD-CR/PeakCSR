@@ -1,0 +1,58 @@
+name: 📦 Draft Release (Tag with v)
+
+# 本工作流只做两件事：校验版本一致性 + 起草 Release。
+# 构建产物由作者在本地执行 .\build.ps1 生成 bin/DBJD-CR-PeakCSR-<版本>.zip，
+# 然后手动拖到草稿 Release 的附件里。游戏 DLL 与前置模组 DLL 不入库，
+# 因此不在托管 runner 上编译。
+
+on:
+  push:
+    tags:
+      # 同时支持 0.6.7 与 v0.6.7 两种打标习惯
+      - 'v*'
+      - '[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 校验 tag 与 manifest.json 版本一致
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content manifest.json -Raw | ConvertFrom-Json
+          $manifestVersion = [string]$manifest.version_number
+          $tagVersion = '${{ github.ref_name }}'.TrimStart('v')
+          Write-Host "tag 版本: $tagVersion / manifest 版本: $manifestVersion"
+          if ($tagVersion -ne $manifestVersion) {
+            throw "tag 版本 ($tagVersion) 与 manifest.json 的 version_number ($manifestVersion) 不一致"
+          }
+
+      - name: 校验 PluginVersion.g.cs 已同步
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = [string](Get-Content manifest.json -Raw | ConvertFrom-Json).version_number
+          $generated = Get-Content src/Boot/PluginVersion.g.cs -Raw
+          if ($generated -notmatch [regex]::Escape('Version = "' + $version + '"')) {
+            throw "src/Boot/PluginVersion.g.cs 未与 manifest.json 的 $version 同步，请先运行 tools/gen-version.ps1 并提交"
+          }
+          Write-Host '版本号一致 ✔'
+
+      - name: 起草 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          body: |
+            > 发布后请手动上传 `bin/DBJD-CR-PeakCSR-${{ github.ref_name }}.zip` 到本 Release 附件。
+
+            Thunderstore 分发包需在本地执行 `.\build.ps1` 生成（CI 不编译，因游戏 DLL 不入库）。

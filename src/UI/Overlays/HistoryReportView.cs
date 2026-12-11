@@ -41,6 +41,9 @@ namespace PeakCSR
         private TextMeshProUGUI _lblSplitsEmpty;
         private bool _open;
 
+        // 当前这次打开对应的历史行: 对手名/结算时刻都在它身上, 显示名不可靠时用它兜底
+        private CsrHistoryEntry _entry;
+
         // 列锚点与 PostMatchReportView 保持一致
         private const string ColSeg = "<pos=0%>";
         private const string ColMySeg = "<pos=16%>";
@@ -79,11 +82,15 @@ namespace PeakCSR
             if (_root == null) BuildUi();
             if (_root == null) return;
 
+            bool wasOpen = _open;
             _root.gameObject.SetActive(true);
             _root.SetAsLastSibling();
             _open = true;
+            PcsrSfxUi.Opened(wasOpen);
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
+
+            _entry = entry;
 
             // 先用历史行渲染基础信息, 再异步补分段
             CsrPostMatchData basic = BuildBasic(entry);
@@ -95,7 +102,7 @@ namespace PeakCSR
             LadderSyncService svc = LadderSyncService.Instance;
             if (svc != null)
             {
-                svc.RequestReportDetail(entry, delegate(CsrPostMatchData data, string source)
+                svc.RequestReportDetail(entry, delegate (CsrPostMatchData data, string source)
                 {
                     if (!_open || data == null) return;
                     if (token != _requestToken) return;
@@ -112,8 +119,10 @@ namespace PeakCSR
 
         private void Close()
         {
+            bool wasOpen = _open;
             if (_root != null) _root.gameObject.SetActive(false);
             _open = false;
+            PcsrSfxUi.Closed(wasOpen);
             _requestToken++;
         }
 
@@ -135,13 +144,16 @@ namespace PeakCSR
                 Seed = h.Seed,
                 Ascent = h.Ascent,
                 Format = (PcsrRuleFormat)h.Format,
+                Route = h.Route,
                 OldElo = h.EloBefore,
                 NewElo = h.EloAfter,
                 TotalDelta = h.Delta,
                 // 与 BuildReportFromHistory 同口径
                 MyTotalMs = h.Won || h.IsVoid ? h.DurationMs : 0L,
                 MyProgress = h.MyProgress,
-                OppProgress = h.OppProgress
+                OppProgress = h.OppProgress,
+                // 云端历史行只有总分, 不冒充有明细
+                HasBreakdown = false
             };
         }
 
@@ -267,16 +279,26 @@ namespace PeakCSR
             }
             if (_lblSubtitle != null)
             {
-                _lblSubtitle.text = CsrLoc.T("post.subtitle", d.InviteCode,
+                string line = CsrLoc.T("post.subtitle", d.InviteCode,
                     MatchNaming.GetAscentShortName(d.Ascent), d.LevelIndex, d.BiomeLabel, d.Seed);
+                string opp = OpponentLabel(d);
+                if (!string.IsNullOrEmpty(opp)) line += "   ·   " + opp;
+                _lblSubtitle.text = line;
             }
             if (_lblElo != null)
             {
                 string deltaText = d.IsVoid ? "±0" : ((d.TotalDelta >= 0 ? "+" : "") + d.TotalDelta);
                 string hex = d.IsVoid ? PcsrColors.VoidTone : (d.TotalDelta >= 0 ? PcsrColors.Positive : PcsrColors.Danger);
-                _lblElo.text = d.OldElo + " → " + d.NewElo + "  " + PcsrColors.WrapNum(hex, deltaText)
+                string line = d.OldElo + " → " + d.NewElo + "  " + PcsrColors.WrapNum(hex, deltaText)
                     + "   " + CsrLoc.T("report.used_time", CsrFormat.FormatClockMs(d.MyTotalMs))
                     + "   " + CsrLoc.T("report.progress", Mathf.RoundToInt(d.MyProgress * 100f), Mathf.RoundToInt(d.OppProgress * 100f));
+                // 正式战报会带模式倍率与对手分, 回看也补上
+                if (!d.IsVoid && d.IsRatedMatch)
+                {
+                    line += "   " + CsrLoc.T("report.rated_extra",
+                        d.ModeMultiplier.ToString("F2"), d.OpponentElo);
+                }
+                _lblElo.text = line;
             }
             if (_lblDetail != null)
             {
@@ -284,17 +306,62 @@ namespace PeakCSR
             }
             if (_lblSource != null)
             {
-                _lblSource.text = CsrLoc.T("report.source." + (source ?? "history"));
+                // 结算时刻放在信息行
+                string line = CsrLoc.T("report.source." + (source ?? "history"));
+                string when = SettledAtText(d);
+                if (!string.IsNullOrEmpty(when)) line += "   |   " + when;
+                _lblSource.text = line;
             }
 
             ApplyEloBars(d);
             FillSplits(d);
         }
 
+        // 对手展示: 优先战报里的真实名, 缺失或仍是占位串时退回历史行
+        private string OpponentLabel(CsrPostMatchData d)
+        {
+            string name = d != null ? d.OpponentName : null;
+            if (string.IsNullOrEmpty(name) || name == "Opponent" || name == "Player")
+            {
+                name = _entry != null ? _entry.OpponentName : "";
+            }
+            if (string.IsNullOrEmpty(name)) name = CsrLoc.T("report.opponent_unknown");
+            return CsrLoc.T("report.opponent", name);
+        }
+
+        // 结算时刻: 精确到秒, 与本机时区一致
+        private string SettledAtText(CsrPostMatchData d)
+        {
+            long ms = _entry != null ? _entry.SettledAtMs : 0L;
+            if (ms <= 0 && d != null) ms = d.CreatedAtMs;
+            if (ms <= 0) return "";
+            try
+            {
+                DateTimeOffset t = DateTimeOffset.FromUnixTimeMilliseconds(ms).ToLocalTime();
+                return CsrLoc.T("report.settled_at", t.ToString("yyyy-MM-dd HH:mm:ss"));
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         // 明细行: 作废局只报结论; 有本地明细就完整列出三项修正
         private static string BuildDetailLine(CsrPostMatchData d)
         {
-            if (d.IsVoid) return "";
+            if (d.IsVoid)
+            {
+                // 与正式战报的作废版式对齐: 说明"双方不加减分", 而不是留一行空白
+                return CsrLoc.T("post.elo.void_detail", d.OldElo,
+                    Mathf.RoundToInt(d.MyProgress * 100f),
+                    Mathf.RoundToInt(d.OppProgress * 100f));
+            }
+            // 云端历史行没有明细: 如实说"只有总分", 不能伪造 +0/+0
+            if (!d.HasBreakdown)
+            {
+                return CsrLoc.T("report.detail.total_only",
+                    (d.TotalDelta >= 0 ? "+" : "") + d.TotalDelta, d.NewElo);
+            }
             string baseSign = d.BaseDelta >= 0 ? "+" : "";
             string bonusSign = d.ProgressBonus >= 0 ? "+" : "";
             string floorText = d.IWon

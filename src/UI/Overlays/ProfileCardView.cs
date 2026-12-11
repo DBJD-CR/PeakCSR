@@ -40,12 +40,23 @@ namespace PeakCSR
         // ---- 最佳时间页 ----
         private TextMeshProUGUI _lblAllPeakPb;
         private TextMeshProUGUI _lblAllPeakAt;
+        private TextMeshProUGUI _lblAllPeakAvg;
         private TextMeshProUGUI _lblBpt;
         private TextMeshProUGUI _lblBptRoute;
         private TextMeshProUGUI _lblAscent7;
         private TextMeshProUGUI _lblAscent7At;
         private TextMeshProUGUI _lblAscent8;
         private TextMeshProUGUI _lblAscent8At;
+        // 卡片标题随"最佳 / 平均"视图切换, 构建期缓存引用, 不做每帧 Find
+        private TextMeshProUGUI _lblModesHeader;
+        private TextMeshProUGUI _lblAllPeakCaption;
+        private TextMeshProUGUI _lblBptCaption;
+        private TextMeshProUGUI _lblAscent7Caption;
+        private TextMeshProUGUI _lblAscent8Caption;
+        private Button _btnModeBest;
+        private Button _btnModeAvg;
+        // false = 最佳时间, true = 平均时间 (表头与数据行同时切换)
+        private bool _showAverages;
         private TextMeshProUGUI _lblPbTableHeader;
         private TextMeshProUGUI _lblPbSource;
         // 固定行渲染: 行数与 TrackableBiomes 一样多即可
@@ -65,17 +76,24 @@ namespace PeakCSR
         private PcsrDropdown _profileCountryDropdown;
         private TextMeshProUGUI _profilePrefHint;
 
+        // PB 来源状态, 按 steamId 分开记
+        private enum PbSourceState { Loading = 0, Ok = 1, Failed = 2 }
+        private readonly System.Collections.Generic.Dictionary<string, PbSourceState> _pbSourceStates
+            = new System.Collections.Generic.Dictionary<string, PbSourceState>(StringComparer.Ordinal);
+
         private void Awake()
         {
             _instance = this;
             CsrLoc.OnLanguageChanged += OnLanguageChanged;
             EventBus.OnPbsUpdated += OnPbsUpdated;
+            EventBus.OnPbsFetchCompleted += OnPbsFetchCompleted;
         }
 
         private void OnDestroy()
         {
             CsrLoc.OnLanguageChanged -= OnLanguageChanged;
             EventBus.OnPbsUpdated -= OnPbsUpdated;
+            EventBus.OnPbsFetchCompleted -= OnPbsFetchCompleted;
         }
 
         // 云端 PB 异步到位: 只有当前档案正好是这个人且正停在"最佳时间"页才重绘
@@ -85,6 +103,18 @@ namespace PeakCSR
             if (!string.Equals(steamId, _profileSteamId, StringComparison.Ordinal)) return;
             if (_tab != Tab.Bests) return;
             RefreshBests();
+        }
+
+        // 拉取结束 (成功/失败都给): 切状态并重绘来源小字
+        // 状态按 steamId 落档, 即使结果在"看别人"期间到达也不会丢
+        private void OnPbsFetchCompleted(string steamId, bool ok)
+        {
+            if (string.IsNullOrEmpty(steamId)) return;
+            _pbSourceStates[steamId] = ok ? PbSourceState.Ok : PbSourceState.Failed;
+            if (!_profileOpen || _profileRoot == null) return;
+            if (!string.Equals(steamId, _profileSteamId, StringComparison.Ordinal)) return;
+            // 来源行只存在于"最佳时间"页, 停在其他页等切页时自然生效
+            if (_tab == Tab.Bests) RefreshBests();
         }
 
         public bool IsOpen { get { return _profileOpen; } }
@@ -141,12 +171,21 @@ namespace PeakCSR
             if (_profileRoot == null) BuildProfileUi();
             if (_profileRoot == null) return;
 
+            bool wasOpen = _profileOpen;
             _profileRoot.gameObject.SetActive(true);
             _profileRoot.SetAsLastSibling();
             _profileOpen = true;
+            PcsrSfxUi.Opened(wasOpen);
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
 
+            _showAverages = false;
+            // 同一玩家重复打开时保留已有结果, 只有首次或上次失败的才重新进入加载态
+            PbSourceState prev;
+            if (!_pbSourceStates.TryGetValue(entry.SteamId, out prev) || prev == PbSourceState.Failed)
+            {
+                _pbSourceStates[entry.SteamId] = PbSourceState.Loading;
+            }
             RenderProfile(entry.SteamId, CloudProfile.FromEntry(entry));
             RefreshBests();
             SetTab(Tab.Overview);
@@ -274,23 +313,38 @@ namespace PeakCSR
             PersonalBestSnapshot pb = svc.SnapshotFor(_profileSteamId);
             if (_lblPbSource != null)
             {
-                _lblPbSource.text = CsrLoc.T("profile.pb.source");
+                _lblPbSource.text = RenderPbSource(pb);
             }
 
+            // 标题/表头/按钮状态先刷: 即使后面算数值时抛异常, 玩家也能看到"视图确实切了"
+            RefreshCaptionTexts();
+            RefreshModesHeader();
+
+            // 主数值两个视图共用同一个位置, 只换数字来源与副行内容
             long allPeak = pb.AllPeakMs;
+            long allPeakAvg = pb.AvgAllPeakMs;
             if (_lblAllPeakPb != null)
             {
-                // 全山 PB 是档案主展示字段, 用金色与加粗强调;
-                // 但数字本体走 WrapNum (只上色不加粗), 避免数字笔画粘连
-                _lblAllPeakPb.text = allPeak > 0
-                    ? PcsrColors.WrapNum(PcsrColors.GoldNum, CsrFormat.FormatClockMs(allPeak))
+                // 全山是档案主展示字段, 用金色强调; 数字走 WrapNum 避免笔画粘连
+                long headline = _showAverages ? allPeakAvg : allPeak;
+                _lblAllPeakPb.text = headline > 0
+                    ? PcsrColors.WrapNum(PcsrColors.GoldNum, CsrFormat.FormatClockMs(headline))
                     : CsrLoc.T("profile.pb.unset");
             }
             if (_lblAllPeakAt != null)
             {
                 _lblAllPeakAt.text = FormatAchievedAt(allPeak, pb.AllPeakAtMs);
+                UiKit.SetActive(_lblAllPeakAt, !_showAverages);
+            }
+            if (_lblAllPeakAvg != null)
+            {
+                // 右侧副行只在平均视图出现 (样本数)。
+                // 最佳视图必须整条隐藏, 否则会与左侧达成时间显示成同一行重复内容
+                _lblAllPeakAvg.text = FormatSamples(pb.AllPeakSamples, true);
+                UiKit.SetActive(_lblAllPeakAvg, _showAverages);
             }
 
+            // 最佳可能时间 (BPT) 不跟随视图切换
             long bpt = pb.BestPossibleMs;
             if (_lblBpt != null)
             {
@@ -314,15 +368,146 @@ namespace PeakCSR
                 }
             }
 
+            // 天阶卡: 数值与附加行各只有一个位置, 按视图切换内容
             long ascent7 = pb.AscentMs(7);
             long ascent8 = pb.AscentMs(8);
-            if (_lblAscent7 != null) _lblAscent7.text = FormatPb(ascent7);
-            if (_lblAscent8 != null) _lblAscent8.text = FormatPb(ascent8);
-            if (_lblAscent7At != null) _lblAscent7At.text = FormatAchievedAt(ascent7, pb.AscentAtMs(7));
-            if (_lblAscent8At != null) _lblAscent8At.text = FormatAchievedAt(ascent8, pb.AscentAtMs(8));
+            long ascent7Avg = pb.AvgAscentMs(7);
+            long ascent8Avg = pb.AvgAscentMs(8);
+            if (_lblAscent7 != null) _lblAscent7.text = FormatPb(_showAverages ? ascent7Avg : ascent7);
+            if (_lblAscent8 != null) _lblAscent8.text = FormatPb(_showAverages ? ascent8Avg : ascent8);
+            // 平均视图小字说明"完成次数", 最佳视图说明"达成于..."
+            if (_lblAscent7At != null) _lblAscent7At.text = _showAverages
+                ? FormatRuns(pb.AscentSamples(7))
+                : FormatAchievedAt(ascent7, pb.AscentAtMs(7));
+            if (_lblAscent8At != null) _lblAscent8At.text = _showAverages
+                ? FormatRuns(pb.AscentSamples(8))
+                : FormatAchievedAt(ascent8, pb.AscentAtMs(8));
 
-            // 赛段表: 可采集群系逐个一行 (顶峰不单独成段)
+            // 赛段表数据行
             FillPbRows();
+        }
+
+        // 来源小字: 拉取中/失败/云端无记录/已同步
+        private string RenderPbSource(PersonalBestSnapshot pb)
+        {
+            // 本人档案的数据在本地台账, 永远可用
+            if (_profileIsSelf) return CsrLoc.T("profile.pb.source");
+            PbSourceState state;
+            if (!_pbSourceStates.TryGetValue(_profileSteamId, out state)) state = PbSourceState.Loading;
+            if (state == PbSourceState.Loading) return CsrLoc.T("profile.pb.source.loading");
+            if (state == PbSourceState.Failed) return CsrLoc.T("profile.pb.source.failed");
+            if (pb == null || pb.Count <= 0) return CsrLoc.T("profile.pb.source.empty");
+            return CsrLoc.T("profile.pb.source");
+        }
+
+        // 卡片标题与主卡副行一起跟随视图切换, 避免"数字变了标题没变"
+        private void RefreshCaptionTexts()
+        {
+            // 平均视图下每张卡标题带具体对象
+            if (_lblAllPeakCaption != null)
+            {
+                _lblAllPeakCaption.text = CsrLoc.T(_showAverages ? "profile.avg.allpeak" : "profile.pb.allpeak");
+            }
+            // BPT 卡片标题不随视图变, 与数值语义保持一致
+            if (_lblBptCaption != null)
+            {
+                _lblBptCaption.text = CsrLoc.T("profile.pb.bpt");
+            }
+            if (_lblAscent7Caption != null)
+            {
+                _lblAscent7Caption.text = CsrLoc.T(_showAverages ? "profile.avg.ascent7" : "profile.pb.ascent7");
+            }
+            if (_lblAscent8Caption != null)
+            {
+                _lblAscent8Caption.text = CsrLoc.T(_showAverages ? "profile.avg.ascent8" : "profile.pb.ascent8");
+            }
+        }
+
+        // 表头与两个切换按钮的状态
+        private void RefreshModesHeader()
+        {
+            if (_lblModesHeader != null)
+            {
+                _lblModesHeader.text = _showAverages
+                    ? BuildTableHeader(CsrLoc.T("profile.avg.time"), CsrLoc.T("profile.pb.col_segment_avg"),
+                        CsrLoc.T("profile.avg.runs_col"), CsrLoc.T("profile.avg.runs_col"))
+                    : BuildTableHeader(CsrLoc.T("profile.pb.col_sprint"), CsrLoc.T("profile.pb.col_segment"),
+                        CsrLoc.T("profile.pb.col_at"), CsrLoc.T("profile.pb.col_at"));
+            }
+            // 按钮文案不挂 binder, 切语言时要自己重写
+            SetPillText(_btnModeBest, CsrLoc.T("profile.pb.mode.best"));
+            SetPillText(_btnModeAvg, CsrLoc.T("profile.pb.mode.avg"));
+            ApplyModeButtonStyle(_btnModeBest, !_showAverages);
+            ApplyModeButtonStyle(_btnModeAvg, _showAverages);
+        }
+
+        private static void SetPillText(Button pill, string text)
+        {
+            if (pill == null) return;
+            TextMeshProUGUI label = pill.GetComponentInChildren<TextMeshProUGUI>(true);
+            if (label != null) label.text = text;
+        }
+
+        // 4 个次级列名同一批传入: 最佳视图是两次"达成时间", 平均视图是两次"完赛次数"
+        private string BuildTableHeader(string sprintCol, string segmentCol, string sprintAtCol, string segmentAtCol)
+        {
+            return CsrLoc.T("profile.pb.table_header")
+                + PbColumn(PbColSprint, sprintCol)
+                + PbColumn(PbColSprintAt, sprintAtCol)
+                + PbColumn(PbColSegment, segmentCol)
+                + PbColumn(PbColSegmentAt, segmentAtCol);
+        }
+
+        // hex 串转 Color (PcsrColors 只提供 rich text 用的 hex 常量)
+        private static Color HexColor(string hex)
+        {
+            Color c;
+            return ColorUtility.TryParseHtmlString("#" + hex, out c) ? c : Color.white;
+        }
+
+        // 切换按钮: 选中 = 蓝底白字, 未选中 = 灰底白字
+        private static void ApplyModeButtonStyle(Button pill, bool selected)
+        {
+            if (pill == null) return;
+            // CreatePill 的底图不一定就在按钮本体上, targetGraphic 才是真正被染色的那张
+            Image img = pill.targetGraphic as Image;
+            if (img == null) img = pill.GetComponent<Image>();
+            if (img != null)
+            {
+                // 默认的 ColorTint 会在鼠标状态切换时覆盖手动设色, 关掉才能稳定显示选中态
+                pill.transition = Selectable.Transition.None;
+                // 未选中用 PillIdle 灰 (与设置页开关按钮同色), 浅底上仍然清晰
+                img.color = selected ? HexColor(PcsrColors.AccentBlue) : PeakWindowStyle.PillIdle;
+            }
+            TextMeshProUGUI label = pill.GetComponentInChildren<TextMeshProUGUI>(true);
+            if (label != null)
+            {
+                label.color = selected ? Color.white : new Color(0.97f, 0.98f, 1f, 1f);
+                label.fontStyle = selected ? FontStyles.Bold : FontStyles.Normal;
+            }
+        }
+
+        // 切视图不能"状态相同就提前返回"
+        //
+        // 顺序很重要: 表头 / 卡片标题 / 按钮态这些"无论数据如何都必须变"的部分
+        // 先无条件刷掉, 再尝试刷数值。这样即使取数或渲染抛异常, 玩家也能看到视图确实切了。
+        private void SetShowAverages(bool show)
+        {
+            _showAverages = show;
+
+            // 三个关键引用同时为空, 说明档案页 UI 已被重建/销毁
+            if (_lblModesHeader == null && _btnModeBest == null && _btnModeAvg == null) return;
+
+            RefreshCaptionTexts();
+            RefreshModesHeader();
+            try
+            {
+                RefreshBests();
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] PB 视图刷新失败 (" + (show ? "avg" : "best") + "): " + ex.Message);
+            }
         }
 
         // 逐行填充全部可采集群系 (固定行, 无滚动/无虚拟起点)
@@ -354,13 +539,26 @@ namespace PeakCSR
 
                 long sprintMs = pb.SprintMs(biome);
                 long segmentMs = pb.SegmentMs(biome);
+                int sprintSamples = pb.SprintSamples(biome);
+                int segmentSamples = pb.SegmentSamples(biome);
 
-                // 多列定宽排布: 群系 | 冲刺PB | 达成时间 | 赛段PB | 达成时间
-                label.text = PcsrColors.Wrap(PcsrColors.AccentBlue, biomeName)
-                    + PbColumn(PbColSprint, FormatPb(sprintMs))
-                    + PbColumn(PbColSprintAt, FormatAtCell(sprintMs, pb.SprintAtMs(biome)))
-                    + PbColumn(PbColSegment, FormatPb(segmentMs))
-                    + PbColumn(PbColSegmentAt, FormatAtCell(segmentMs, pb.SegmentAtMs(biome)));
+                // 列布局两视图共用: 群系 | 冲刺值 | 次列 | 赛段值 | 次列
+                // 第二/五列在最佳视图显示达成时间, 在平均视图显示样本数
+                label.text = PcsrColors.Wrap(PcsrColors.AccentBlue, biomeName);
+                if (_showAverages)
+                {
+                    label.text += PbColumn(PbColSprint, FormatAverage(pb.AvgSprintMs(biome), sprintSamples))
+                        + PbColumn(PbColSprintAt, FormatSamples(sprintSamples))
+                        + PbColumn(PbColSegment, FormatAverage(pb.AvgSegmentMs(biome), segmentSamples))
+                        + PbColumn(PbColSegmentAt, FormatSamples(segmentSamples));
+                }
+                else
+                {
+                    label.text += PbColumn(PbColSprint, FormatPb(sprintMs))
+                        + PbColumn(PbColSprintAt, FormatAtCell(sprintMs, pb.SprintAtMs(biome)))
+                        + PbColumn(PbColSegment, FormatPb(segmentMs))
+                        + PbColumn(PbColSegmentAt, FormatAtCell(segmentMs, pb.SegmentAtMs(biome)));
+                }
             }
         }
 
@@ -368,6 +566,30 @@ namespace PeakCSR
         {
             return ms > 0 ? PcsrColors.WrapNum(PcsrColors.Positive, CsrFormat.FormatClockMs(ms))
                           : PcsrColors.Wrap(PcsrColors.Muted, "--:--.---");
+        }
+
+        // 平均完赛时间: 整局类只看胜局完赛, 所以样本就是完赛次数
+        // 没有样本时与"未达成"同样处理, 语义由位置表达, 不单独加标题
+        private static string FormatAverage(long avgMs, int samples)
+        {
+            if (avgMs <= 0 || samples <= 0) return PcsrColors.Wrap(PcsrColors.Muted, "--:--.---");
+            return PcsrColors.WrapNum(PcsrColors.Positive, CsrFormat.FormatClockMs(avgMs));
+        }
+
+        // 平均视图里"次列"显示样本数, 与最佳视图的达成时间同列同宽
+        // withSuffix: 卡片主数值旁需要说明这是完赛次数, 表格列里只写数字
+        private static string FormatSamples(int samples, bool withSuffix = false)
+        {
+            if (samples <= 0) return PcsrColors.Wrap(PcsrColors.Muted, CsrLoc.T("profile.pb.at_unset"));
+            string text = withSuffix ? CsrLoc.T("profile.avg.samples", samples) : samples.ToString();
+            return PcsrColors.Wrap(PcsrColors.Muted, text);
+        }
+
+        // 天阶卡 / 主卡在平均视图下的小字: "完成次数 N"
+        private static string FormatRuns(int samples)
+        {
+            if (samples <= 0) return PcsrColors.Wrap(PcsrColors.Muted, CsrLoc.T("profile.pb.at_unset"));
+            return PcsrColors.Wrap(PcsrColors.Muted, CsrLoc.T("profile.avg.runs", samples));
         }
 
         // 达成时间单元格: 没有成绩就没有时间; 有成绩但云端老数据缺时间时用 -- 占位
@@ -588,16 +810,19 @@ namespace PeakCSR
             GameObject page = NewPage(body, "PageBests", titleH);
             RectTransform pt = (RectTransform)page.transform;
 
-            // 主展示字段: 标准全山 PB — 标签与时间同一行, 超大字号的视觉重心
+            // 主展示字段: 全山标准 PB — 标签与时间同一行, 超大字号的视觉重心
             RectTransform mainBox = PeakWindowStyle.CreateBox((RectTransform)pt, "AllPeakBox",
                 "", 26f, 8f, inner, 114f);
-            UiKit.CreateText(mainBox, "AllPeakLabel", CsrLoc.T("profile.pb.allpeak"), 24f,
-                PeakWindowStyle.Heading, 24f, 22f, 300f, 56f);
-            LocalizedTextBinder.Bind(mainBox.transform.Find("AllPeakLabel").GetComponent<TMP_Text>(), "profile.pb.allpeak");
-            // 达成时间放在标签下方, 不与超大号时间抢同一行
-            _lblAllPeakAt = UiKit.CreateTextRight(mainBox, "AllPeakAt", "", 13f,
+            _lblAllPeakCaption = UiKit.CreateText(mainBox, "AllPeakLabel", CsrLoc.T("profile.pb.allpeak"), 32f,
+                PeakWindowStyle.Heading, 24f, 18f, 320f, 60f);
+            // 标题随视图在 "全山标准 PB / 平均完赛时间" 之间切换, 不能挂 binder
+            // 达成时间靠左, 平均完赛时间靠右, 同一行不抢超大号时间的位置
+            _lblAllPeakAt = UiKit.CreateText(mainBox, "AllPeakAt", "", 13f,
+                PeakWindowStyle.TextMuted, 24f, 90f, (inner - 48f) * 0.55f, 20f);
+            _lblAllPeakAt.alignment = TextAlignmentOptions.Left;
+            _lblAllPeakAvg = UiKit.CreateTextRight(mainBox, "AllPeakAvg", "", 14f,
                 PeakWindowStyle.TextMuted, 24f, 90f, inner - 48f, 20f);
-            _lblAllPeakAt.alignment = TextAlignmentOptions.Right;
+            _lblAllPeakAvg.alignment = TextAlignmentOptions.Right;
             _lblAllPeakPb = UiKit.CreateTextRight(mainBox, "AllPeakVal", "", 54f,
                 PeakWindowStyle.TextPrimary, 24f, 14f, inner - 48f, 72f);
             _lblAllPeakPb.alignment = TextAlignmentOptions.Right;
@@ -606,34 +831,50 @@ namespace PeakCSR
             float cardW = (inner - 24f) / 3f;
             TextMeshProUGUI asc7Hint;
             TextMeshProUGUI asc8Hint;
-            _lblBpt = BuildStatCard(pt, "BptBox", "profile.pb.bpt", 26f, 134f, cardW, out _lblBptRoute);
-            _lblAscent7 = BuildStatCard(pt, "Asc7Box", "profile.pb.ascent7", 26f + cardW + 12f, 134f, cardW, out asc7Hint);
-            _lblAscent8 = BuildStatCard(pt, "Asc8Box", "profile.pb.ascent8", 26f + (cardW + 12f) * 2f, 134f, cardW, out asc8Hint);
+            _lblBpt = BuildStatCard(pt, "BptBox", "profile.pb.bpt", 26f, 134f, cardW,
+                out _lblBptRoute, out _lblBptCaption);
+            _lblAscent7 = BuildStatCard(pt, "Asc7Box", "profile.pb.ascent7", 26f + cardW + 12f, 134f, cardW,
+                out asc7Hint, out _lblAscent7Caption);
+            _lblAscent8 = BuildStatCard(pt, "Asc8Box", "profile.pb.ascent8", 26f + (cardW + 12f) * 2f, 134f, cardW,
+                out asc8Hint, out _lblAscent8Caption);
             // 天阶卡不需要说明行, 直接隐掉, 把位置让给达成时间
             UiKit.SetActive(asc7Hint, false);
             UiKit.SetActive(asc8Hint, false);
             // 天阶卡同样补达成时间 (小字放在数值下方)
-            _lblAscent7At = BuildStatCardAt(pt, "Asc7Box", cardW);
-            _lblAscent8At = BuildStatCardAt(pt, "Asc8Box", cardW);
+            _lblAscent7At = BuildStatCardAt(pt, "Asc7Box", cardW, "Asc7At", PeakWindowStyle.TextMuted);
+            _lblAscent8At = BuildStatCardAt(pt, "Asc8Box", cardW, "Asc8At", PeakWindowStyle.TextMuted);
 
             // BPT 说明行是"最优路线: 海岸 + 森蕈 + 雪山 + 火山 → ..."这种长文本,
             // 单行且限宽必然溢出。这里放开换行并给出两行高度, 卡片也相应加高
             ConfigureBptRouteHint(_lblBptRoute, cardW);
             float tableTop = 134f + StatCardHeight + 8f;
 
-            // 赛段表: 表头与数据行共用 PbColumn 的列坐标, 保证严格对齐
-            string header = CsrLoc.T("profile.pb.table_header")
-                + PbColumn(PbColSprint, CsrLoc.T("profile.pb.col_sprint"))
-                + PbColumn(PbColSprintAt, CsrLoc.T("profile.pb.col_at"))
-                + PbColumn(PbColSegment, CsrLoc.T("profile.pb.col_segment"))
-                + PbColumn(PbColSegmentAt, CsrLoc.T("profile.pb.col_at"));
-            // 表头字号与数据行一致
-            _lblPbTableHeader = UiKit.CreateText(pt, "PbTableHeader", header,
+            // 视图切换贴在表头行右缘
+            const float modeBtnW = 72f;
+            const float modeBtnGap = 6f;
+            float modeRight = 26f + inner;
+            float modeY = tableTop + 3f;
+
+            // 赛段表表头: 文字由 RefreshModesHeader 按当前视图写入
+            _lblPbTableHeader = UiKit.CreateText(pt, "PbTableHeader",
+                BuildTableHeader(CsrLoc.T("profile.pb.col_sprint"), CsrLoc.T("profile.pb.col_segment"),
+                    CsrLoc.T("profile.pb.col_at"), CsrLoc.T("profile.pb.col_at")),
                 17f, PeakWindowStyle.Heading, 26f, tableTop, inner, 30f);
             _lblPbTableHeader.textWrappingMode = TextWrappingModes.NoWrap;
+            _lblPbTableHeader.overflowMode = TextOverflowModes.Overflow;
+            _lblModesHeader = _lblPbTableHeader;
+
+            // 最佳在左 / 平均在右, 紧贴表头行右侧
+            _btnModeBest = PeakWindowStyle.CreatePill((RectTransform)pt, "PbModeBest",
+                CsrLoc.T("profile.pb.mode.best"), modeRight - modeBtnW * 2f - modeBtnGap, modeY, modeBtnW, 26f, 14f);
+            _btnModeBest.onClick.AddListener(new UnityAction(() => SetShowAverages(false)));
+            _btnModeAvg = PeakWindowStyle.CreatePill((RectTransform)pt, "PbModeAvg",
+                CsrLoc.T("profile.pb.mode.avg"), modeRight - modeBtnW, modeY, modeBtnW, 26f, 14f);
+            _btnModeAvg.onClick.AddListener(new UnityAction(() => SetShowAverages(true)));
+
             // 来源提示固定在表格区右下角落
             _lblPbSource = UiKit.CreateTextRight(pt, "PbSource", CsrLoc.T("profile.pb.source"),
-                13f, PeakWindowStyle.TextMuted, 26f + (inner - 240f), 640f, 240f, 20f);
+                13f, PeakWindowStyle.TextMuted, 26f + (inner - 240f), 644f, 240f, 20f);
             PeakWindowStyle.CreateSeparator(pt, "PbTableSep", 26f, tableTop + 36f, inner);
 
             // 赛段 PB 用固定行渲染, 不走虚拟滚动池
@@ -659,24 +900,32 @@ namespace PeakCSR
         // 统计小卡: 返回数值控件, 可选说明行
         private const float StatCardHeight = 116f;
 
+        // 文字统一由 RefreshCaptionTexts 按视图写入。
         private static TextMeshProUGUI BuildStatCard(RectTransform parent, string name, string locKey,
-            float x, float y, float w, out TextMeshProUGUI hint)
+            float x, float y, float w, out TextMeshProUGUI hint, out TextMeshProUGUI caption)
         {
             RectTransform box = PeakWindowStyle.CreateBox(parent, name, CsrLoc.T(locKey), x, y, w, StatCardHeight);
-            LocalizedTextBinder.BindBoxHeading(box, locKey);
+            caption = FindBoxHeading(box);
             TextMeshProUGUI val = UiKit.CreateText(box, name + "Val", "", 26f, PeakWindowStyle.TextPrimary, 20f, 44f, w - 40f, 34f);
             hint = UiKit.CreateText(box, name + "Hint", "", 13f, PeakWindowStyle.TextMuted, 20f, 74f, w - 40f, 34f, wrap: true);
             return val;
         }
 
-        // 天阶卡的达成时间行
-        private static TextMeshProUGUI BuildStatCardAt(RectTransform parent, string boxName, float cardW)
+        // 统计小卡的标题 (CreateBox 生成的第一个文本子节点)
+        private static TextMeshProUGUI FindBoxHeading(Transform box)
+        {
+            if (box == null || box.childCount == 0) return null;
+            return box.GetChild(0).GetComponent<TextMeshProUGUI>();
+        }
+
+        // 天阶卡的附加小字行 (达成时间 / 样本数共用)
+        private static TextMeshProUGUI BuildStatCardAt(RectTransform parent, string boxName, float cardW,
+            string labelName, Color color)
         {
             Transform found = parent.Find(boxName);
             RectTransform box = found as RectTransform;
             if (box == null) return null;
-            return UiKit.CreateText(box, boxName + "At", "", 13f,
-                PeakWindowStyle.TextMuted, 20f, 74f, cardW - 40f, 18f);
+            return UiKit.CreateText(box, labelName, "", 13f, color, 20f, 74f, cardW - 40f, 18f);
         }
 
         // BPT 路线说明: 允许换行并压到 12px, 两行内可容纳完整路线描述
@@ -821,6 +1070,7 @@ namespace PeakCSR
             _profileOpen = true;
             _profileIsSelf = true;
             _profileSteamId = mySteamId;
+            _showAverages = false;
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
             SetTab(Tab.Overview);
@@ -853,6 +1103,9 @@ namespace PeakCSR
 
         private void ShowSelfEditors(bool enabled)
         {
+            // 偏好 Tab 只对自己的档案可见
+            if (_tabPrefs != null) _tabPrefs.gameObject.SetActive(enabled);
+            if (!enabled && _tab == Tab.Prefs) SetTab(Tab.Overview);
             UiKit.SetActive(_profileNickLabel, enabled);
             UiKit.SetActive(_profileNickInput, enabled);
             UiKit.SetActive(_profileNickSave, enabled);
@@ -949,12 +1202,14 @@ namespace PeakCSR
             if (_profileBiomeDropdown != null) _profileBiomeDropdown.Close();
             if (_profileDislikedDropdown != null) _profileDislikedDropdown.Close();
             if (_profileCountryDropdown != null) _profileCountryDropdown.Close();
+            bool wasOpen = _profileOpen;
             if (_profileRoot != null) _profileRoot.gameObject.SetActive(false);
             // 别人的 PB 只是展示用, 关窗就释放, 避免内存长期累积
             PersonalBestService pb = PersonalBestService.Instance;
             if (pb != null && !_profileIsSelf) pb.ForgetRemote(_profileSteamId);
             _profileOpen = false;
             _profileSteamId = "";
+            PcsrSfxUi.Closed(wasOpen);
         }
     }
 }

@@ -7,7 +7,23 @@
     <Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <!-- CI / 无游戏环境下跳过对游戏与前置模组 DLL 的引用, 只跑目标求值与版本生成 -->
+    <!-- 用法: dotnet msbuild PeakCSR.csproj -t:GeneratePluginVersion -p:PcsrSkipGameRefs=true -->
+    <PcsrSkipGameRefs Condition="'$(PcsrSkipGameRefs)' == ''">false</PcsrSkipGameRefs>
   </PropertyGroup>
+
+  <!-- 开发构建: 追加 PCSR_DEV, 打开仅开发者使用的诊断能力 (实时日志窗口) -->
+  <!-- 必须是追加而非覆盖, 否则会抹掉 SDK 默认的 TRACE/RELEASE 等常量 -->
+  <!-- 用法: build.ps1 -Dev; 上传 Thunderstore 的包禁止带此开关 -->
+  <PropertyGroup Condition="'$(PcsrDevBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);PCSR_DEV</DefineConstants>
+  </PropertyGroup>
+
+  <!-- 实时日志窗口整个文件只在开发构建参与编译 -->
+  <!-- 不用 #if 是因为文件内含行首 # 的 PowerShell 注释, 禁用区内会被当成预处理指令报错 -->
+  <ItemGroup Condition="'$(PcsrDevBuild)' != 'true'">
+    <Compile Remove="src\UI\Diagnostics\LogTailWindow.cs" />
+  </ItemGroup>
 
   <!-- 路径优先级 (与 build.ps1 完全一致): 环境变量 > local.props > 内置默认 -->
   <!-- 环境变量值先存一份, local.props 导入后再拉回来, 保证环境变量始终优先 -->
@@ -40,11 +56,27 @@
 
   <ItemGroup>
     <EmbeddedResource Include="shared\rating-rules.json" LogicalName="PeakCSR.rating-rules.json" />
+    <!-- 原版道具基线: 嵌入 DLL 作为磁盘文件的兜底 -->
+    <EmbeddedResource Include="shared\vanilla-items.json" LogicalName="PeakCSR.vanilla-items.json" />
+    <!-- 开赛冷知识词库: LogicalName 必须与 VanillaTipCatalog.ResourceName 一致 -->
+    <EmbeddedResource Include="assets\tips\vanilla-tips.txt" LogicalName="PeakCSR.vanilla-tips.txt" />
     <!-- 国旗位图: 不写 LogicalName, 交给 SDK 默认命名 -->
     <EmbeddedResource Include="assets\flags\*.png" />
+    <!-- 手册内赞助/社区二维码: 显式 LogicalName, 由 QrSprites 按常量读取 -->
+    <EmbeddedResource Include="assets\sponsor\wechat-pay.png" LogicalName="PeakCSR.qr.wechat-pay" />
+    <EmbeddedResource Include="assets\community\qq-group.jpg" LogicalName="PeakCSR.qr.qq-group" />
   </ItemGroup>
 
+  <!-- 音效源文件: 不嵌入 DLL, 由 build.ps1 复制到 BepInEx/plugins/<包名>/audio/,
+       这样换音效不必重新编译。这里只登记给 IDE 显示 -->
   <ItemGroup>
+    <None Include="assets\sfx\*.ogg" CopyToOutputDirectory="Never" />
+    <None Include="assets\sfx\*.mp3" CopyToOutputDirectory="Never" />
+    <None Include="assets\sfx\*.wav" CopyToOutputDirectory="Never" />
+  </ItemGroup>
+
+  <!-- 游戏与本仓库前置模组的 DLL 不入库: CI 上没有它们, 用 PcsrSkipGameRefs 整体跳过 -->
+  <ItemGroup Condition="'$(PcsrSkipGameRefs)' != 'true'">
     <Reference Include="BepInEx">
       <HintPath>$(BepInExCoreDir)\BepInEx.dll</HintPath>
       <Private>false</Private>
@@ -84,6 +116,21 @@
     <!-- Texture2D.LoadImage (ImageConversion) 用于解码嵌入的国旗 PNG -->
     <Reference Include="UnityEngine.ImageConversionModule">
       <HintPath>$(GameManagedDir)\UnityEngine.ImageConversionModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <!-- AudioClip / AudioSource / AudioMixerGroup: 音效门面 PcsrSfx 依赖 -->
+    <Reference Include="UnityEngine.AudioModule">
+      <HintPath>$(GameManagedDir)\UnityEngine.AudioModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <!-- ParticleSystem: 观战风暴视觉补丁要按观战焦点启停雨雪粒子 -->
+    <Reference Include="UnityEngine.ParticleSystemModule">
+      <HintPath>$(GameManagedDir)\UnityEngine.ParticleSystemModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <!-- UnityWebRequestMultimedia.GetAudioClip: OGG/MP3 的唯一公开加载路径 -->
+    <Reference Include="UnityEngine.UnityWebRequestAudioModule">
+      <HintPath>$(GameManagedDir)\UnityEngine.UnityWebRequestAudioModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="UnityEngine.UIModule">
@@ -138,11 +185,16 @@
       <ManifestFile>$(MSBuildProjectDirectory)\manifest.json</ManifestFile>
       <GeneratedFile>$(MSBuildProjectDirectory)\src\Boot\PluginVersion.g.cs</GeneratedFile>
       <GenScript>$(MSBuildProjectDirectory)\tools\gen-version.ps1</GenScript>
+      <!-- Windows 用 powershell.exe, 其它平台 (CI 上的 Linux runner) 用 pwsh -->
+      <PcsrPsExe Condition="'$(PcsrPsExe)' == '' and '$(OS)' == 'Windows_NT'">powershell</PcsrPsExe>
+      <PcsrPsExe Condition="'$(PcsrPsExe)' == '' and '$(OS)' != 'Windows_NT'">pwsh</PcsrPsExe>
+      <!-- -ExecutionPolicy 只在 Windows PowerShell 上有效, pwsh 上会报参数错误 -->
+      <PcsrPsExtraArgs Condition="'$(OS)' == 'Windows_NT'">-ExecutionPolicy Bypass</PcsrPsExtraArgs>
     </PropertyGroup>
     <!-- 用 -File 传脚本, 路径由脚本按 $PSScriptRoot 自行推导:
          直接把仓库绝对路径拼进命令行时, 路径含空格或单引号 (O'Brien) 都会破坏解析 -->
     <Exec Condition="Exists('$(ManifestFile)')"
           WorkingDirectory="$(MSBuildProjectDirectory)\tools"
-          Command="powershell -NoProfile -ExecutionPolicy Bypass -File gen-version.ps1" />
+          Command="$(PcsrPsExe) -NoProfile $(PcsrPsExtraArgs) -File gen-version.ps1" />
   </Target>
 </Project>

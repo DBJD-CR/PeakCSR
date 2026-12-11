@@ -26,6 +26,8 @@ namespace PeakCSR
             [JsonProperty("asc")] public int Ascent;
             [JsonProperty("fmt")] public int Format;
             [JsonProperty("at")] public long AchievedAtMs;
+            [JsonProperty("n")] public int Finishes;
+            [JsonProperty("tm")] public long TotalMs;
         }
 
         private sealed class FileDto
@@ -52,7 +54,13 @@ namespace PeakCSR
                 for (int i = 0; i < dto.Pending.Count; i++)
                 {
                     PersonalBest pb = FromDto(dto.Pending[i]);
-                    if (pb != null) result.Add(pb);
+                    if (pb == null) continue;
+                    // 待上传队列与台账同口径: 脏数据绝不能再被推到云端
+                    if (pb.TimeMs > 0 && !PersonalBestLedger.IsRunTimePlausible(pb.Key, pb.TimeMs))
+                    {
+                        continue;
+                    }
+                    result.Add(pb);
                 }
             }
             catch (Exception ex)
@@ -64,7 +72,8 @@ namespace PeakCSR
 
         private static PersonalBest FromDto(EntryDto e)
         {
-            if (e == null || e.TimeMs <= 0) return null;
+            // 只要最快值或平均用时原料有一项就收下
+            if (e == null || (e.TimeMs <= 0 && e.Finishes <= 0)) return null;
             return new PersonalBest
             {
                 Key = new PbKey((PbCategory)e.Category, e.SubKey),
@@ -73,13 +82,16 @@ namespace PeakCSR
                 Seed = e.Seed,
                 Ascent = e.Ascent,
                 Format = (PcsrRuleFormat)e.Format,
-                AchievedAtMs = e.AchievedAtMs
+                AchievedAtMs = e.AchievedAtMs,
+                Finishes = e.Finishes > 0 ? e.Finishes : 0,
+                TotalMs = e.TotalMs > 0 ? e.TotalMs : 0L
             };
         }
 
         private static EntryDto ToDto(PersonalBest pb)
         {
-            if (pb == null || !pb.IsValid) return null;
+            if (pb == null) return null;
+            if (!pb.IsValid && pb.Finishes <= 0) return null;
             return new EntryDto
             {
                 Category = (int)pb.Key.Category,
@@ -89,39 +101,68 @@ namespace PeakCSR
                 Seed = pb.Seed,
                 Ascent = pb.Ascent,
                 Format = (int)pb.Format,
-                AchievedAtMs = pb.AchievedAtMs
+                AchievedAtMs = pb.AchievedAtMs,
+                Finishes = pb.Finishes,
+                TotalMs = pb.TotalMs
             };
         }
 
-        public void Load(PersonalBestLedger ledger)
+        // 返回被剔除的脏数据条数
+        public int Load(PersonalBestLedger ledger)
         {
-            if (ledger == null) return;
+            if (ledger == null) return 0;
+            int dropped = 0;
             try
             {
                 string path = SavePath;
-                if (!File.Exists(path)) return;
+                if (!File.Exists(path)) return 0;
                 FileDto dto = JsonConvert.DeserializeObject<FileDto>(File.ReadAllText(path));
-                if (dto == null || dto.Entries == null) return;
+                if (dto == null || dto.Entries == null) return 0;
                 if (dto.Version != CurrentVersion)
                 {
                     PcsrLog.LogWarning("[PeakCSR] PB 存档版本为 " + dto.Version + " (期望 "
                         + CurrentVersion + ")，按空台账重建。");
-                    return;
+                    return 0;
                 }
                 for (int i = 0; i < dto.Entries.Count; i++)
                 {
                     PersonalBest pb = FromDto(dto.Entries[i]);
-                    // 存档里可能残留旧缺陷写下的脏值读取时按类别下限挡掉
-                    if (pb != null && PersonalBestLedger.IsPlausible(pb.Key, pb.TimeMs))
-                    {
-                        ledger.Restore(pb);
-                    }
+                    if (pb == null) continue;
+                    // 旧缺陷写下的伪完赛成绩在这里挡掉, 不能让它们进台账
+                    dropped += SanitizeInto(ledger, pb);
                 }
             }
             catch (Exception ex)
             {
                 PcsrLog.LogWarning("[PeakCSR] 读取 PB 存档失败 (按空台账处理): " + ex.Message);
             }
+            return dropped;
+        }
+
+        // 把一条存档记录并入台账, 同时剔除脏数据
+        //
+        // 返回 1 表示这条被判定为脏数据并丢弃, 0 表示正常收下
+        private static int SanitizeInto(PersonalBestLedger ledger, PersonalBest pb)
+        {
+            if (pb == null) return 0;
+
+            if (pb.TimeMs > 0)
+            {
+                if (!PersonalBestLedger.IsRunTimePlausible(pb.Key, pb.TimeMs))
+                {
+                    // 最快值非法: 平均原料也来自同一批脏局, 整条丢弃
+                    return 1;
+                }
+                ledger.Restore(pb);
+                return 0;
+            }
+
+            // 没有最快值: 只保留平均原料, 上限兜底
+            if (pb.Finishes <= 0 || pb.TotalMs <= 0) return 1;
+            long avg = pb.TotalMs / pb.Finishes;
+            if (avg > PersonalBestLedger.MaxPlausibleMs) return 1;
+            ledger.Restore(pb);
+            return 0;
         }
 
         public void Save(PersonalBestLedger ledger)

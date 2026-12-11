@@ -8,12 +8,12 @@ namespace PeakCSR
 {
     // 本地战报归档
     //
-    // 用途: 战绩历史点击回看时, 优先从这里取完整分段。
-    // 云端 match_splits 只作为跨设备兜底, 本地命中时不必发请求。
-    // 只保留最近 N 局, 避免无限增长 (分段数据比 PB 大得多)。
+    // 用途: 战绩历史点击回看时, 优先从这里取完整分段
+    // 云端 match_splits 只作为跨设备兜底, 本地命中时不必发请求
+    // 保留最近 N 局: 既避免无限增长 (分段数据比 PB 大得多)
     public sealed class LocalReportArchive
     {
-        private const int MaxEntries = 60;
+        private const int MaxEntries = 1000;
         // v2 增补了 ELO 明细字段; 旧版按空归档重建, 反正 v1 里也没有明细可留
         private const int CurrentVersion = 2;
         private const int MinSupportedVersion = 1;
@@ -233,6 +233,8 @@ namespace PeakCSR
                 BaseDelta = r.BaseDelta,
                 ProgressBonus = r.ProgressBonus,
                 FloorAdjust = r.FloorAdjust,
+                // 归档是唯一存着明细的地方, 回看必须据此标记
+                HasBreakdown = true,
                 MinWinDelta = r.MinWinDelta,
                 ModeMultiplier = r.ModeMultiplier > 0 ? r.ModeMultiplier : 1.0,
                 AntiBoostNote = r.AntiBoostNote ?? "",

@@ -8,7 +8,17 @@ namespace PeakCSR
     // Key 取自 progressPoints[i].title, 这是唯一可靠的段名来源。
     // 不能用 MapCatalog.SegmentBiomeName: 它是拿 biomeId 字符串下标做字符映射,
     // 而 biomeId 只有 4 个字符 (例如 SRAV), 进度点却有 6 个, 后半段的段名永远取不到,
-    // 而且 'K' (THE KILN) 在它的 switch 里根本不存在。
+    // 而且 'K' (THE KILN) 在它的 switch 里根本不存在
+    // 段端点的世界坐标 (只保留参与代价计算的 Y 与主轴 Z)
+    //
+    // X 不参与任何代价: ProgressProjection.StepCost 只用 dz 与 dy
+    // 这里刻意与它保持同一维度, 避免"边界用 X 而进度不用"的口径分裂
+    public struct SegmentPoint
+    {
+        public float Y;
+        public float Z;
+    }
+
     public struct BiomeSegment
     {
         // 稳定段名 (SHORE / TROPICS / ROOTS / ALPINE / MESA / CALDERA / THE KILN / GLOOM / PEAK)
@@ -19,8 +29,10 @@ namespace PeakCSR
         // 该段的起点 / 终点世界坐标 (终点优先取篝火坐标, 取不到才回退到下一个进度点)
         public bool HasStartPos;
         public float StartZ;
+        public float StartY;
         public bool HasEndPos;
         public float EndZ;
+        public float EndY;
         // 终点是否来自真实篝火 (false 表示回退到了下一进度点, 精度较差)
         public bool EndFromCampfire;
         // 是否为本局路线的终点段
@@ -42,6 +54,7 @@ namespace PeakCSR
         {
             public string Title;
             public bool HasPosition;
+            public float Y;
             public float Z;
             public bool IsNadir;
         }
@@ -51,13 +64,12 @@ namespace PeakCSR
         // pts:            绝对进度点数组 (已按本局地图顺序排好, 含尾部 NADIR 等辅助点)
         // routeStartIdx:  本局起点进度点索引 (全山传 0)
         // routeEndIdx:    本局终点进度点索引 (全山传 -1 表示到最后一个有效点)
-        // campfireZAt:    给定"段终点进度点索引 -> 篝火 Z", 取不到返回 false
-        // campfireEndIdx: 迷你跑终点篝火对应的"段终点进度点索引"(-1 表示全山)
+        // campfireAt:     给定"段终点进度点索引 -> 篝火坐标", 取不到返回 null
         public static List<BiomeSegment> Build(
             PointInput[] pts,
             int routeStartIdx,
             int routeEndIdx,
-            Func<int, float?> campfireZAt)
+            Func<int, SegmentPoint?> campfireAt)
         {
             List<BiomeSegment> result = new List<BiomeSegment>();
             if (pts == null || pts.Length < 2) return result;
@@ -118,6 +130,7 @@ namespace PeakCSR
                         {
                             tail.HasEndPos = true;
                             tail.EndZ = pts[endIdx].Z;
+                            tail.EndY = pts[endIdx].Y;
                             tail.EndFromCampfire = false;
                         }
                         result[result.Count - 1] = tail;
@@ -136,33 +149,37 @@ namespace PeakCSR
                 {
                     seg.HasStartPos = true;
                     seg.StartZ = pts[i].Z;
+                    seg.StartY = pts[i].Y;
                 }
 
-                // 终点坐标: 优先篝火。段终点进度点索引 = 下一段起点 (与旧实现一致),
-                // 但坐标换成该处篝火的真实位置, 这样点亮篝火时进度正好收敛到 1.0。
+                // 终点坐标: 优先篝火。段终点进度点索引 = 下一段起点,
+                // 坐标换成该处篝火的真实位置, 这样点亮篝火时进度正好收敛到 1.0。
                 int boundaryIdx = segLastIdx + 1;
-                float? fireZ = null;
-                if (campfireZAt != null)
+                SegmentPoint? fire = null;
+                if (campfireAt != null)
                 {
-                    try { fireZ = campfireZAt(boundaryIdx); }
-                    catch { fireZ = null; }
+                    try { fire = campfireAt(boundaryIdx); }
+                    catch { fire = null; }
                 }
-                if (fireZ.HasValue)
+                if (fire.HasValue)
                 {
                     seg.HasEndPos = true;
-                    seg.EndZ = fireZ.Value;
+                    seg.EndZ = fire.Value.Z;
+                    seg.EndY = fire.Value.Y;
                     seg.EndFromCampfire = true;
                 }
                 else if (boundaryIdx < pts.Length && pts[boundaryIdx].HasPosition)
                 {
                     seg.HasEndPos = true;
                     seg.EndZ = pts[boundaryIdx].Z;
+                    seg.EndY = pts[boundaryIdx].Y;
                     seg.EndFromCampfire = false;
                 }
                 else if (pts[segLastIdx].HasPosition)
                 {
                     seg.HasEndPos = true;
                     seg.EndZ = pts[segLastIdx].Z;
+                    seg.EndY = pts[segLastIdx].Y;
                     seg.EndFromCampfire = false;
                 }
 
@@ -200,6 +217,14 @@ namespace PeakCSR
             return s;
         }
 
+        // 段在按 Z 跨度的比例轴上占的权重
+        private static float RoughSpan(BiomeSegment seg)
+        {
+            if (!seg.HasStartPos || !seg.HasEndPos) return 1f;
+            float d = seg.EndZ - seg.StartZ;
+            return d > 0.5f ? d : 0.5f;
+        }
+
         // 按进度值 0..1 找到所属段
         public static int IndexAtProgress(List<BiomeSegment> segs, float progress01)
         {
@@ -208,26 +233,17 @@ namespace PeakCSR
             if (progress01 >= 1f) return segs.Count - 1;
 
             float total = 0f;
-            for (int i = 0; i < segs.Count; i++) total += Span(segs[i]);
+            for (int i = 0; i < segs.Count; i++) total += RoughSpan(segs[i]);
             if (total <= 0.01f) return 0;
 
             float target = progress01 * total;
             float acc = 0f;
             for (int i = 0; i < segs.Count; i++)
             {
-                acc += Span(segs[i]);
+                acc += RoughSpan(segs[i]);
                 if (target <= acc) return i;
             }
             return segs.Count - 1;
-        }
-
-        // 单个段的跨度 (用于把段权重折算成进度)
-        public static float Span(BiomeSegment seg)
-        {
-            if (!seg.HasStartPos || !seg.HasEndPos) return 1f;
-            float d = seg.EndZ - seg.StartZ;
-            // 折返段 (终点 z 不比起点大) 无法用 z 跨度表达, 给一个最小权重避免除零
-            return d > 0.5f ? d : 0.5f;
         }
     }
 }

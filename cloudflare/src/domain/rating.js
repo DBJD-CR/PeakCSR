@@ -6,16 +6,37 @@ import rules from "../../../shared/rating-rules.json";
 // ===== 倍率表 =====
 export function getAscentMultiplier(ascent) {
   const a = Math.max(-1, Math.min(8, ascent | 0));
-  return a < 0 ? rules.tenderfootMultiplier : (rules.ascentMultipliers[a] || 1.0);
+  return a < 0 ? rules.tenderfootMultiplier : rules.ascentMultipliers[a] || 1.0;
 }
 
+// 单群系顶峰收尾路线
+export const SUMMIT_ROUTE_MIN = 4;
+
 // 与客户端 EloEngine.GetModeMultiplier 严格一致
-export function getModeMultiplier(format, ascent) {
+// route 省略 (=0) 表示全山, 不参与顶峰收尾加成
+export function getModeMultiplier(format, ascent, route) {
   const ascentMult = getAscentMultiplier(ascent);
   if (format === 2) {
-    return Math.round(rules.biomeSprintFactor * ascentMult * 100) / 100;
+    let factor = rules.biomeSprintFactor;
+    const r = Number(route) || 0;
+    if (r >= SUMMIT_ROUTE_MIN) {
+      factor *= rules.biomeSprintSummitRouteFactor || 1.0;
+    }
+    return Math.round(factor * ascentMult * 100) / 100;
   }
   return ascentMult;
+}
+
+// 与客户端 EloEngine.GetMinLoseDelta / ScaleMinLoseDelta 一致
+export function getMinLoseDelta(format) {
+  const baseMin = format === 2 ? rules.minLoseDelta.biomeSprint : rules.minLoseDelta.fullPeak;
+  return Math.max(1, Number(baseMin) || 1);
+}
+
+export function scaleMinLoseDelta(minLoseDelta, antiBoostWeight) {
+  const w = Number(antiBoostWeight);
+  if (!(w > 0.01)) return 0;
+  return Math.max(1, Math.round(minLoseDelta * w));
 }
 
 // 与客户端 EloEngine.GetMinWinDelta 严格一致: 保底是绝对下限, 不参与赛制倍率
@@ -38,7 +59,15 @@ export function getBaseKFactor(totalGames, currentElo) {
 
 // 与客户端 EloEngine.ComputeProgressModifier 严格一致:
 // antiBoostWeight 在取整前乘入 bonus, 权重 <= 0.01 时直接返回 0 (不施加补偿)
-export function computeProgressModifier(actualScore, selfProgress01, oppProgress01, format, ascent, isPlacement, antiBoostWeight = 1.0) {
+export function computeProgressModifier(
+  actualScore,
+  selfProgress01,
+  oppProgress01,
+  format,
+  ascent,
+  isPlacement,
+  antiBoostWeight = 1.0,
+) {
   const weight = Number(antiBoostWeight);
   if (!isFinite(weight) || weight <= 0.01) return 0;
 
@@ -86,7 +115,7 @@ export async function evaluateAntiBoostWeight(db, winnerId, loserId, winnerElo, 
   // 同对手频次衰减: 各自查询自己近 30 分钟内与对手的交手次数 (不含本局)
   const [winCount, loseCount] = await Promise.all([
     countRecentEncounters(db, winnerId, loserId, ab.windowMinutes),
-    countRecentEncounters(db, loserId, winnerId, ab.windowMinutes)
+    countRecentEncounters(db, loserId, winnerId, ab.windowMinutes),
   ]);
 
   if (winCount >= ab.maxRecentAgainstSameOpponent) winnerWeight = 0.0;
@@ -100,20 +129,23 @@ export async function evaluateAntiBoostWeight(db, winnerId, loserId, winnerElo, 
 // 查询 settled_matches: 该玩家作为胜方或败方、对手为 opponentId 的近期结算次数
 async function countRecentEncounters(db, selfId, opponentId, windowMinutes) {
   const since = Date.now() - windowMinutes * 60 * 1000;
-  const row = await db.prepare(
-    `SELECT COUNT(*) AS c FROM settled_matches
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM settled_matches
      WHERE settled_at >= ?
        AND ((winner_steam_id = ? AND loser_steam_id = ?) OR (winner_steam_id = ? AND loser_steam_id = ?))
-       AND is_void = 0`
-  ).bind(since, selfId, opponentId, opponentId, selfId).first();
+       AND is_void = 0`,
+    )
+    .bind(since, selfId, opponentId, opponentId, selfId)
+    .first();
   return (row && row.c) || 0;
 }
 
 // ===== ELO 结算 (原 worker.js settleEloOnDb 核心计算抽离, 补齐 Anti-Boost) =====
 // 与客户端 EloEngine.ComputeDelta/ComputeProgressModifier 语义一致:
 //   weightFactor 只作用于基础分; antiBoostWeight <= 0.01 时不施加保底/上限
-export function computeSettlement(winPlayer, losePlayer, format, ascent, progress) {
-  const mult = getModeMultiplier(format, ascent);
+export function computeSettlement(winPlayer, losePlayer, format, ascent, route) {
+  const mult = getModeMultiplier(format, ascent, route);
   const winExpected = 1.0 / (1.0 + Math.pow(10.0, (losePlayer.elo - winPlayer.elo) / rules.elo.scaleDenominator));
   const loseExpected = 1.0 - winExpected;
 
@@ -124,7 +156,17 @@ export function computeSettlement(winPlayer, losePlayer, format, ascent, progres
   const winIsPlacement = winTotal < rules.placementMatches;
   const loseIsPlacement = loseTotal < rules.placementMatches;
 
-  return { mult, winExpected, loseExpected, winTotal, loseTotal, winK, loseK, winIsPlacement, loseIsPlacement };
+  return {
+    mult,
+    winExpected,
+    loseExpected,
+    winTotal,
+    loseTotal,
+    winK,
+    loseK,
+    winIsPlacement,
+    loseIsPlacement,
+  };
 }
 
 export function clampSeedElo(val) {

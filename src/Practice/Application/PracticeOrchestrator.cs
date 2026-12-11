@@ -161,13 +161,13 @@ namespace PeakCSR.Practice
             _validating = false;
             if (_launcher == null)
             {
-                Fail("练习启动器不可用");
+                Fail(CsrLoc.T("practice.err.launcher_unavailable"));
                 return false;
             }
 
             // 单群系冲刺与排位建房保持同一取路口径
             System.Random rng = new System.Random(System.Guid.NewGuid().GetHashCode());
-            int roll() { return rng.Next(1, Mathf.Max(2, ResolveSprintBiomeCount())); }
+            int roll() { return SprintRoutePool.Roll(ascent, Mathf.Max(2, ResolveSprintBiomeCount()), rng); }
 
             _session.Reset();
             _session.Ruleset = PracticeRuleset.CreateFor(format, ascent, roll);
@@ -493,7 +493,7 @@ namespace PeakCSR.Practice
             if (string.IsNullOrEmpty(inviteCode))
             {
                 PcsrLog.LogWarning("[PeakCSR] 交棒缺少目标房间号。");
-                RecoverFromFailedHandoff(CsrLoc.T("practice.status.handoff_failed", "缺少房间号"));
+                RecoverFromFailedHandoff(CsrLoc.T("practice.status.handoff_failed", CsrLoc.T("practice.err.no_invite_code")));
                 return;
             }
 
@@ -508,7 +508,7 @@ namespace PeakCSR.Practice
             if (_session.Phase != PracticePhase.Switching) return;
             if (_handoff == null)
             {
-                RecoverFromFailedHandoff(CsrLoc.T("practice.status.handoff_failed", "排位链路不可用"));
+                RecoverFromFailedHandoff(CsrLoc.T("practice.status.handoff_failed", CsrLoc.T("practice.err.ranked_unavailable")));
                 return;
             }
 

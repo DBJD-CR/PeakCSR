@@ -81,8 +81,15 @@ namespace PeakCSR
         // 云端权威结算回来后的最终值: 与本地预估不一致时用它重绘战报
         public int AuthNewElo;
         public bool CloudSettled;
+        // 权威分落在本地预估区间外 (算分基点漂移, 典型: 对手本地分与云端分不同源)
+        // 一旦置位, 战报必须同时展示"本地预估"与"云端权威"两个值, 不允许静默丢弃权威分
+        public bool CloudDrift;
+        // 本地预估的赛后分, 漂移时用于和权威分并列展示
+        public int LocalEstimateNewElo;
         public int BaseDelta;
         public int ProgressBonus;
+        // 算分明细是否真的存在
+        public bool HasBreakdown;
         // 保底 / 上限钳制带来的附加修正 (总变动 - 基础 - 进度补偿)
         public int FloorAdjust;
         public int MinWinDelta;

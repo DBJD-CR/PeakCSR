@@ -22,7 +22,7 @@ namespace PeakCSR
         public const float Row1Y = 8f;
         public const float Row1H = 380f;
 
-        // Row2: 左 实时匹配  | 右 历史战绩 (吃掉整列高度)
+        // Row2: 左 实时匹配  |  右 历史战绩 (吃掉整列高度)
         public const float Row2Y = Row1Y + Row1H + ColGap;
         public const float Row2H = 250f;
 

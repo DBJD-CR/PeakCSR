@@ -1,6 +1,7 @@
 using System.Collections;
 using Peak.Network;
 using Photon.Pun;
+using RankedPeak.Services;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -11,7 +12,7 @@ namespace PeakCSR
     // 回主菜单的正确姿势来自游戏本体的被踢流程 (KickedState.Enter):
     //   Player.LeaveCurrentGame() -> SceneManager.LoadScene("Title")
     // 不能用 EndScreen.ReturnToAirport: 它只加载 Airport 场景,
-    // 而 Airport 是联机枢纽, 玩家会停在那里而不是主菜单。
+    // 而 Airport 是联机枢纽, 玩家会停在那里而不是主菜单
     public sealed class MatchTeardownService : MonoBehaviour
     {
         private static MatchTeardownService _instance;
@@ -68,11 +69,17 @@ namespace PeakCSR
                 {
                     MatchCoordinator mc = MatchCoordinator.Instance;
                     MatchSession s = mc != null ? mc.CurrentSession : null;
-                    if (s != null && !s.EnteredMatchSceneOnce)
+                    if (s != null)
                     {
-                        s.EnteredMatchSceneOnce = true;
-                        s.EnteredMatchSceneAt = Time.realtimeSinceStartup;
-                        PcsrLog.LogInfo("[PeakCSR] 已进入对局地图场景 " + name + "。");
+                        if (!s.EnteredMatchSceneOnce)
+                        {
+                            s.EnteredMatchSceneOnce = true;
+                            s.EnteredMatchSceneAt = Time.realtimeSinceStartup;
+                            PcsrLog.LogInfo("[PeakCSR] 已进入对局地图场景。");
+                        }
+                        // 每次进图都记下场景名, 供地图一致性校验用
+                        s.EnteredMatchSceneName = name;
+                        VerifyMapIdentity(s, name);
                     }
                 }
                 catch (System.Exception ex)
@@ -125,6 +132,33 @@ namespace PeakCSR
             _queueRoutineRunning = false;
         }
 
+        // 进图后核对"本机加载的是不是本局那张图"
+        //
+        // 判据刻意选成"场景名确实命中了另一张图", 而不是"不等于期望场景"
+        private static void VerifyMapIdentity(MatchSession s, string sceneName)
+        {
+            if (s == null) return;
+            if (s.LevelIndex < 0) return;
+            if (string.IsNullOrEmpty(sceneName)) return;
+
+            int slots;
+            try { slots = MapCatalog.SlotCount; } catch { slots = 0; }
+            if (slots <= 0) return;
+
+            for (int i = 0; i < slots; i++)
+            {
+                if (i == s.LevelIndex) continue;
+                string other = "";
+                try { other = MapCatalog.GetSceneName(i) ?? ""; } catch { continue; }
+                if (string.IsNullOrEmpty(other)) continue;
+                if (!string.Equals(sceneName, other, System.StringComparison.OrdinalIgnoreCase)) continue;
+
+                s.FlagMapIdentityMismatch("实际场景=" + sceneName + " 属于槽位 " + i
+                    + ", 本局 levelIndex=" + s.LevelIndex);
+                return;
+            }
+        }
+
         // 只认 Level_* 为对局地图 (与 RANKED 的 LiveChat 可见性判定同源)
         public static bool IsMatchSceneName(string name)
         {
@@ -145,7 +179,7 @@ namespace PeakCSR
         //   1) 开赛后服务端永久拒绝 join (Race already started)
         //   2) RaceProgress / RaceTimer / maxProgressPointReached 全是本地静态状态
         //   3) Photon 房间已离开, ClientTimeout 后无法重入原房间
-        // 所以"不在对局场景"是比连接探测更硬、更早、更可靠的作废信号。
+        // 所以"不在对局场景"是比连接探测更硬、更早、更可靠的作废信号
         public static bool IsInMatchScene()
         {
             try
@@ -166,7 +200,7 @@ namespace PeakCSR
             _queueAfterReturn = queueNextMatch;
 
             // 断线时原版载图协程会永久挂起, LoadingScreen 因为 DontDestroyOnLoad
-            // 会跨场景盖在主菜单上。切场景前先把它清掉。
+            // 会跨场景盖在主菜单上。切场景前先把它清掉
             PhotonResilience.ForceKillLoadingScreen();
 
             try
@@ -175,8 +209,17 @@ namespace PeakCSR
                 if (mc != null)
                 {
                     // 先退排位房: 否则 Photon 还挂在旧房间里, 场景切换会被 NetworkConnector 拦回。
-                    // LeaveMatch 内部已对 "过渡动作在飞" 做了串行化处理。
-                    mc.LeaveMatch();
+                    // LeaveMatch 内部已对 "过渡动作在飞" 做了串行化处理
+                    // 换图重开走的就是这条路, 放行换图流程锁
+                    mc.BeginInternalRematchTeardown();
+                    try
+                    {
+                        mc.LeaveMatch();
+                    }
+                    finally
+                    {
+                        mc.EndInternalRematchTeardown();
+                    }
                 }
             }
             catch (System.Exception ex)
@@ -240,6 +283,8 @@ namespace PeakCSR
                 {
                     // 本局已经把最常玩难度/模式的统计推进了一格, 先把它推上去再拉
                     ladder.PushDerivedPreferences();
+                    // 回主菜单是玩家主动触发的高频时机: 顺手把积压的 PB 推一次
+                    ladder.SyncPendingPbs();
                     ladder.RefreshLeaderboard(true);
                     ladder.RefreshHistory(true);
                     ladder.SyncMyCloudProfile();

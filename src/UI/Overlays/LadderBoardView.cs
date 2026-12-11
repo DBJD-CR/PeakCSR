@@ -106,22 +106,30 @@ namespace PeakCSR
             if (_root == null) BuildUi();
             if (_root == null) return;
 
+            bool wasOpen = _open;
             _root.gameObject.SetActive(true);
             _root.SetAsLastSibling();
             _open = true;
+            PcsrSfxUi.Opened(wasOpen);
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
 
             // 打开即拉一次, 之后交给手动刷新按钮
-            LadderSyncService svc = LadderSyncService.Instance;
-            if (svc != null) svc.RefreshLeaderboard();
+            // 与刷新按钮共用同一个冷却键: 两个入口不会叠成两次请求
+            if (ClickGuard.Allow("board.refresh", 3f))
+            {
+                LadderSyncService svc = LadderSyncService.Instance;
+                if (svc != null) svc.RefreshLeaderboard();
+            }
             Refresh();
         }
 
         private void Close()
         {
+            bool wasOpen = _open;
             if (_root != null) _root.gameObject.SetActive(false);
             _open = false;
+            PcsrSfxUi.Closed(wasOpen);
         }
 
         private void Update()
@@ -199,7 +207,7 @@ namespace PeakCSR
             _list = PcsrScrollList.Create(body, "BoardList", 26f, 82f, inner,
                 h - titleH - 82f - 30f, RowH, Mathf.RoundToInt(VisibleRows));
 
-            _list.SetRowBinder(delegate(int idx, RectTransform rowRt)
+            _list.SetRowBinder(delegate (int idx, RectTransform rowRt)
             {
                 EnsureRowWidgets(idx, rowRt);
             });
@@ -288,6 +296,7 @@ namespace PeakCSR
 
         private void OnRefreshClicked()
         {
+            if (!ClickGuard.Allow("board.refresh", 3f)) return;
             LadderSyncService svc = LadderSyncService.Instance;
             if (svc != null) svc.RefreshLeaderboard();
             Refresh();
@@ -298,6 +307,8 @@ namespace PeakCSR
             if (dataIndex < 0 || dataIndex >= _entries.Count) return;
             CloudRankEntry e = _entries[dataIndex];
             if (e == null || string.IsNullOrEmpty(e.SteamId)) return;
+            // 连点同一行只发一条档案请求
+            if (!ClickGuard.Allow("board.podium", e.SteamId, 1f)) return;
             ProfileCardView.ShowProfileByEntry(e);
         }
 

@@ -166,11 +166,15 @@ namespace PeakCSR
             if (index < 0 || index >= _podiumEntries.Length) return;
             CloudRankEntry e = _podiumEntries[index];
             if (e == null || string.IsNullOrEmpty(e.SteamId)) return;
+            // 连点同一座领奖台只发一条档案请求
+            if (!ClickGuard.Allow("board.podium", e.SteamId, 1f)) return;
             _host.OpenProfileCard(e);
         }
 
         private void OnOpenFullClicked()
         {
+            // 完整榜每次打开都会 force 刷新天梯, 连点会连发 /api/leaderboard
+            if (!ClickGuard.Allow("board.refresh", 3f)) return;
             _host.OpenFullBoard();
         }
 
@@ -180,6 +184,8 @@ namespace PeakCSR
             {
                 LadderSyncService svc = LadderSyncService.Instance;
                 int count = svc != null && svc.Entries != null ? svc.Entries.Count : 0;
+                // 空缓存兜底
+                if (count == 0 && svc != null) svc.EnsureLeaderboardLoaded();
 
                 if (_lblMeta != null)
                 {

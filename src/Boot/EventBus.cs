@@ -22,6 +22,9 @@ namespace PeakCSR
         // 某个玩家的 PB 数据可用/已更新 (携带 steamId): 异步拉取完成后通知档案卡重绘
         public static Action<string> PbsUpdated;
 
+        // PB 拉取结束 (steamId, 是否成功)
+        public static Action<string, bool> PbsFetchCompleted;
+
         internal static void RaiseMatchStateChanged()
         {
             Action h = MatchStateChanged;
@@ -50,6 +53,12 @@ namespace PeakCSR
         {
             Action<string> h = PbsUpdated;
             if (h != null) h(steamId);
+        }
+
+        internal static void RaisePbsFetchCompleted(string steamId, bool ok)
+        {
+            Action<string, bool> h = PbsFetchCompleted;
+            if (h != null) h(steamId, ok);
         }
     }
 
@@ -87,6 +96,12 @@ namespace PeakCSR
             remove { CsrEvents.PbsUpdated -= value; }
         }
 
+        public static event Action<string, bool> OnPbsFetchCompleted
+        {
+            add { CsrEvents.PbsFetchCompleted += value; }
+            remove { CsrEvents.PbsFetchCompleted -= value; }
+        }
+
         public static void PublishMatchStateChanged()
         {
             CsrEvents.RaiseMatchStateChanged();
@@ -95,6 +110,11 @@ namespace PeakCSR
         public static void PublishPbsUpdated(string steamId)
         {
             CsrEvents.RaisePbsUpdated(steamId);
+        }
+
+        public static void PublishPbsFetchCompleted(string steamId, bool ok)
+        {
+            CsrEvents.RaisePbsFetchCompleted(steamId, ok);
         }
 
         public static void PublishEndScreenClosed()
@@ -119,6 +139,8 @@ namespace PeakCSR
             CsrEvents.EndScreenClosed = null;
             CsrEvents.RatingChanged = null;
             CsrEvents.AuthoritativeEloApplied = null;
+            CsrEvents.PbsUpdated = null;
+            CsrEvents.PbsFetchCompleted = null;
         }
     }
 }

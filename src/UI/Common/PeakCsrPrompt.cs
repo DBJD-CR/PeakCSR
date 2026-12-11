@@ -42,6 +42,8 @@ namespace PeakCSR
             Destroy();
             Canvas canvas = NativeUiFactory.GetCanvas();
             if (canvas == null) return;
+            // 弹窗每次都是新建, 一定是从无到有
+            PcsrSfx.Play(PcsrSfxId.UiOpen);
 
             _root = new GameObject("PcsrPromptRoot", typeof(RectTransform));
             _root.transform.SetParent(canvas.transform, false);
@@ -106,6 +108,7 @@ namespace PeakCSR
             {
                 UnityEngine.Object.Destroy(_root);
                 _root = null;
+                PcsrSfx.Play(PcsrSfxId.UiClose);
             }
         }
     }

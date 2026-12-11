@@ -27,9 +27,10 @@ namespace PeakCSR
 
         // 同时登顶的判定阈值
         // 精度事实: RaceTimer.CurrentElapsedMs 是 (Time.time - start) * 1000f, 采样在渲染帧上,
-        // 真实分辨力 = 1 帧 (60fps 约 16.7ms); 双方 ResyncStart 的本地起点还有几十毫秒
-        // 的网络对齐偏差。取 100ms (约 3~6 帧) 既覆盖起点对齐误差, 又不会把真实胜负误判成同时
-        public const long PeakTieThresholdMs = 100L;
+        // 真实分辨力 = 1 帧 (60fps 约 16.7ms)。取 16ms 就是一帧:
+        // 只有真正落在同一帧采样里才判"无法分辨", 其余一律按用时定胜负
+        // 云端 SELF_WIN_TIE_MS 取同一个值, 两端结论才不会冲突
+        public const long PeakTieThresholdMs = 16L;
 
         // 由 MatchCoordinator.TickActiveSession 每帧驱动。返回 true 表示本帧已做出裁决。
         public bool ArbitratePeak(MatchSession session)
@@ -76,8 +77,12 @@ namespace PeakCSR
             // 情况 2: 我方已登顶, 对手未宣告 -> 我方先到, 等回执窗口
             if (session.SelfPeaked && session.OppPeakMs <= 0)
             {
-                if (session.SelfPeakBroadcastAt < 0f) return false;
-                if (now - session.SelfPeakBroadcastAt < PeakAckWindowSeconds) return false;
+                // 送达耗尽时不再等回执: socket 已经废了, 回执永远等不到
+                if (!session.PeakDeliveryExhausted)
+                {
+                    if (session.SelfPeakBroadcastAt < 0f) return false;
+                    if (now - session.SelfPeakBroadcastAt < PeakAckWindowSeconds) return false;
+                }
 
                 session.OutcomeDecided = true;
                 ConcludeMatch(session, true, CsrLoc.T("status.win.peak",
@@ -124,12 +129,31 @@ namespace PeakCSR
                 return;
             }
 
-            // 兜底
+            // 必须要求本局确实连上过实时通道, 否则"对手从参与者列表消失"同样
+            // 可以由本机收包链路根本没建好来解释。没有这条前置时, 对手正常退出
+            // 游戏就能让我方白拿一胜, 再经上游 opponent_absent 通道落地成真实分数
+            // 无实时证据时降级为观察窗, 由观察窗到期统一收场 (作废或按已登顶判胜)
+            //
+            // 但服务端提前收尾 (双方同时抖动被整场作废) 也会让对手从列表里消失,
+            // 那不是"对手退赛"。此时我方还在跑, 必须继续等 PCSR 协议给结论
             if (opp == null
                 && string.Equals(race.Status, "finished", StringComparison.OrdinalIgnoreCase)
                 && session.OppPeakMs <= 0
                 && !session.SelfPeaked)
             {
+                // 服务端收尾 + 本机仍在跑: 我方成绩仍然有效, 只能等协议, 不能判胜
+                if (RaceAbortGuard.IsLocalRunStillTicking())
+                {
+                    NoteRaceRetiredByServer(session, "opponent absent + local run still ticking");
+                    return;
+                }
+                if (!session.LiveEverConnected)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 对手已离开且本局已收尾，但本局从未连上实时通道，"
+                        + "无法排除是本机收包链路未就绪，进入观察窗而非直接判胜。");
+                    _owner.Guardian.BeginDisconnectObservation(session, "opponent left without live evidence", true);
+                    return;
+                }
                 PcsrLog.LogWarning("[PeakCSR] 对手已离开且本局已收尾(未登顶)，判定对手阵亡/退赛，判我方胜。");
                 session.AnnounceOpponentDnf();
                 ConcludeMatch(session, true, CsrLoc.T("status.win.opp_left", session.OpponentName));
@@ -157,8 +181,15 @@ namespace PeakCSR
             bool heartbeatEvidenceAvailable = session.LiveEverConnected;
 
             // 死亡判负: 必须是我方自己死亡 (不是 revived/replaced), 且本局确实禁止复活
+            //
+            // 但要排除服务端提前收尾这种情况
             if (self.State == "dnf" && !race.ReviveDead)
             {
+                if (self.Deaths <= 0 && RaceAbortGuard.IsLocalRunStillTicking())
+                {
+                    NoteRaceRetiredByServer(session, "self marked dnf while local run still ticking");
+                    return;
+                }
                 // deaths 为 0 的 dnf 是超时/放弃而非阵亡, 播报要区分开
                 bool died = self.Deaths > 0;
                 session.AnnounceSelfDnf(!died);
@@ -175,8 +206,10 @@ namespace PeakCSR
             //   4) 其余            -> 掉线, 走作废
             if (opp != null && opp.State == "dnf" && !race.ReviveDead)
             {
+                // 只有 race 以正常方式收尾 (对手先完赛触发) 才保留这条证据。
                 bool diedEvidence = opp.Deaths > 0
-                    || string.Equals(race.Status, "finished", StringComparison.OrdinalIgnoreCase);
+                    || (string.Equals(race.Status, "finished", StringComparison.OrdinalIgnoreCase)
+                        && session.OppPeakMs > 0);
 
                 if (diedEvidence || (heartbeatEvidenceAvailable && _gw.IsOpponentHeartbeatFresh(session.OpponentSteamId)))
                 {
@@ -212,6 +245,13 @@ namespace PeakCSR
                     || string.Equals(st, "loading", StringComparison.OrdinalIgnoreCase);
                 bool ended = !string.IsNullOrEmpty(st) && !stillRunning;
 
+                // 服务端整场收尾导致对手"消失"时, 我方还在跑, 只能记下收尾标记并继续等协议
+                if (ended && RaceAbortGuard.IsLocalRunStillTicking())
+                {
+                    NoteRaceRetiredByServer(session, "opponent departed + local run still ticking");
+                    return;
+                }
+
                 if (ended || session.OppDiedReceived)
                 {
                     PcsrLog.LogWarning("[PeakCSR] 对手已离开但本局已结束 (race=" + race.Status
@@ -234,8 +274,68 @@ namespace PeakCSR
             session.AnnounceOpponentDnf();
         }
 
+        // 记录"本场 race 已被服务端提前收尾"这一事实
+        private void NoteRaceRetiredByServer(MatchSession session, string reason)
+        {
+            if (session == null) return;
+            if (!session.RaceRetiredByServer)
+            {
+                session.RaceRetiredByServer = true;
+                session.RaceRetiredAt = Time.realtimeSinceStartup;
+                PcsrLog.LogWarning("[PeakCSR] 检测到服务端已提前收尾本场 race (" + reason
+                    + ")，本机仍在跑图: 保留本地成绩与实时通道, 继续按 PCSR 协议判定胜负。");
+            }
+            // 提示只推一次, 避免每秒轮询刷屏
+            if (!session.RaceRetiredAnnounced)
+            {
+                session.RaceRetiredAnnounced = true;
+                _gw.PushSystemChat(CsrLoc.T("chat.race_retired_by_server"));
+            }
+        }
+
         public void ConcludeMatch(MatchSession session, bool iWon, string reason)
         {
+            if (session == null) return;
+
+            // 登顶对账闸门: 本机靠"我先登顶"判胜时, 必须确认双方真的交换过 PEAK
+            //
+            // 判据取"三选一即可":
+            //   对手已宣告 PEAK  -> 有可比数字, 双方会得出同一结论
+            //   我方 PEAK 已送达  -> 对手拿到了我的数字, 同上
+            //   送达已耗尽        -> 确认 socket 废了, 此时只能按单方事实收场
+            //
+            // 对手死亡/退赛这类与登顶无关的判胜不走这道闸门 (此时我方未必已登顶)
+            if (iWon && session.SelfPeaked && session.OppPeakMs <= 0
+                && !session.SelfPeakBroadcasted && !session.PeakDeliveryExhausted)
+            {
+                if (!session.ObservingDisconnect)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 我方已登顶但登顶宣告尚未送达对手，"
+                        + "暂不判胜: 双方此刻都在盲判，先等送达或进入观察窗。");
+                    _owner.Guardian.BeginDisconnectObservation(session, "peak not delivered");
+                }
+                return;
+            }
+
+            // 地图不一致: 双方跑的根本不是同一张图, 这一局没有任何可比性
+            if (!session.MatchVoided && !session.VoidSubmitted && session.IsMapIdentityBroken())
+            {
+                PcsrLog.LogWarning("[PeakCSR] 本局双方地图不一致 (" + session.MapIdentityMismatchReason
+                    + ")，直接作废，不参与任何计分。");
+                ConcludeVoid(session, CsrLoc.T("status.void_map_mismatch"));
+                return;
+            }
+
+            // L2 认定: 本局触发了封堵补丁, 直接走作废, 不给任何计分
+            // 只认硬证据; 蘑菇那类软观察项不作数
+            if (!session.MatchVoided && !session.VoidSubmitted
+                && MatchCoordinator.IsCurrentPeakCsrMatch() && ExploitGuard.HardCount > 0)
+            {
+                string kinds = string.Join("+", ToArray(ExploitGuard.HardKinds));
+                PcsrLog.LogWarning("[PeakCSR] 本局因漏洞利用作废: " + kinds);
+                ConcludeVoid(session, "exploit:" + kinds);
+                return;
+            }
             // RANKED 已收尾 (且记录确认属于本局) 说明本机确实跑完了全程
             // 这是比 SelfPeaked 更硬的证据: 后者依赖我们在 stats.won 那一帧成功落笔,
             // 一旦漏判就会把"完赛"误记成"未登顶", 导致 PB 与终段全部丢失
@@ -255,6 +355,15 @@ namespace PeakCSR
             // 只有"我方真的登顶完赛"才允许把战报进度抬到 100%
             bool selfSummited = iWon && session.SelfPeaked;
             ConcludeMatchInternal(session, iWon, reason, false, selfSummited);
+        }
+
+        // 特征清单转数组, 供作废原因拼接
+        private static string[] ToArray(IReadOnlyList<string> kinds)
+        {
+            if (kinds == null || kinds.Count == 0) return new string[0];
+            string[] arr = new string[kinds.Count];
+            for (int i = 0; i < kinds.Count; i++) arr[i] = kinds[i];
+            return arr;
         }
 
         // 本机阵亡即判负 (本局禁复活)
@@ -310,8 +419,9 @@ namespace PeakCSR
             session.VoidSubmitted = true;
             session.DisconnectConfirmed = true;
             session.MatchVoided = true;
+            // reason 会原样上报云端, 字段保持内部码; 日志转成中文更好读
             session.VoidReason = reason ?? "";
-            PcsrLog.LogWarning("[PeakCSR] 本局作废: " + reason);
+            PcsrLog.LogWarning("[PeakCSR] 本局作废: " + PlayerFacingReason.Describe(reason));
 
             // 尽最大努力把作废决定同步给对手: 对手若还在线, 能立即收尾而不是干等观察窗。
             // 发送失败完全无所谓 (多半是本机已经断网), 所以整段包在 try/catch 里。
@@ -334,23 +444,38 @@ namespace PeakCSR
             // 避免残留的 "1/2 等待中" 房间被第三方插进来打一局没有规则的幽灵对局。
             RetireVoidLobby(session);
 
-            // 换图窗口内不报云端作废
+            // 收敛迁移窗口内不报云端作废 (房间号与地图数据不属于同一场)
+            // 注意: 换图重开必须照常上报作废, 否则云端拿不到 void 记录
             if (session.SwitchingRerollRoom)
             {
-                PcsrLog.LogWarning("[PeakCSR] 换图切换期间不提交云端作废 (房间号与地图数据不属于同一场)。");
+                PcsrLog.LogWarning("[PeakCSR] 换房切换期间不提交云端作废 (房间号与地图数据不属于同一场)。");
                 return;
             }
 
             // 通知云端作废, 让双方都不会被扣分
+            // 未计分局 (私密房) 本来就不进云端, 作废也没必要上报
             LadderSyncService ladder = _owner.Ladder;
-            if (ladder != null && !string.IsNullOrEmpty(session.InviteCode) && !string.IsNullOrEmpty(session.OpponentSteamId))
+            if (ladder != null && session.IsRatedMatch
+                && !string.IsNullOrEmpty(session.InviteCode) && !string.IsNullOrEmpty(session.OpponentSteamId))
             {
                 long durationMs = _gw.TimerElapsedMs;
+
+                // 作废局同样要带完整性摘要: 否则漏洞证据在云端完全不可见,
+                // admin 按 exploit_kinds 查不到任何记录
+                MatchIntegritySummary voidIntegrity = null;
+                try
+                {
+                    voidIntegrity = _gw.AuthoritativeRunIntegrity(session.Seed, session.LevelIndex);
+                }
+                catch
+                {
+                }
+
                 ladder.SubmitSignedMatchReport(
                     session.InviteCode, session.OpponentSteamId, session.OpponentName, session.OpponentElo,
                     "", session.Seed, session.LevelIndex, session.Ascent, session.Format, session.Route, durationMs,
                     session.MyBestProgress, session.OppBestProgress,
-                    true, reason);
+                    true, reason, null, voidIntegrity);
             }
         }
 
@@ -358,8 +483,16 @@ namespace PeakCSR
         {
             if (session.State == CsMatchState.Finished) return;
             session.State = CsMatchState.Finished;
+            // 记下给出结论的时刻: 结算后的强制回城以它为准, 与房间是否关掉无关
+            session.SettledAt = Time.realtimeSinceStartup;
             session.MyRerollVoteActive = false;
             session.OppRerollVoteActive = false;
+
+            // 结束音效: 作废局不播 (作废由断线音单独负责)
+            if (!isVoid)
+            {
+                PcsrSfx.Play(iWon ? PcsrSfxId.MatchWin : PcsrSfxId.MatchLose);
+            }
 
             // 战报进度快照补正:
             // ReportedProgress 是逐帧单调记录的真值 (确认登顶后为 1.0), 用它补正。
@@ -380,13 +513,14 @@ namespace PeakCSR
             bool wasPlacement = profile.Record.TotalGames < EloEngine.PlacementMatchesCount;
 
             SettlementDetail detail = isVoid
-                ? profile.RecordVoid(session.Format, session.Ascent, reason)
+                ? profile.RecordVoid(session.Format, session.Ascent, session.Route, reason)
                 : profile.RecordMatchResultDetailed(
                     session.OpponentSteamId,
                     session.OpponentElo,
                     iWon ? 1.0 : 0.0,
                     session.Format,
                     session.Ascent,
+                    session.Route,
                     session.IsRatedMatch,
                     session.MyBestProgress,
                     session.OppBestProgress);
@@ -401,7 +535,7 @@ namespace PeakCSR
             }
 
             string sign = detail.TotalDelta >= 0 ? "+" : "";
-            session.StatusMessage = reason + (isVoid ? " | 本局作废，不计分" : (" | ELO: " + detail.NewElo + " (" + sign + detail.TotalDelta + ")"));
+            session.StatusMessage = reason + (isVoid ? (" | " + CsrLoc.T("status.void_no_score")) : (" | ELO: " + detail.NewElo + " (" + sign + detail.TotalDelta + ")"));
             if (!string.IsNullOrEmpty(detail.AntiBoostNote) && !isVoid)
             {
                 session.StatusMessage += " [" + detail.AntiBoostNote + "]";
@@ -417,9 +551,11 @@ namespace PeakCSR
 
             // 战报立即弹出: 一方登顶即给双方看结果, 不再等结算界面关闭事件
             // 展示层异常不中断后面的签名上报与作废退房
+            bool postShown = false;
             try
             {
-                if (!PostMatchReportView.ShowPostMatchWindow())
+                postShown = PostMatchReportView.ShowPostMatchWindow();
+                if (!postShown)
                 {
                     // 之前这里是静默失败: Canvas 未就绪时既不弹窗也不留痕,
                     // 玩家只会看到"没结算", 线上完全无法定位
@@ -431,7 +567,13 @@ namespace PeakCSR
                 PcsrLog.LogWarning("[PeakCSR] 战报窗口展示失败 (不影响结算): " + ex.Message);
             }
 
-            // 换房期间禁止上报
+            // PB 突破 toast: 排在战报之后投喂, 延迟窗口从战报可见的那一刻起算
+            if (!isVoid)
+            {
+                TryShowPbToast(postShown);
+            }
+
+            // 换房期间禁止上报 (换图重开不在此列: 它的本局已作废, isVoid 为真)
             if (session.SwitchingRerollRoom && !isVoid)
             {
                 PcsrLog.LogWarning("[PeakCSR] 换图切换期间不提交战报 (房间号与地图数据不属于同一场)。");
@@ -450,6 +592,10 @@ namespace PeakCSR
                 }
                 // 我方分段随战报一起上送, 让对方也能回看我的赛段
                 List<CloudSplitDto> mySplits = BuildSplitPayload(postData);
+                // RANKED 完整性摘要: 只在"我方真的登顶完赛"时采纳
+                MatchIntegritySummary integrity = selfSummited
+                    ? _gw.AuthoritativeRunIntegrity(session.Seed, session.LevelIndex)
+                    : null;
                 _owner.Ladder.SubmitSignedMatchReport(
                     session.InviteCode,
                     session.OpponentSteamId,
@@ -466,7 +612,8 @@ namespace PeakCSR
                     session.OppBestProgress,
                     false,
                     "",
-                    mySplits
+                    mySplits,
+                    integrity
                 );
             }
 
@@ -522,6 +669,8 @@ namespace PeakCSR
                 TotalDelta = detail.TotalDelta,
                 BaseDelta = detail.BaseDelta,
                 ProgressBonus = detail.ProgressBonus,
+                // 本地这次真的算过三项修正, 回看时可以直接复用
+                HasBreakdown = true,
                 // 保底/上限钳制修正与保底下限: 战报明细行"保底/倍率修正"依赖这两项
                 FloorAdjust = detail.FloorAdjust,
                 MinWinDelta = detail.MinWinDelta,
@@ -550,7 +699,9 @@ namespace PeakCSR
             bool useRanked = selfSummited && !isVoid;
 
             // 汇总总用时: RANKED 的 RunRecord.TotalMs 是唯一权威
+            // 但 TotalMs 与计时器同源, 计时器被重置过它也是截短值, 同样要过墙钟下限校验
             long rankedMs = useRanked ? _gw.AuthoritativeRunMs(session.Seed, session.LevelIndex) : 0L;
+            if (rankedMs > 0) rankedMs = session.SanitizePeakMs(rankedMs);
             if (rankedMs > 0)
             {
                 data.MyTotalMs = rankedMs;
@@ -606,15 +757,8 @@ namespace PeakCSR
             Dictionary<int, SplitEntry> oppByIndex = new Dictionary<int, SplitEntry>();
             for (int i = 0; i < oppSplits.Count; i++) oppByIndex[oppSplits[i].AbsoluteIndex] = oppSplits[i];
 
-            // 段权重前缀和: 把 0..1 的全局进度反算回"该段内爬了多少"
-            // 单群系只有 1 段, 反算结果就等于全局进度
-            float totalSpan = 0f;
-            float[] spanPrefix = new float[segments.Count + 1];
-            for (int i = 0; i < segments.Count; i++)
-            {
-                totalSpan += BiomeSegmenter.Span(segments[i]);
-                spanPrefix[i + 1] = totalSpan;
-            }
+            // 段边界进度: 只认赛中固化的快照
+            SegmentProgressPlan plan = session.CurrentSegmentPlan;
 
             int count = segments.Count;
             if (count == 0) count = Mathf.Max(mySplits.Count, oppSplits.Count);
@@ -720,18 +864,16 @@ namespace PeakCSR
                     row.OppSegMs = 0L;
                 }
 
-                // 未到达时补算段内爬升比例 (权重前缀和法, 单段时退化为全局进度)
-                if (i < segments.Count && totalSpan > 0.01f)
+                // 未到达时补算段内爬升比例
+                if (i < segments.Count && plan.Valid && plan.Count == segments.Count)
                 {
-                    float spanHere = BiomeSegmenter.Span(segments[i]);
-                    float accBefore = spanPrefix[i];
                     if (!row.MyReached)
                     {
-                        row.MyFraction = Mathf.Clamp01((data.MyProgress * totalSpan - accBefore) / spanHere);
+                        row.MyFraction = plan.FractionWithin(i, plan.ProgressToCost(data.MyProgress));
                     }
                     if (!row.OppReached)
                     {
-                        row.OppFraction = Mathf.Clamp01((data.OppProgress * totalSpan - accBefore) / spanHere);
+                        row.OppFraction = plan.FractionWithin(i, plan.ProgressToCost(data.OppProgress));
                     }
                 }
 
@@ -740,6 +882,33 @@ namespace PeakCSR
 
             PostMatchReportView.LastPostMatch = data;
             return data;
+        }
+
+        // 取走本局真实突破的 PB 并交给 toast 播放
+        // afterReport: 战报已经占屏时顺延 3 秒, 避免 PB 条和 ELO 滚动抢视线
+        private static void TryShowPbToast(bool afterReport)
+        {
+            System.Collections.Generic.List<PbBreakage> breaks = null;
+            try
+            {
+                PersonalBestService pb = PersonalBestService.Instance;
+                if (pb != null) breaks = pb.DrainBreakages();
+            }
+            catch (System.Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 读取 PB 突破记录失败: " + ex.Message);
+                return;
+            }
+
+            if (breaks == null || breaks.Count == 0) return;
+
+            // 配置关闭时只丢掉展示, 不要把队列留在原地导致下一局误弹
+            bool enabled = PeakCSR.Plugin.Instance == null
+                || PeakCSR.Plugin.Instance.EnablePbToast == null
+                || PeakCSR.Plugin.Instance.EnablePbToast.Value;
+            if (!enabled) return;
+
+            PbBreakToast.EnqueueAll(breaks, afterReport ? PbBreakToast.DefaultStartDelaySeconds : 0f);
         }
 
         // PB 采集与本地战报归档 (单独的副作用入口)

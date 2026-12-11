@@ -9,11 +9,43 @@ namespace PeakCSR
     // 通用控件构建辅助与文本截断 FitText (原 PcsrMenuWindow 私有静态工具收口)
     public static class UiKit
     {
+        // 字体缓存: 拿到就存住, 拿不到下次再问
+        private static TMP_FontAsset _detailFont;
+
+        private static TMP_FontAsset DetailFont()
+        {
+            if (_detailFont != null) return _detailFont;
+            try { _detailFont = NativeUiFactory.GetDetailFont(); }
+            catch { _detailFont = null; }
+            return _detailFont;
+        }
+
+        // 自建文本节点: 与 PeakWindowStyle.CreateText 的默认值保持一致
+        // (明细字体 / 常规字重 / 不拦射线 / 开启富文本)
+        private static TextMeshProUGUI NewLabel(
+            Transform parent, string name, string text, float size, Color color, TextAlignmentOptions align)
+        {
+            GameObject go = new GameObject(name, typeof(RectTransform), typeof(TextMeshProUGUI));
+            go.transform.SetParent(parent, false);
+            TextMeshProUGUI label = go.GetComponent<TextMeshProUGUI>();
+            TMP_FontAsset font = DetailFont();
+            if (font != null) label.font = font;
+            label.text = text;
+            label.fontSize = size;
+            label.color = color;
+            label.alignment = align;
+            label.fontStyle = FontStyles.Normal;
+            label.characterSpacing = 0f;
+            label.richText = true;
+            label.raycastTarget = false;
+            return label;
+        }
+
         public static TextMeshProUGUI CreateText(
             Transform parent, string name, string text, float size, Color color,
             float x, float y, float w, float h, bool wrap = false)
         {
-            TextMeshProUGUI label = PeakWindowStyle.CreateText(
+            TextMeshProUGUI label = NewLabel(
                 parent, name, text, size, color, TextAlignmentOptions.Left);
             float minHeight = size * 1.35f;
             NativeUiFactory.Place((RectTransform)label.transform, x, y, w, Mathf.Max(h, minHeight));
@@ -27,7 +59,7 @@ namespace PeakCSR
             Transform parent, string name, string text, float size, Color color,
             float x, float y, float w, float h)
         {
-            TextMeshProUGUI label = PeakWindowStyle.CreateText(
+            TextMeshProUGUI label = NewLabel(
                 parent, name, text, size, color, TextAlignmentOptions.Right);
             float minHeight = size * 1.35f;
             NativeUiFactory.Place((RectTransform)label.transform, x, y, w, Mathf.Max(h, minHeight));
@@ -35,6 +67,38 @@ namespace PeakCSR
             label.overflowMode = TextOverflowModes.Overflow;
             label.margin = Vector4.zero;
             return label;
+        }
+
+        // 自建圆角卡片: 外白描边 + 内缩填充, 与 PeakWindowStyle.CreateBox 观感一致
+        public static RectTransform CreateCard(Transform parent, string name, string heading,
+            float x, float y, float w, float h)
+        {
+            Image edge = PeakWindowStyle.CreateSurface(parent, name, PeakWindowStyle.BoxBorder, 20);
+            RectTransform rt = (RectTransform)edge.transform;
+            NativeUiFactory.Place(rt, x, y, w, h);
+
+            Image fill = PeakWindowStyle.CreateSurface(rt, "Fill", PeakWindowStyle.BoxFill, 18);
+            RectTransform fillRt = (RectTransform)fill.transform;
+            NativeUiFactory.Place(fillRt, 3f, 3f, w - 6f, h - 6f);
+
+            if (!string.IsNullOrEmpty(heading))
+            {
+                TextMeshProUGUI cap = NewLabel(fillRt, "Heading", heading, 25f,
+                    PeakWindowStyle.Heading, TextAlignmentOptions.Left);
+                NativeUiFactory.Place((RectTransform)cap.transform, 21f, 11f, w - 48f, 32f);
+                cap.textWrappingMode = TextWrappingModes.NoWrap;
+                cap.overflowMode = TextOverflowModes.Overflow;
+            }
+            return fillRt;
+        }
+
+        // 内容构建完才知道真实高度: 回写内填充与外包边 (边距固定 3px)
+        public static void ResizeCard(RectTransform fill, float w, float h)
+        {
+            if (fill == null) return;
+            fill.sizeDelta = new Vector2(Mathf.Max(0f, w), Mathf.Max(0f, h));
+            RectTransform edge = fill.parent as RectTransform;
+            if (edge != null) edge.sizeDelta = new Vector2(Mathf.Max(0f, w + 6f), Mathf.Max(0f, h + 6f));
         }
 
         // PeakWindowStyle.CreateInputField 内部把 contentType 写死为 IntegerNumber(2),

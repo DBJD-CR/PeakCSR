@@ -22,6 +22,7 @@ namespace PeakCSR
             public int HighElo;
         }
 
+        // 胜/负双方的绝对保底区间
         public sealed class WinFloor
         {
             public int FullPeak;
@@ -79,9 +80,12 @@ namespace PeakCSR
         public double[] AscentMultipliers;
         public double TenderfootMultiplier;
         public double BiomeSprintFactor;
+        // 单群系顶峰收尾路线 (route >= 4, 火山/雾沼) 的额外倍率
+        public double BiomeSprintSummitRouteFactor;
         public int PlacementMatches;
         [JsonProperty("kFactors")] public KFactors K;
         [JsonProperty("minWinDelta")] public WinFloor WinFloorSection;
+        [JsonProperty("minLoseDelta")] public WinFloor LoseFloorSection;
         [JsonProperty("highEloFloor")] public HighEloFloor HighFloor;
         [JsonProperty("progressCompensation")] public ProgressCompensation Progress;
         [JsonProperty("antiBoost")] public AntiBoostSection AntiBoost;

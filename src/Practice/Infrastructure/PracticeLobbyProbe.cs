@@ -25,7 +25,7 @@ namespace PeakCSR.Practice
             if (_busy) return;
             if (_gw == null || _gw.ServiceAvailable == false)
             {
-                if (onError != null) onError("RaceService 尚未就绪");
+                if (onError != null) onError(CsrLoc.T("practice.err.race_service_unavailable"));
                 return;
             }
 

@@ -103,7 +103,7 @@ namespace PeakCSR.Practice
             // 必须在主菜单场景里重连: 场馆场景里重连会被 NetworkConnector 拉进旧流程
             if (!IsInMainMenu())
             {
-                if (onFailed != null) onFailed("尚未回到主菜单");
+                if (onFailed != null) onFailed(CsrLoc.T("practice.err.not_in_menu"));
                 ReleaseModalSuppression();
                 return;
             }
@@ -189,12 +189,12 @@ namespace PeakCSR.Practice
                         }
                         catch (Exception ex)
                         {
-                            Fail("重连请求异常: " + ex.Message);
+                            Fail(CsrLoc.T("practice.err.reconnect_exception", ex.Message));
                             return;
                         }
                         if (!requested && !PhotonNetwork.IsConnected)
                         {
-                            Fail("重连请求被拒绝");
+                            Fail(CsrLoc.T("practice.err.reconnect_rejected"));
                         }
                     }
                     return;
@@ -207,14 +207,14 @@ namespace PeakCSR.Practice
                 }
                 else if (Time.realtimeSinceStartup > _deadline)
                 {
-                    Fail("重连超时");
+                    Fail(CsrLoc.T("practice.err.reconnect_timeout"));
                 }
             }
 
             private void OnConnectResult(bool success)
             {
                 if (success) Succeed();
-                else Fail("网络连接失败");
+                else Fail(CsrLoc.T("practice.err.network_failed"));
             }
 
             private void Succeed()

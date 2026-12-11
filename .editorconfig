@@ -1,0 +1,75 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = crlf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,json}]
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+[*.ps1]
+indent_size = 4
+
+[*.cs]
+# 现有源文件均为无 BOM 的 UTF-8, 保持一致可避免 diff 噪声
+charset = utf-8
+indent_size = 4
+
+# ---- 关键: 保留单行写法, 不强制展开 ----
+# 这两项为 true 时, "if (x) return y;" 与 "{ get { return y; } }" 不会被拆成多行。
+# dotnet format whitespace 完全遵守这里的设置。
+csharp_preserve_single_line_statements = true
+csharp_preserve_single_line_blocks = true
+
+# ---- 大括号与换行 ----
+csharp_new_line_before_open_brace = all
+csharp_new_line_before_else = true
+csharp_new_line_before_catch = true
+csharp_new_line_before_finally = true
+csharp_new_line_before_members_in_object_initializers = true
+csharp_new_line_between_query_expression_clauses = true
+
+# ---- 缩进 ----
+csharp_indent_case_contents = true
+csharp_indent_switch_labels = true
+
+# ---- 空格 (全部与现有代码风格一致) ----
+csharp_space_after_cast = false
+csharp_space_after_colon_in_inheritance_clause = true
+csharp_space_after_comma = true
+csharp_space_after_dot = false
+csharp_space_after_keywords_in_control_flow_statements = true
+csharp_space_after_semicolon_in_for_statement = true
+csharp_space_around_binary_operators = before_and_after
+csharp_space_around_declaration_statements = false
+csharp_space_before_colon_in_inheritance_clause = true
+csharp_space_before_comma = false
+csharp_space_before_dot = false
+csharp_space_before_open_square_brackets = false
+csharp_space_before_semicolon_in_for_statement = false
+csharp_space_between_empty_square_brackets = false
+csharp_space_between_method_call_empty_parameter_list_parentheses = false
+csharp_space_between_method_call_name_and_opening_parenthesis = false
+csharp_space_between_method_call_parameter_list_parentheses = false
+csharp_space_between_method_declaration_empty_parameter_list_parentheses = false
+csharp_space_between_method_declaration_name_and_open_parenthesis = false
+csharp_space_between_method_declaration_parameter_list_parentheses = false
+csharp_space_between_parentheses = false
+csharp_space_between_square_brackets = false
+
+# ---- using 排序 ----
+dotnet_sort_system_directives_first = true
+dotnet_separate_import_directive_groups = false
+
+# ---- 诊断提示 (不阻断构建) ----
+dotnet_diagnostic.CS0168.severity = suggestion
+
+[cloudflare/**/*.js]
+indent_size = 2

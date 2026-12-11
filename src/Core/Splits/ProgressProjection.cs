@@ -67,6 +67,129 @@ namespace PeakCSR
 
         // 复用缓冲区: 本方法每帧会被 UI 多次调用, 避免持续分配
         private const int MaxChain = 64;
+
+        // 预计算链
+        public sealed class PreparedChain
+        {
+            public ProgressAnchor[] Source;
+            public int Axis;
+            public int Count;
+            public int Dropped;
+            public float Total;
+            public float[] AxisPos;
+            public float[] Cum;
+            public float[] Own;
+            public ProgressAnchor[] Kept;
+        }
+
+        // 构建一次成本与 BuildMonotonicChain 相当, 但之后每帧只需常数级工作
+        public static bool TryPrepare(ProgressAnchor[] anchors, out PreparedChain chain)
+        {
+            chain = null;
+            if (anchors == null || anchors.Length < 2) return false;
+
+            int axis = ChooseAxis(anchors);
+            int cap = anchors.Length < MaxChain ? anchors.Length : MaxChain;
+
+            float[] axisPos = new float[cap];
+            float[] cum = new float[cap];
+            float[] own = new float[cap];
+            ProgressAnchor[] kept = new ProgressAnchor[cap];
+
+            kept[0] = anchors[0];
+            axisPos[0] = AxisValue(anchors[0], axis);
+            cum[0] = 0f;
+            own[0] = 0f;
+            int count = 1;
+            int dropped = 0;
+
+            for (int k = 1; k < anchors.Length; k++)
+            {
+                float here = AxisValue(anchors[k], axis);
+
+                // 与 BuildMonotonicChain 完全同一口径
+                if (here - axisPos[count - 1] < MinAxisAdvance)
+                {
+                    dropped++;
+                    continue;
+                }
+
+                if (count >= MaxChain) return false;
+
+                cum[count] = cum[count - 1] + own[count - 1];
+                own[count] = StepCost(kept[count - 1], anchors[k]);
+                axisPos[count] = here;
+                kept[count] = anchors[k];
+                count++;
+            }
+
+            if (count < 2) return false;
+
+            float total = cum[count - 1] + own[count - 1];
+            if (total <= 1f) return false;
+
+            PreparedChain built = new PreparedChain();
+            built.Source = anchors;
+            built.Axis = axis;
+            built.Count = count;
+            built.Dropped = dropped;
+            built.Total = total;
+            built.AxisPos = axisPos;
+            built.Cum = cum;
+            built.Own = own;
+            built.Kept = kept;
+            chain = built;
+            return true;
+        }
+
+        // 世界坐标 -> 沿链累计代价
+        public static bool TryProjectToCost(PreparedChain chain, float py, float pz, out float cost)
+        {
+            cost = 0f;
+            if (chain == null || chain.Count < 2) return false;
+            if (float.IsNaN(py) || float.IsNaN(pz)) return false;
+
+            float playerAxis = chain.Axis == AxisZ ? pz : py;
+            int seg = LocateSegmentIn(chain.AxisPos, chain.Count, playerAxis);
+            float t = SegmentCostRatioIn(chain.Own, chain.Kept, seg, py, pz);
+            float paid = chain.Cum[seg] + t * chain.Own[seg];
+
+            if (float.IsNaN(paid) || float.IsInfinity(paid)) return false;
+            if (paid < 0f) paid = 0f;
+            if (paid > chain.Total) paid = chain.Total;
+            cost = paid;
+            return true;
+        }
+
+        // 与 ComputeByAnchors 数值完全一致, 只是跳过了链构建
+        public static ProgressSample ComputeByPrepared(PreparedChain chain, float px, float py, float pz)
+        {
+            ProgressSample sample = new ProgressSample();
+            if (chain == null || chain.Count < 2) return sample;
+            if (float.IsNaN(px) || float.IsNaN(py) || float.IsNaN(pz)) return sample;
+
+            sample.Axis = chain.Axis;
+            sample.DroppedAnchors = chain.Dropped;
+
+            float playerAxis = chain.Axis == AxisZ ? pz : py;
+
+            int seg = LocateSegmentIn(chain.AxisPos, chain.Count, playerAxis);
+            float t = SegmentCostRatioIn(chain.Own, chain.Kept, seg, py, pz);
+
+            float travelled = chain.Cum[seg] + t * chain.Own[seg];
+            float result = travelled / chain.Total;
+            if (float.IsNaN(result) || float.IsInfinity(result)) return sample;
+            if (result < 0f) result = 0f;
+            if (result > 1f) result = 1f;
+
+            sample.Valid = true;
+            sample.Progress = result;
+            sample.Travelled = travelled;
+            sample.Total = chain.Total;
+            sample.SegmentIndex = seg;
+            sample.SegmentT = t;
+            return sample;
+        }
         private static readonly ProgressAnchor[] _keptBuf = new ProgressAnchor[MaxChain];
         private static readonly float[] _axisBuf = new float[MaxChain];
         // _cumBuf[i]: 第 i 段起点的累积代价
@@ -184,13 +307,19 @@ namespace PeakCSR
         // 主轴严格递增, 玩家落点唯一确定一段 (只返回段号, 段内位置交给代价比)
         private static int LocateSegment(int count, float playerAxis)
         {
+            return LocateSegmentIn(_axisBuf, count, playerAxis);
+        }
+
+        // 共用实现: 数组版与静态缓冲版必须是同一套判定, 否则两条路径会给出不同段号
+        private static int LocateSegmentIn(float[] axisBuf, int count, float playerAxis)
+        {
             int last = count - 1;
-            if (playerAxis <= _axisBuf[0]) return 1;
-            if (playerAxis >= _axisBuf[last]) return last;
+            if (playerAxis <= axisBuf[0]) return 1;
+            if (playerAxis >= axisBuf[last]) return last;
 
             for (int i = 1; i <= last; i++)
             {
-                if (playerAxis < _axisBuf[i]) return i;
+                if (playerAxis < axisBuf[i]) return i;
             }
             return last;
         }
@@ -203,10 +332,15 @@ namespace PeakCSR
         // 横向偏离不产生任何代价, 不会让进度虚高
         private static float SegmentCostRatio(int seg, float py, float pz)
         {
-            float own = _ownBuf[seg];
+            return SegmentCostRatioIn(_ownBuf, _keptBuf, seg, py, pz);
+        }
+
+        private static float SegmentCostRatioIn(float[] ownBuf, ProgressAnchor[] keptBuf, int seg, float py, float pz)
+        {
+            float own = ownBuf[seg];
             if (own <= 0.0001f) return 0f;
 
-            ProgressAnchor a = _keptBuf[seg - 1];
+            ProgressAnchor a = keptBuf[seg - 1];
             float paid = StepCost(pz - a.Z, py - a.Y);
 
             float t = paid / own;

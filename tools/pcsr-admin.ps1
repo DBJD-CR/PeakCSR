@@ -12,6 +12,8 @@
 #   .\tools\pcsr-admin.ps1 -Action void -MatchKey "ABC123|123456789" -Note "opponent left"
 #   .\tools\pcsr-admin.ps1 -Action void -InviteCode ABC123 -Seed 123456789
 #   .\tools\pcsr-admin.ps1 -Action set-elo -SteamId 7656119xxxxxxxxxx -Elo 1500
+#   .\tools\pcsr-admin.ps1 -Action set-nickname -SteamId 7656119xxxxxxxxxx -Nickname "NewName"
+#   .\tools\pcsr-admin.ps1 -Action set-nickname -SteamId 7656119xxxxxxxxxx -ClearNickname
 #   .\tools\pcsr-admin.ps1 -Action list-pbs -SteamId 7656119xxxxxxxxxx
 #   .\tools\pcsr-admin.ps1 -Action delete-pb -SteamId 7656119xxxxxxxxxx -Category 3 -SubKey 4
 #   .\tools\pcsr-admin.ps1 -Action reset
@@ -19,11 +21,11 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("recent", "void", "set-elo", "list-pbs", "delete-pb", "reset", "wipe")]
+    [ValidateSet("recent", "void", "purge-non-pcsr", "set-elo", "set-nickname", "list-pbs", "delete-pb", "reset", "wipe")]
     [string]$Action,
 
-    # Worker root URL, e.g. https://peakcsr-ladder.xxx.workers.dev
-    [string]$BaseUrl = "https://peakcsr-ladder.3405689090.workers.dev",
+    # Worker root URL (official priority relay by default)
+    [string]$BaseUrl = "https://pcsr.dbjd.cafenya.top",
 
     # Admin token; falls back to env var PCSR_ADMIN_TOKEN
     [string]$Token = $env:PCSR_ADMIN_TOKEN,
@@ -39,12 +41,24 @@ param(
     [string]$SteamId,
     [int]$Elo = 0,
 
+    # set-nickname: new PCSR nickname; empty string means "fall back to Steam name"
+    [string]$Nickname = "",
+    # set-nickname: explicitly clear the nickname (same as -Nickname "")
+    [switch]$ClearNickname,
+    # set-nickname: skip the cross-namespace collision check
+    [switch]$Force,
+    # set-nickname: keep the 24h cooldown timestamp (default resets it)
+    [switch]$KeepCooldown,
+
     # list-pbs / delete-pb: PB category and subKey
     #   category 0=AllPeak 1=Ascent 2=Sprint 3=BiomeSegment
     #   subKey = biome index (see PcsrBiomes.All) for sprint/segment, ascent level for ascent
     #   MESA (mesa biome) = biome index 4
     [int]$Category = -1,
     [int]$SubKey = -1,
+
+    # purge-non-pcsr: dry run by default; pass -Execute to actually void
+    [switch]$Execute,
 
     # recent
     [int]$Limit = 20,
@@ -90,6 +104,13 @@ switch ($Action) {
             exit 1
         }
     }
+    "purge-non-pcsr" {
+        $payload.limit = $Limit
+        $payload.dryRun = -not $Execute
+        if (-not $Execute) {
+            Write-Host "DRY RUN: pass -Execute to actually void the matched matches." -ForegroundColor Yellow
+        }
+    }
     "set-elo" {
         if ([string]::IsNullOrWhiteSpace($SteamId) -or $Elo -le 0) {
             Write-Host "set-elo requires -SteamId and -Elo" -ForegroundColor Red
@@ -104,6 +125,22 @@ switch ($Action) {
             exit 1
         }
         $payload.steamId = $SteamId.Trim()
+    }
+    "set-nickname" {
+        if ([string]::IsNullOrWhiteSpace($SteamId)) {
+            Write-Host "set-nickname requires -SteamId" -ForegroundColor Red
+            exit 1
+        }
+        if (-not $ClearNickname -and [string]::IsNullOrWhiteSpace($Nickname)) {
+            Write-Host "set-nickname requires -Nickname '<name>' or -ClearNickname" -ForegroundColor Red
+            exit 1
+        }
+        $payload.steamId = $SteamId.Trim()
+        $payload.nickname = $(if ($ClearNickname) { "" } else { $Nickname.Trim() })
+        $payload.force = [bool]$Force
+        $payload.resetCooldown = -not $KeepCooldown
+        $shown = $(if ($ClearNickname) { "(clear -> Steam name)" } else { $Nickname.Trim() })
+        Write-Host ("WARNING: setting nickname of " + $SteamId.Trim() + " to " + $shown) -ForegroundColor Yellow
     }
     "delete-pb" {
         if ([string]::IsNullOrWhiteSpace($SteamId) -or $Category -lt 0) {

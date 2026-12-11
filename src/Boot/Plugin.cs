@@ -19,14 +19,32 @@ namespace PeakCSR
         internal static Plugin Instance;
 
         public BepInEx.Configuration.ConfigEntry<KeyCode> ToggleMenuKey;
-        public BepInEx.Configuration.ConfigEntry<int> InitialElo;
         public BepInEx.Configuration.ConfigEntry<bool> PreferChineseUi;
         public BepInEx.Configuration.ConfigEntry<string> CloudApiUrl;
+        public BepInEx.Configuration.ConfigEntry<bool> VerboseHttpLog;
+        // RANKED 后端改道: 把 followme-peak 的 HTTPS/WSS 转到我们自己的中转
+        public BepInEx.Configuration.ConfigEntry<bool> RankedRelayEnabled;
+        public BepInEx.Configuration.ConfigEntry<string> RankedRelayUrl;
+        // 云端接入点策略, 手册设置页可实时切换
+        public BepInEx.Configuration.ConfigEntry<int> CloudEndpointMode;
 
+        // 音效总开关与音量系数 (PcsrSfx 每次播放都读, 支持运行时热改)
+        public BepInEx.Configuration.ConfigEntry<bool> EnableSfx;
+        public BepInEx.Configuration.ConfigEntry<float> SfxVolume;
+        // PB 突破 toast 开关
+        public BepInEx.Configuration.ConfigEntry<bool> EnablePbToast;
+        // 开赛冷知识播报开关
+        public BepInEx.Configuration.ConfigEntry<bool> EnableTips;
+        // 主播模式: HUD 里对手 ID 换别名, 只动本地显示
+        public BepInEx.Configuration.ConfigEntry<bool> StreamerMode;
+
+#if PCSR_DEV
         // 日志窗口: 启动游戏时自动拉一个独立终端实时 tail BepInEx/LogOutput.log
+        // 仅开发构建存在, 发布包内不含该功能
         public BepInEx.Configuration.ConfigEntry<bool> LogWindowAutoOpen;
         public BepInEx.Configuration.ConfigEntry<bool> LogWindowFilterPeakCsr;
         public BepInEx.Configuration.ConfigEntry<KeyCode> LogWindowHotkey;
+#endif
 
         private HarmonyLib.Harmony _harmony;
         private ModConfig _config;
@@ -40,15 +58,26 @@ namespace PeakCSR
             _config = new ModConfig(Config);
             ToggleMenuKey = _config.ToggleMenuKey;
             PreferChineseUi = _config.PreferChineseUi;
-            InitialElo = _config.InitialElo;
             CloudApiUrl = _config.CloudApiUrl;
+            VerboseHttpLog = _config.VerboseHttpLog;
+            RankedRelayEnabled = _config.RankedRelayEnabled;
+            RankedRelayUrl = _config.RankedRelayUrl;
+            CloudEndpointMode = _config.CloudEndpointMode;
+            EnableSfx = _config.EnableSfx;
+            SfxVolume = _config.SfxVolume;
+            EnablePbToast = _config.EnablePbToast;
+            EnableTips = _config.EnableTips;
+            StreamerMode = _config.StreamerMode;
+#if PCSR_DEV
             LogWindowAutoOpen = _config.LogWindowAutoOpen;
             LogWindowFilterPeakCsr = _config.LogWindowFilterPeakCsr;
             LogWindowHotkey = _config.LogWindowHotkey;
+#endif
 
             CsrLoc.Initialize(PreferChineseUi.Value);
             PcsrLog.Initialize(Logger);
             TierCatalog.SetLocalizer(CsrLoc.T);
+            CustomRuleGuard.SetLocalizer(CsrLoc.T);
             // Core 层零 Boot 依赖: 进度修正的警告输出经此注入
             ProgressMonotonicState.WarnSink = message => PcsrLog.LogWarning(message);
             MatchNaming.Bind(
@@ -68,6 +97,9 @@ namespace PeakCSR
                     }
                 });
 
+            // 云端接入点
+            CloudEndpointResolver.Bootstrap();
+
             // PB 台账与本地战报归档: 都只依赖本地文件, 尽早初始化,
             // 这样第一局结算前台账已经就绪 (采集发生在结算时)
             PersonalBestService.Initialize();
@@ -78,7 +110,7 @@ namespace PeakCSR
             // 本地档案: Newtonsoft + 签名 + 旧版平铺存档自动迁移 (护栏 3)
             LocalProfileStore store = new LocalProfileStore();
             PlayerRecord record = new PlayerRecord();
-            store.Load(record, InitialElo.Value);
+            store.Load(record, ModConfig.DefaultInitialElo);
             PlayerProfileBridge profile = new PlayerProfileBridge(record, store);
             HookVanillaRatingSeed(profile);
 
@@ -95,6 +127,11 @@ namespace PeakCSR
             // 结算上报通道: 协调器必须持有天梯服务引用, 否则战报永远不会提交
             _coordinator.Ladder = ladder;
 
+            // 在线状态上报: 面板数据源
+            CloudPresenceService presence = go.AddComponent<CloudPresenceService>();
+            presence.Initialize(cloudClient);
+            _coordinator.Presence = presence;
+
             // 重扫出来的 PB 必须尽早推上云端
             if (rescanRefreshed > 0) ladder.SyncPendingPbs();
 
@@ -107,22 +144,68 @@ namespace PeakCSR
             // 游戏内练习 HUD: 显示爬图用时 + 已匹配用时
             PracticeHud.Ensure();
 
+            // 音效门面: 挂在独立宿主上, 开机协程预热全部音频文件
+            PcsrSfx.Initialize(EnableSfx, SfxVolume);
+            // 进图后服务端倒计时 3/2/1/GO 的音效与聊天室播报
+            go.AddComponent<CountdownSfxDriver>();
+            // 开赛倒计时第一刻播一条游戏本体冷知识 (词库可在 config 里手改)
+            // 词库只在这里做一次内存加载: 它会往 config 目录释放可编辑副本
+            VanillaTipCatalog.EnsureLoaded();
+            go.AddComponent<TipScheduler>();
+            // 对局内玩家聊天通知音 (独立监听, 不与协议派发混在一起)
+            go.AddComponent<PlayerChatNotify>();
+            // PB 突破 toast HUD (宿主常驻, 有突破才显形)
+            PbBreakToast.Ensure();
+
             // UI 宿主 (旧 IMGUI PeakCsrHud 已删除, F10 热键统一在本组件 Update 处理)
             go.AddComponent<PcsrMenuWindow>();
             go.AddComponent<PostMatchReportView>();
             go.AddComponent<ProfileCardView>();
+            // PCSR 手册: 快速开始 / 赛制与规则 / 模组设置 / 关于
+            go.AddComponent<HandbookView>();
 
             // 逐个补丁挂载 + 自检报告 (单个失败不影响整体, RANKED 更新后个别补丁目标可能改名)
             _harmony = new HarmonyLib.Harmony(PluginGuid);
             PatchRegistry.PatchAll(_harmony);
 
+            // ModQuarantine 白名单自检
+            QuarantineSelfCheck.Start();
+
+            // 原版道具基线: 优先读 DLL 同目录的磁盘文件, 缺失时回退到内嵌副本。
+            try
+            {
+                string pluginDir = "";
+                try
+                {
+                    string asmPath = typeof(Plugin).Assembly.Location;
+                    if (!string.IsNullOrEmpty(asmPath))
+                    {
+                        pluginDir = System.IO.Path.GetDirectoryName(asmPath) ?? "";
+                    }
+                }
+                catch
+                {
+                }
+                if (string.IsNullOrEmpty(pluginDir))
+                {
+                    pluginDir = System.IO.Path.Combine(Paths.PluginPath, "DBJD-CR-PeakCSR");
+                }
+                VanillaItemBaseline.EnsureLoaded(pluginDir);
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 原版道具基线路径解析失败: " + ex.Message);
+            }
+
             PcsrLog.LogInfo(PluginName + " v" + PluginVersion + " 加载成功！按 " + ToggleMenuKey.Value + " 键或点击主菜单右侧【PCSR 1v1】木牌即可打开排位中心喵~");
+#if PCSR_DEV
             PcsrLog.LogInfo("[PeakCSR] 按 Ctrl+" + LogWindowHotkey.Value + " 可开关实时日志窗口；日志文件: " + LogTailWindow.LogFilePath);
 
             if (LogWindowAutoOpen.Value)
             {
                 LogTailWindow.OpenDefault();
             }
+#endif
         }
 
         private void Update()
@@ -140,17 +223,32 @@ namespace PeakCSR
             PhotonResilience.TickLoadingScreenWatchdog();
 
             // F10 开关排位中心 (迁移自旧 PeakCsrHud 的热键; 现在是真正的开/关切换)
-            if (ToggleMenuKey != null && Input.GetKeyDown(ToggleMenuKey.Value))
+            // 手册正在捕获新键位时必须让路
+            if (!HandbookView.IsCapturingKey
+                && ToggleMenuKey != null && Input.GetKeyDown(ToggleMenuKey.Value))
             {
                 PcsrMenuWindow.ToggleWindow();
             }
 
+#if PCSR_DEV
             // 日志文件可能比插件晚生成, 这里驱动重试
             LogTailWindow.Tick();
+#endif
 
+            // 白名单放行自检 (只读, 通过后自我停摆)
+            QuarantineSelfCheck.Tick();
+            // 模组白名单到货观测 (只读, 不下判定)
+            ModGateService.Tick();
+            // 进场资源快照: 每局只采样一次
+            ItemDatabaseSnapshotDriver.Tick();
+            // 房间归属巡检: 对局中若子房里出现第三人, 立刻作废
+            PhotonRoomOwnershipGate.Tick();
+
+#if PCSR_DEV
             // Ctrl + 主键 组合触发, 避免与游戏内普通按键冲突
             bool ctrlHeld = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
-            if (ctrlHeld && LogWindowHotkey != null && Input.GetKeyDown(LogWindowHotkey.Value))
+            if (!HandbookView.IsCapturingKey
+                && ctrlHeld && LogWindowHotkey != null && Input.GetKeyDown(LogWindowHotkey.Value))
             {
                 if (LogTailWindow.IsRunning)
                 {
@@ -162,12 +260,15 @@ namespace PeakCSR
                     LogTailWindow.OpenDefault();
                 }
             }
+#endif
         }
 
         // 历史 PB 重扫只做一次, 用标记文件守住
         private static int RunOneTimePbRescan()
         {
-            const string flagFile = "pb_rescan_v3.done";
+            // v4: 新增平均用时原料 (finishes / total_ms)
+            // 换新标记强制再重扫一次, 用本地战报归档把历史样本一次性补出来
+            const string flagFile = "pb_rescan_v4.done";
             try
             {
                 string flagPath = PcsrDataPaths.Resolve(flagFile);
@@ -234,9 +335,13 @@ namespace PeakCSR
 
         private void OnDestroy()
         {
+#if PCSR_DEV
             LogTailWindow.Close();
+#endif
             // 国旗 Sprite/Texture2D 是静态缓存, 不随 UI 树销毁, 这里显式释放
             FlagSprites.Clear();
+            // 手册内二维码图片同理
+            QrSprites.Clear();
             if (_coordinator != null)
             {
                 _coordinator.Dispose();

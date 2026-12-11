@@ -120,10 +120,39 @@ DROP TABLE IF EXISTS admin_audit;
 
 ## 第五步：核对接口是否正常（自检）
 
-部署后直接用浏览器打开下面两个地址，都应该返回 JSON 而不是错误页：
+部署后直接用浏览器打开下面几个地址，都应该返回 JSON 而不是错误页：
 
 - `https://你的地址/api/leaderboard?limit=5` → `{"ok":true,...}`
 - `https://你的地址/api/profile?steamId=你的SteamID64` → `{"ok":true,...}`
+- `https://你的地址/api/stats` → `{"ok":true,"totalPlayers":...}`
+- `https://你的地址/api/matches/recent?limit=5` → `{"ok":true,"matches":[...]}`
+- `https://你的地址/api/search?q=ab` → `{"ok":true,"entries":[...]}`
+- `https://你的地址/api/version` → `{"ok":true,"latest":"0.6.0",...}`
+- `https://你的地址/api/endpoints` → `{"ok":true,"primary":"...","relays":[...]}`（客户端接入点下发）
+
+### 网站门面可用的公开只读端点
+
+全部 `GET`、无需鉴权、响应自带 `Access-Control-Allow-Origin: *`，
+前端可直接在浏览器里 fetch，不需要中间代理。
+
+| 端点 | 参数 | 说明 |
+| --- | --- | --- |
+| `/api/leaderboard` | `limit`(1~100, 默认20)、`offset`(默认0) | 天梯榜，响应含 `total` 供分页；每行带结构化 `tier` |
+| `/api/profile` | `steamId` | 玩家档案，含 `rank` 与 `tier` |
+| `/api/history` | `steamId`、`limit`(≤50) | 个人战绩 |
+| `/api/pbs` | `steamId` | 个人最佳成绩 |
+| `/api/matches/recent` | `limit`(1~50, 默认20) | 全服公开战报流（已过滤作废局） |
+| `/api/stats` | 无 | 全服概览：玩家数 / 总局数 / 近24h对局 / 平均ELO |
+| `/api/search` | `q`(2~32 字符) | 按昵称或 Steam 名模糊搜索玩家 |
+| `/api/version` | 无 | 模组版本公告：`latest` / `minSupported` / `protocolVersion` |
+| `/api/endpoints` | 无 | 模组接入点下发：`relays` / `primary` / `fallback`，客户端靠它换通道而无需发新版 |
+
+`tier` 字段为结构化对象 `{ key, subdivision, tierFloor, tierCeil, progress01 }`，
+文案由前端自行本地化（段位阈值源在 [`../shared/rating-rules.json`](../shared/rating-rules.json) 的 `tiers`）。
+
+> `/api/stats` 的响应带 `Cache-Control: public, max-age=60`，
+> 但 Worker 响应默认**不**进 Cloudflare 边缘缓存，该头只对浏览器与下游 CDN 生效。
+> 若要用边缘缓存挡 D1 额度，需另行配置 Cache Rules 或 `caches.default`。
 
 后台后门自检（PowerShell）：
 
@@ -189,15 +218,15 @@ $env:PCSR_ADMIN_TOKEN = "你设置的ADMIN_TOKEN"
 
 ---
 
-## 附：实时日志窗口
+## 附：查看日志
 
 游戏进程本身没有控制台窗口，日志只写进 `BepInEx/LogOutput.log`。
-本插件内置了一个日志跟随窗口，配置在 `com.peakcsr.ranked1v1.cfg` 的 `[Logging]` 段：
+**发布包不包含任何内置日志窗口**（Thunderstore 不接受遗留调试工具），查看日志请用以下方式：
 
-| 配置项 | 默认值 | 说明 |
-| --- | --- | --- |
-| `AutoOpenLogWindow` | `true` | 启动游戏时自动弹一个独立终端，实时 tail 日志文件 |
-| `LogWindowFilterPeakCsr` | `true` | 只显示含 `[PeakCSR]` 的行，关掉则显示完整日志 |
-| `LogWindowHotkey` | `F9` | 配合 **Ctrl** 使用，即 `Ctrl + F9` 开关日志窗口 |
+- Thunderstore Mod Manager / r2modman 的 **Log Output** 面板（推荐，实时刷新）
+- 编辑器直接打开 `BepInEx/LogOutput.log`
+- 需要终端跟随时（本地开发构建可用 `.\build.ps1 -Dev`，会额外编入实时日志窗口）：
 
-> 想看原版 RANKED 的日志就把 `LogWindowFilterPeakCsr` 设为 `false`。
+```powershell
+Get-Content "BepInEx\LogOutput.log" -Wait -Tail 200
+```

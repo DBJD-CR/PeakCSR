@@ -1,3 +1,7 @@
+// 开发构建专用: PcsrDevBuild 不为 true 时由 csproj 的 Compile Remove 整个排除本文件,
+// Release 包里不会出现 CreateProcess / kernel32 / 临时 ps1 等外部进程痕迹
+// (此处不能用 #if 包裹: 下方 verbatim 字符串里含行首 # 的 PowerShell 注释,
+//  Roslyn 在禁用区域内仍会把它当预处理指令扫描并报 CS1024)
 using System;
 using System.Diagnostics;
 using System.IO;
