@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 校验 tag 与 manifest.json 版本一致
         if: startsWith(github.ref, 'refs/tags/')
@@ -48,7 +48,7 @@ jobs:
           Write-Host '版本号一致 ✔'
 
       - name: 起草 Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           generate_release_notes: true
