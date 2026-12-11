@@ -38,10 +38,13 @@ namespace PeakCSR
         // 主播模式: HUD 里对手 ID 换别名, 只动本地显示
         public BepInEx.Configuration.ConfigEntry<bool> StreamerMode;
 
+#if PCSR_DEV
         // 日志窗口: 启动游戏时自动拉一个独立终端实时 tail BepInEx/LogOutput.log
+        // 仅开发构建存在, 发布包内不含该功能
         public BepInEx.Configuration.ConfigEntry<bool> LogWindowAutoOpen;
         public BepInEx.Configuration.ConfigEntry<bool> LogWindowFilterPeakCsr;
         public BepInEx.Configuration.ConfigEntry<KeyCode> LogWindowHotkey;
+#endif
 
         private HarmonyLib.Harmony _harmony;
         private ModConfig _config;
@@ -65,9 +68,11 @@ namespace PeakCSR
             EnablePbToast = _config.EnablePbToast;
             EnableTips = _config.EnableTips;
             StreamerMode = _config.StreamerMode;
+#if PCSR_DEV
             LogWindowAutoOpen = _config.LogWindowAutoOpen;
             LogWindowFilterPeakCsr = _config.LogWindowFilterPeakCsr;
             LogWindowHotkey = _config.LogWindowHotkey;
+#endif
 
             CsrLoc.Initialize(PreferChineseUi.Value);
             PcsrLog.Initialize(Logger);
@@ -193,12 +198,14 @@ namespace PeakCSR
             }
 
             PcsrLog.LogInfo(PluginName + " v" + PluginVersion + " 加载成功！按 " + ToggleMenuKey.Value + " 键或点击主菜单右侧【PCSR 1v1】木牌即可打开排位中心喵~");
+#if PCSR_DEV
             PcsrLog.LogInfo("[PeakCSR] 按 Ctrl+" + LogWindowHotkey.Value + " 可开关实时日志窗口；日志文件: " + LogTailWindow.LogFilePath);
 
             if (LogWindowAutoOpen.Value)
             {
                 LogTailWindow.OpenDefault();
             }
+#endif
         }
 
         private void Update()
@@ -223,8 +230,10 @@ namespace PeakCSR
                 PcsrMenuWindow.ToggleWindow();
             }
 
+#if PCSR_DEV
             // 日志文件可能比插件晚生成, 这里驱动重试
             LogTailWindow.Tick();
+#endif
 
             // 白名单放行自检 (只读, 通过后自我停摆)
             QuarantineSelfCheck.Tick();
@@ -235,6 +244,7 @@ namespace PeakCSR
             // 房间归属巡检: 对局中若子房里出现第三人, 立刻作废
             PhotonRoomOwnershipGate.Tick();
 
+#if PCSR_DEV
             // Ctrl + 主键 组合触发, 避免与游戏内普通按键冲突
             bool ctrlHeld = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
             if (!HandbookView.IsCapturingKey
@@ -250,6 +260,7 @@ namespace PeakCSR
                     LogTailWindow.OpenDefault();
                 }
             }
+#endif
         }
 
         // 历史 PB 重扫只做一次, 用标记文件守住
@@ -324,7 +335,9 @@ namespace PeakCSR
 
         private void OnDestroy()
         {
+#if PCSR_DEV
             LogTailWindow.Close();
+#endif
             // 国旗 Sprite/Texture2D 是静态缓存, 不随 UI 树销毁, 这里显式释放
             FlagSprites.Clear();
             // 手册内二维码图片同理

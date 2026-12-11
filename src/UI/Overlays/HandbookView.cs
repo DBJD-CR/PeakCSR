@@ -530,6 +530,8 @@ namespace PeakCSR
                     g.InfoLineRefreshable("", delegate { return DescribeActiveBase(); });
                 }));
 
+#if PCSR_DEV
+            // 高级 · 诊断: 仅开发构建出现的排障入口, 发布包不显示该分组
             flow.Advance(BuildSettingGroup(flow,
                 CsrLoc.T("handbook.set.sec.advanced"),
                 delegate (PcsrSettingsFlow g)
@@ -548,6 +550,7 @@ namespace PeakCSR
                     g.Key(CsrLoc.T("handbook.set.logkey.title"), CsrLoc.T("handbook.set.logkey.desc"),
                         plugin.LogWindowHotkey, BeginCapture);
                 }));
+#endif
 
             flow.Advance(BuildSettingGroup(flow,
                 CsrLoc.T("handbook.set.sec.dev"),

@@ -12,6 +12,19 @@
     <PcsrSkipGameRefs Condition="'$(PcsrSkipGameRefs)' == ''">false</PcsrSkipGameRefs>
   </PropertyGroup>
 
+  <!-- 开发构建: 追加 PCSR_DEV, 打开仅开发者使用的诊断能力 (实时日志窗口) -->
+  <!-- 必须是追加而非覆盖, 否则会抹掉 SDK 默认的 TRACE/RELEASE 等常量 -->
+  <!-- 用法: build.ps1 -Dev; 上传 Thunderstore 的包禁止带此开关 -->
+  <PropertyGroup Condition="'$(PcsrDevBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);PCSR_DEV</DefineConstants>
+  </PropertyGroup>
+
+  <!-- 实时日志窗口整个文件只在开发构建参与编译 -->
+  <!-- 不用 #if 是因为文件内含行首 # 的 PowerShell 注释, 禁用区内会被当成预处理指令报错 -->
+  <ItemGroup Condition="'$(PcsrDevBuild)' != 'true'">
+    <Compile Remove="src\UI\Diagnostics\LogTailWindow.cs" />
+  </ItemGroup>
+
   <!-- 路径优先级 (与 build.ps1 完全一致): 环境变量 > local.props > 内置默认 -->
   <!-- 环境变量值先存一份, local.props 导入后再拉回来, 保证环境变量始终优先 -->
   <PropertyGroup>

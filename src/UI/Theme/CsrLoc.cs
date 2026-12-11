@@ -492,12 +492,14 @@ namespace PeakCSR
             { "handbook.set.sfx.desc", "倒计时、胜负、投票、PB 突破与按钮点击音效的总开关。" },
             { "handbook.set.vol.title", "音效音量" },
             { "handbook.set.vol.desc", "PCSR 音效的音量系数，与游戏本体音效滑条相乘。" },
+#if PCSR_DEV
             { "handbook.set.logopen.title", "启动时打开实时日志窗口" },
             { "handbook.set.logopen.desc", "启动游戏时额外拉起一个跟随 BepInEx 日志的终端窗口。" },
             { "handbook.set.logfilter.title", "日志窗口仅显示 PCSR 日志" },
             { "handbook.set.logfilter.desc", "只保留含 [PeakCSR] 的行，便于快速定位问题。" },
             { "handbook.set.logkey.title", "日志窗口快捷键" },
             { "handbook.set.logkey.desc", "需同时按住 Ctrl，即 Ctrl + 该键。默认为 F9。" },
+#endif
             { "handbook.set.toggle.on", "开启" },
             { "handbook.set.toggle.off", "关闭" },
             { "handbook.set.key.capture", "请按键…" },
@@ -1036,12 +1038,14 @@ namespace PeakCSR
             { "handbook.set.sfx.desc", "Master switch for countdown, win/loss, vote, PB break and button click sounds." },
             { "handbook.set.vol.title", "SFX volume" },
             { "handbook.set.vol.desc", "Volume multiplier for PCSR sounds, applied on top of the game's own SFX slider." },
+#if PCSR_DEV
             { "handbook.set.logopen.title", "Open live log window on startup" },
             { "handbook.set.logopen.desc", "Launch an extra terminal window tailing the BepInEx log when the game starts." },
             { "handbook.set.logfilter.title", "Live log shows PCSR lines only" },
             { "handbook.set.logfilter.desc", "Keep only lines containing [PeakCSR] to locate issues fast." },
             { "handbook.set.logkey.title", "Log window hotkey" },
             { "handbook.set.logkey.desc", "Hold Ctrl together with this key, i.e. Ctrl + key. Default is F9." },
+#endif
             { "handbook.set.toggle.on", "On" },
             { "handbook.set.toggle.off", "Off" },
             { "handbook.set.key.capture", "Press a key..." },

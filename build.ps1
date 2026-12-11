@@ -3,7 +3,10 @@ param(
     # 跳过图标生成、Profile 部署、音效部署与 mods.yml 同步, 仅编译并打出 Thunderstore zip
     [switch]$SkipDeploy,
     # 无游戏 DLL 环境的轻量模式: 不编译, 只校验 csproj 求值与版本号生成链路
-    [switch]$SkipGameRefs
+    [switch]$SkipGameRefs,
+    # 开发构建: 定义 PCSR_DEV, 把实时日志窗口等诊断工具编进 dll。
+    # 仅供本地排障, 该模式下不产出 Thunderstore zip (含调试代码, 禁止上传)
+    [switch]$Dev
 )
 
 $ErrorActionPreference = "Stop"
@@ -136,9 +139,15 @@ if (-not $SkipDeploy) {
 $outDll = Join-Path $BinDir "PeakCSR.dll"
 
 Write-Host "[PeakCSR] Building with modern .NET SDK..." -ForegroundColor Cyan
-& dotnet build $csproj -c Release -o $BinDir --nologo -v minimal
+$buildArgs = @($csproj, "-c", "Release", "-o", $BinDir, "--nologo", "-v", "minimal")
+# PCSR_DEV 只在开发构建里注入, csproj 内部按追加方式合并到 DefineConstants
+if ($Dev) { $buildArgs += "-p:PcsrDevBuild=true" }
+& dotnet build @buildArgs
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet build failed with exit code: $LASTEXITCODE"
+}
+if ($Dev) {
+    Write-Host "[PeakCSR] 开发构建: 已定义 PCSR_DEV (含实时日志窗口)" -ForegroundColor DarkYellow
 }
 
 # 1. 生成专属图标
@@ -209,6 +218,11 @@ if (-not $SkipDeploy) {
 }
 
 # 3. 打包标准 Thunderstore .zip
+# 开发构建含调试工具, Thunderstore 明确拒收, 这里直接不放行
+if ($Dev) {
+    Write-Host "[PeakCSR] 已跳过 Thunderstore 打包 (-Dev 构建仅供本地调试, 禁止上传)" -ForegroundColor DarkYellow
+    return
+}
 $zipPath = Join-Path $BinDir "$PackageName-$Version.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 $tempPack = Join-Path $BinDir "_pack_temp"

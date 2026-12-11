@@ -56,10 +56,13 @@ namespace PeakCSR
         public const int EndpointRelay = EndpointAuto;
         public readonly ConfigEntry<int> CloudEndpointMode;
 
+#if PCSR_DEV
         // 日志窗口: 启动游戏时自动拉一个独立终端实时 tail BepInEx/LogOutput.log
+        // 仅开发构建存在, 发布包不含此功能 (Thunderstore 不接受遗留调试工具)
         public readonly ConfigEntry<bool> LogWindowAutoOpen;
         public readonly ConfigEntry<bool> LogWindowFilterPeakCsr;
         public readonly ConfigEntry<KeyCode> LogWindowHotkey;
+#endif
 
         // ===== 音效 =====
         // 总开关: 关掉后 PcsrSfx.Play 一律直接返回, 连加载都省了
@@ -146,10 +149,12 @@ namespace PeakCSR
                 PcsrLog.LogWarning("[PeakCSR] 详细请求日志复位失败: " + ex.Message);
             }
 
+#if PCSR_DEV
             LogWindowAutoOpen = file.Bind("Logging", "AutoOpenLogWindow", true, "启动游戏时自动打开一个实时日志终端窗口 (tail BepInEx/LogOutput.log)");
             LogWindowFilterPeakCsr = file.Bind("Logging", "LogWindowFilterPeakCsr", true, "日志窗口只显示含 [PeakCSR] 的行, 关掉则显示完整日志");
             // 组合键需在代码里判定 Ctrl 修饰, 这里只存主键
             LogWindowHotkey = file.Bind("Logging", "LogWindowHotkey", KeyCode.F9, "手动开关实时日志窗口的快捷键 (需同时按住 Ctrl, 即 Ctrl + 该键)");
+#endif
 
             EnableSfx = file.Bind("Audio", "EnableSfx", true, "true = 启用 PCSR 音效 (倒计时/胜负/投票/断线/PB/UI 点击等)");
             SfxVolume = file.Bind("Audio", "SfxVolume", 0.8f,
