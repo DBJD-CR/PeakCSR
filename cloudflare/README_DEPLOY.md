@@ -218,15 +218,15 @@ $env:PCSR_ADMIN_TOKEN = "你设置的ADMIN_TOKEN"
 
 ---
 
-## 附：实时日志窗口
+## 附：查看日志
 
 游戏进程本身没有控制台窗口，日志只写进 `BepInEx/LogOutput.log`。
-本插件内置了一个日志跟随窗口，配置在 `com.peakcsr.ranked1v1.cfg` 的 `[Logging]` 段：
+**发布包不包含任何内置日志窗口**（Thunderstore 不接受遗留调试工具），查看日志请用以下方式：
 
-| 配置项 | 默认值 | 说明 |
-| --- | --- | --- |
-| `AutoOpenLogWindow` | `true` | 启动游戏时自动弹一个独立终端，实时 tail 日志文件 |
-| `LogWindowFilterPeakCsr` | `true` | 只显示含 `[PeakCSR]` 的行，关掉则显示完整日志 |
-| `LogWindowHotkey` | `F9` | 配合 **Ctrl** 使用，即 `Ctrl + F9` 开关日志窗口 |
+- Thunderstore Mod Manager / r2modman 的 **Log Output** 面板（推荐，实时刷新）
+- 编辑器直接打开 `BepInEx/LogOutput.log`
+- 需要终端跟随时（本地开发构建可用 `.\build.ps1 -Dev`，会额外编入实时日志窗口）：
 
-> 想看原版 RANKED 的日志就把 `LogWindowFilterPeakCsr` 设为 `false`。
+```powershell
+Get-Content "BepInEx\LogOutput.log" -Wait -Tail 200
+```
