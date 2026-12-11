@@ -28,7 +28,7 @@
 </p>
 
 > [!TIP]
-> **☕ 如果 PeakCSR 给你带来了更好的游戏竞速体验，欢迎到 [爱发电](https://afdian.com/a/pancakeslabs) 请作者喝一杯奶茶。**
+> **🧋 如果 PeakCSR 给你带来了更好的游戏竞速体验，欢迎到 [爱发电](https://afdian.com/a/pancakeslabs) 请作者喝一杯奶茶。**
 > 本模组完全免费、无任何付费解锁，赞助纯属自愿，不会影响任何游戏内容与更新节奏。也可以直接访问 [PeakCSR 门户网站](https://pcsr.dbjd.cafenya.top) 查看实时天梯。
 
 [![Moe Counter](https://count.getloli.com/get/@DBJD-CR9?theme=moebooru)](https://github.com/DBJD-CR/PeakCSR)
@@ -211,11 +211,20 @@ PCSR 采用与原版 `PEAK RANKED` 完全一致的原生视觉语言（蓝白标
 | --- | --- |
 | **点击主菜单右侧 `PCSR 1v1` 木牌** | 打开 PCSR 排位中心主窗口 |
 | **`F10`**（可在「PCSR 手册 → 模组设置」中修改） | 随时打开 / 关闭 PCSR 排位中心主窗口 |
-| **`Ctrl + F9`** | 手动打开 / 关闭独立 PowerShell 实时日志跟随窗口 |
 | **`Esc`** | 关闭当前打开的 PCSR 排位窗口、全服天梯榜、战报详情、个人资料卡或 PCSR 手册 |
 | **标题栏 `中文 / EN` 按钮** | 运行时原地热切换简体中文 / 英文界面 |
 | **标题栏 `我的档案`** | 打开三页签玩家资料卡：支持修改专属昵称、最爱/最讨厌群系和玩家国籍 |
 | **标题栏 `PCSR 手册`** | 打开四页签手册：快速开始 / 赛制与规则 / 模组设置 / 关于 PCSR，底部常驻显示云端状态与模组版本 |
+
+### 🖼️ 界面预览
+
+<img src="https://github.com/user-attachments/assets/f3031dfc-8d2b-46d6-b011-5849ef1ed325" width="100%" alt="排位中心" />
+
+<img src="https://github.com/user-attachments/assets/b7bb48af-6fa6-4cb4-839f-9852750ae48f" width="100%" alt="天梯榜" />
+
+<img src="https://github.com/user-attachments/assets/16b2e4ef-d853-4a37-b779-cb97742ffc3a" width="100%" alt="个人档案" />
+
+<img src="https://github.com/user-attachments/assets/d223b866-7c10-482f-80f9-004f85edb576" width="100%" alt="结算页面" />
 
 ## 💡 模组使用建议与网络说明
 
@@ -248,9 +257,6 @@ PCSR 采用与原版 `PEAK RANKED` 完全一致的原生视觉语言（蓝白标
 | 常规 | `[General]` | `PreferChineseUi` | `true` | 启动时默认使用的界面语言（游戏内可随时点按钮热切中英） |
 | 常规 | `[Audio]` | `EnableSfx` | `true` | 启用 PCSR 模组内音效 |
 | 常规 | `[Audio]` | `SfxVolume` | `0.8` | PCSR 音效全局音量系数（`0.0 ~ 1.0`），与游戏原生音效滑条相乘 |
-| 高级 · 诊断 | `[Logging]` | `AutoOpenLogWindow` | `true` | 启动游戏时是否自动拉起独立终端实时跟随 `BepInEx/LogOutput.log` |
-| 高级 · 诊断 | `[Logging]` | `LogWindowFilterPeakCsr` | `true` | 实时日志窗口是否仅过滤显示包含 `[PeakCSR]` 的日志行 |
-| 高级 · 诊断 | `[Logging]` | `LogWindowHotkey` | `F9` | 手动开关实时日志窗口的主键（需配合 `Ctrl` 使用，即 `Ctrl + F9`） |
 
 ## 📦 安装与本地构建指南
 
@@ -273,6 +279,10 @@ PCSR 采用与原版 `PEAK RANKED` 完全一致的原生视觉语言（蓝白标
 
 # 2. 执行一键编译、logo生成、音效部署、Thunderstore 打包与 mods.yml 同步脚本
 .\build.ps1
+
+# 3. 本地排障用开发构建：额外定义 PCSR_DEV 宏，编入实时日志窗口（跟随 LogOutput.log）
+#    该模式不会生成 Thunderstore zip，仅供自己调试
+.\build.ps1 -Dev
 ```
 
 构建完成后，产物将自动部署至你的 Thunderstore Profile `BepInEx/plugins/DBJD-CR-PeakCSR/` 目录，并在 `bin/` 下生成标准发布包。

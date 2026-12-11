@@ -28,7 +28,7 @@
 </p>
 
 > [!TIP]
-> **☕ If PeakCSR made your ranked climbs more fun, you are welcome to buy the author a coffee on [Afdian](https://afdian.com/a/pancakeslabs).**
+> **🧋 If PeakCSR made your ranked climbs more fun, you are welcome to buy the author a bubble tea on [Afdian](https://afdian.com/a/pancakeslabs).**
 > The mod is completely free with no paid unlocks - donations are entirely voluntary and never affect gameplay or the update cadence. You can also browse the live ladder on the [PeakCSR Portal](https://pcsr.dbjd.cafenya.top).
 
 [![Moe Counter](https://count.getloli.com/get/@DBJD-CR9?theme=moebooru)](https://github.com/DBJD-CR/PeakCSR)
@@ -211,11 +211,20 @@ PCSR adopts the exact same native visual language as `PEAK RANKED` (blue-and-whi
 | --- | --- |
 | **Click the `PCSR 1v1` sign on the main menu** | Open the PCSR Ranked Center main window |
 | **`F10`** *(rebindable in `PCSR Manual → Mod Settings`)* | Toggle the PCSR Ranked Center window at any time |
-| **`Ctrl + F9`** | Manually toggle the standalone PowerShell live log tail window |
 | **`Esc`** | Close the currently open PCSR Ranked Center, Leaderboard, Match Report, Profile Card, or PCSR Manual |
 | **Title Bar `中文 / EN` Button** | Hot-swap UI language between Simplified Chinese and English at runtime |
 | **Title Bar `My Profile` Button** | Open the 3-tab Player Profile Card: customize your nickname, favorite/disliked biomes, and country flag |
 | **Title Bar `PCSR Manual` Button** | Open the 4-tab manual: Quick Start / Rulesets & Rating / Mod Settings / About PCSR, with live cloud status and mod version in the footer |
+
+### 🖼️ Interface Preview
+
+<img src="https://github.com/user-attachments/assets/f3031dfc-8d2b-46d6-b011-5849ef1ed325" width="100%" alt="Ranked Center" />
+
+<img src="https://github.com/user-attachments/assets/b7bb48af-6fa6-4cb4-839f-9852750ae48f" width="100%" alt="Leaderboard" />
+
+<img src="https://github.com/user-attachments/assets/16b2e4ef-d853-4a37-b779-cb97742ffc3a" width="100%" alt="Player Profile" />
+
+<img src="https://github.com/user-attachments/assets/d223b866-7c10-482f-80f9-004f85edb576" width="100%" alt="Match Result" />
 
 ## 💡 Usage Tips & Network Notes
 
@@ -248,9 +257,6 @@ Common options are built directly into the in-game **`PCSR Manual → Mod Settin
 | General | `[General]` | `PreferChineseUi` | `true` | Default UI language on startup (can be hot-swapped in-game at any time) |
 | General | `[Audio]` | `EnableSfx` | `true` | Enable custom PCSR sound effects |
 | General | `[Audio]` | `SfxVolume` | `0.8` | Global volume multiplier for PCSR sound effects (`0.0 ~ 1.0`), multiplied with the game's master SFX slider |
-| Advanced · Diagnostics | `[Logging]` | `AutoOpenLogWindow` | `true` | Automatically open a standalone terminal window tailing `BepInEx/LogOutput.log` on game launch |
-| Advanced · Diagnostics | `[Logging]` | `LogWindowFilterPeakCsr` | `true` | Filter the live log window to only display lines containing `[PeakCSR]` |
-| Advanced · Diagnostics | `[Logging]` | `LogWindowHotkey` | `F9` | Primary key to manually toggle the live log window (used with `Ctrl`, i.e., `Ctrl + F9`) |
 
 ## 📦 Installation & Local Build Guide
 
@@ -273,6 +279,10 @@ This project is built with the modern `.NET SDK` (targeting `netstandard2.1`). T
 
 # 2. Run the all-in-one build, logo generation, audio deployment, Thunderstore packaging & mods.yml sync script
 .\build.ps1
+
+# 3. Developer build for local troubleshooting: defines PCSR_DEV and compiles in the
+#    live log window (tails LogOutput.log). No Thunderstore zip is produced in this mode.
+.\build.ps1 -Dev
 ```
 
 Once built, artifacts are automatically deployed to your Thunderstore Profile under `BepInEx/plugins/DBJD-CR-PeakCSR/`, and a standard release package is generated in `bin/`.
