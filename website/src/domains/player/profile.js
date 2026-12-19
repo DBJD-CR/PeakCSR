@@ -1,29 +1,34 @@
 import { clockMs, dateTime, integer, modeWinRate, percent, record, streak, winRate } from "../../core/format.js";
 import { esc, flag, icon } from "../../core/dom.js";
 import {
-  biomeLabel, computeBpt, displayName, formatInfo,
+  biomeInfo, biomeLabel, computeBpt, displayName, formatInfo,
   pbMap, playstyleInfo, resolveEndReason, tierInfo, TRACKABLE_BIOMES
 } from "../../core/game.js";
 import { gradePill } from "../../core/grade.js";
 import { renderClockHtml, renderEloChangeHtml, renderMatchTimeHtml } from "../match/view.js";
 
 export function profileHero(player, rank) {
-  const state = streak(player.streak);
   const tier = tierInfo(player.tier);
   const progress = Math.min(1, Math.max(0, Number(player.tier?.progress01) || 0));
   const floor = integer(player.tier?.tierFloor);
   const ceiling = integer(player.tier?.tierCeil);
+  const country = String(player.country || "").trim();
+  const flagHtml = country ? flag(country) : "";
   return `<section class="profile-hero notice-sheet enter" aria-labelledby="profile-name" style="--tier:${tier.hex}">
     <div class="profile-band"><span class="profile-rank">${icon("flag")} ${rank ? `天梯排名 #${integer(rank)}` : "天梯攀登者"} · ${esc(tier.name)}</span><span class="profile-band-code">CLIMBER DOSSIER</span></div>
     <div class="profile-body">
-      <div class="profile-identity">
-        <h1 class="profile-name" id="profile-name">${esc(displayName(player))}</h1>
-        <div class="profile-subline"><span>${esc(record(player))}</span><span class="${state.className}">${state.icon} ${esc(state.text)}</span><span>最长 ${integer(player.best_streak)} 连胜</span><span>累计 ${integer(player.wins) + integer(player.losses) + integer(player.draws)} 局</span></div>
-        ${player.country ? `<div class="profile-country">国籍 ${flag(player.country)} <span class="country-code">${esc(player.country)}</span></div>` : ""}
+      <div class="profile-id-row">
+        <h1 class="profile-name" id="profile-name">${flagHtml}${esc(displayName(player))}</h1>
       </div>
-      <div class="profile-elo-block"><div class="profile-elo" style="color:${tier.hex}">${integer(player.elo)}</div><div class="profile-elo-label">CURRENT ELO</div><div class="profile-peak">历史最高 ELO ${integer(player.peak_elo)}</div></div>
+      <div class="profile-main-row">
+        <div class="profile-elo-block"><div class="profile-elo-label">当前 ELO</div><div class="profile-elo" style="color:${tier.hex}">${integer(player.elo)}</div></div>
+        ${profileCells(player)}
+      </div>
+      <div class="profile-foot-row">
+        <div class="profile-peak"><span>历史最高 ELO</span><strong>${integer(player.peak_elo)}</strong></div>
+        ${player.tier ? `<div class="profile-tier-block"><div class="profile-tier" aria-label="段位进度 ${percent(progress)}"><i style="width:${percent(progress)}"></i></div><div class="profile-tier-note"><span>${floor} ELO</span><span>距离下一段位 · ${percent(progress)}</span><span>${ceiling} ELO</span></div></div>` : ""}
+      </div>
     </div>
-    ${player.tier ? `<div class="profile-tier" aria-label="段位进度 ${percent(progress)}"><i style="width:${percent(progress)}"></i></div><div class="profile-tier-note"><span>${floor} ELO</span><span>距离下一段位 · ${percent(progress)}</span><span>${ceiling} ELO</span></div>` : ""}
   </section>`;
 }
 
@@ -31,12 +36,12 @@ export function profileCells(player) {
   const rate = winRate(player);
   const state = streak(player.streak);
   const total = integer(player.wins) + integer(player.losses) + integer(player.draws);
-  return `<aside class="profile-summary" aria-labelledby="profile-summary-title"><div class="eyebrow">FIELD NOTES</div><h2 id="profile-summary-title">战绩速览</h2><div class="profile-cells">
+  return `<div class="profile-quick-stats">
     <div class="profile-cell"><span>总战绩</span><strong>${total} 场</strong><small>${esc(record(player))}</small></div>
     <div class="profile-cell"><span>当前胜率</span><strong>${rate}%</strong><div class="winrate-track" aria-label="胜率 ${rate}%"><i style="width:${rate}%"></i></div></div>
-    <div class="profile-cell"><span>近期表现</span><strong class="${state.className}">${state.icon} ${esc(state.text)}</strong><small>按最近连续对局计算</small></div>
-    <div class="profile-cell"><span>最长连胜</span><strong>${integer(player.best_streak)}</strong><small>个人最佳纪录</small></div>
-  </div></aside>`;
+    <div class="profile-cell"><span>近期表现</span><strong class="${state.className}">${state.icon} ${esc(state.text)}</strong></div>
+    <div class="profile-cell"><span>最长连胜</span><strong>${integer(player.best_streak)}</strong></div>
+  </div>`;
 }
 
 function favoriteText(value, formatter) {
@@ -46,23 +51,33 @@ function favoriteText(value, formatter) {
   return formatter(n);
 }
 
+function biomeValue(value) {
+  if (value === undefined || value === null) return { label: "暂无数据", hex: "" };
+  const n = Number(value);
+  if (!Number.isFinite(n)) return { label: "暂无数据", hex: "" };
+  if (n < 0) return { label: "未设置", hex: "" };
+  const info = biomeInfo(n);
+  return { label: info ? info.name : biomeLabel(n), hex: info ? info.hex : "" };
+}
+
 export function preferencePanel(player) {
-  const favMap = favoriteText(player.favorite_map, (n) => (n >= 0 ? biomeLabel(n) : "未设置"));
-  const dislikeMap = favoriteText(player.disliked_map, (n) => (n >= 0 ? biomeLabel(n) : "未设置"));
+  const favMap = biomeValue(player.favorite_map);
+  const dislikeMap = biomeValue(player.disliked_map);
   const hasFavAscent = player.favorite_ascent !== undefined && player.favorite_ascent !== null && Number.isFinite(Number(player.favorite_ascent)) && Number(player.favorite_ascent) > -900;
   const favAscentHtml = hasFavAscent ? gradePill(Number(player.favorite_ascent)) : `<span>暂无数据</span>`;
   const favFormat = favoriteText(player.favorite_format, (n) => (n >= 0 ? formatInfo(n).name : "暂无数据"));
+  const biomeCell = (label, cell) => `<article class="pref-cell"><span>${label}</span><strong class="${cell.hex ? "pref-biome" : ""}"${cell.hex ? ` style="--biome:${cell.hex}"` : ""}>${esc(cell.label)}</strong></article>`;
   return `<section class="pref-section notice-sheet enter" aria-labelledby="pref-title">
     <div class="sheet-head"><div class="section-heading section-compact"><div><div class="eyebrow">CLIMBER PREFERENCES</div><h2 id="pref-title">偏好与昵称</h2>
       <p>昵称、最爱群系、最讨厌群系与国籍由玩家在游戏内资料卡的「偏好设置」里自行填写，其余由对局统计推导。</p></div></div></div>
     <div class="perforation" aria-hidden="true"></div>
     <div class="pref-grid">
-      <article class="pref-cell"><span>PCSR 昵称</span><strong>${esc(String(player.nickname || "").trim() || "沿用 Steam 名")}</strong><small>全服唯一，24 小时可改一次</small></article>
-      <article class="pref-cell"><span>最爱群系</span><strong>${esc(favMap)}</strong><small>可自选偏好</small></article>
-      <article class="pref-cell"><span>最讨厌群系</span><strong>${esc(dislikeMap)}</strong><small>不能与最爱相同</small></article>
-      <article class="pref-cell"><span>最常玩难度</span><strong>${favAscentHtml}</strong><small>按场次统计推导</small></article>
-      <article class="pref-cell"><span>最常玩模式</span><strong>${esc(favFormat)}</strong><small>按场次统计推导</small></article>
-      <article class="pref-cell"><span>国籍</span><strong>${flag(player.country)}<span>${esc(String(player.country || "").trim() || "未设置")}</span></strong><small>用于榜单国旗展示</small></article>
+      <article class="pref-cell"><span>PCSR 昵称</span><strong>${esc(String(player.nickname || "").trim() || "沿用 Steam 名")}</strong></article>
+      ${biomeCell("最爱群系", favMap)}
+      ${biomeCell("最讨厌群系", dislikeMap)}
+      <article class="pref-cell"><span>最常玩难度</span><strong>${favAscentHtml}</strong></article>
+      <article class="pref-cell"><span>最常玩模式</span><strong>${esc(favFormat)}</strong></article>
+      <article class="pref-cell"><span>国籍</span><strong>${flag(player.country)}<span>${esc(String(player.country || "").trim() || "未设置")}</span></strong></article>
     </div>
   </section>`;
 }
@@ -130,7 +145,7 @@ export function pbBestSection(player, pbs, playstyle) {
       <div>
         <div class="eyebrow">PERSONAL BESTS${pure ? " · PURE BODY" : ""}</div>
         <h2 id="pb-title">${pure ? "纯体术 · " : ""}最佳时间</h2>
-        <p>与游戏内资料卡的 PB 台账完全同源：${playstyleInfo(ps).note}。</p>
+        <p>与游戏内资料卡的 PB 台账完全同源${pure ? `：${esc(playstyleInfo(ps).note)}` : ""}。</p>
       </div>
       <div class="pill-group" role="group" aria-label="玩法切换">
         <button type="button" class="pill${ps === 0 ? " selected" : ""}" aria-pressed="${ps === 0}" data-pb-playstyle="0">标准</button>

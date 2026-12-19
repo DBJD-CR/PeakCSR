@@ -13,7 +13,7 @@ import { bindMatchFeed } from "./domains/match/detail.js";
 import { searchPanel, searchResults } from "./domains/player/search.js";
 import {
   buildHistoryMetaMap, filterHistory, historyCard, historyFilters, modeGrid, pbBestSection,
-  preferencePanel, profileCells, profileHero
+  preferencePanel, profileHero
 } from "./domains/player/profile.js";
 import { mountEloChart } from "./domains/player/chart.js";
 import { presenceCard, presenceTrend, mountPresenceChart } from "./domains/presence/view.js";
@@ -682,7 +682,6 @@ function paintProfile(version) {
         <div class="chart-head"><div><div class="eyebrow">ALTITUDE LOG</div><h2 id="elo-chart-title">ELO 攀爬曲线</h2></div><span class="chart-change ${change >= 0 ? "up" : "down"}">${ratedHistory.length ? `${change >= 0 ? "+" : "−"}${Math.abs(change)} ELO` : "暂无变化"}</span></div>
         ${ratedHistory.length ? `<div class="chart-wrap"><canvas id="elo-chart"></canvas></div><div class="chart-axis-note"><span>${esc(fullTime(ratedHistory[0].settledAt))}</span><span>悬停、触控或方向键查看每场</span><span>${esc(fullTime(ratedHistory[ratedHistory.length - 1].settledAt))}</span></div>` : emptyState("曲线等待第一笔记录", "完成一场计分对局后，这里会画出你的高度变化。")}
       </section>
-      ${profileCells(player)}
     </div>
     <div id="pb-panel">${pbBestSection(player, pbs, pbPlaystyle)}</div>
     <section class="page-section mode-section notice-sheet enter" aria-labelledby="mode-title"><div class="sheet-head"><div class="section-heading section-compact"><div><div class="eyebrow">ROUTES & MODES</div><h2 id="mode-title">不同山路的成绩</h2><p>三大赛制的胜负与胜率分布。</p></div></div></div><div class="perforation" aria-hidden="true"></div>${modeGrid(player)}</section>
