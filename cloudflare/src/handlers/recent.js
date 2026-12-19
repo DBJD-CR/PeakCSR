@@ -22,7 +22,8 @@ export async function handleRecentMatches(url, env) {
           s.biome_code, s.end_reason, s.segment_weights,
           CASE
             WHEN s.duration_ms > 0 THEN s.duration_ms
-            WHEN s.winner_progress >= 0.999 AND sp.winner_splits IS NOT NULL AND length(sp.winner_splits) > 2
+            WHEN (s.winner_progress >= 0.999 OR s.end_reason = 'summit')
+              AND sp.winner_splits IS NOT NULL AND length(sp.winner_splits) > 2
               THEN COALESCE(json_extract(sp.winner_splits, '$[' || (json_array_length(sp.winner_splits) - 1) || '].cumMs'), 0)
             ELSE s.duration_ms
           END AS duration_ms,

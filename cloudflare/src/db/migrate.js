@@ -1,19 +1,19 @@
 // D1 数据库自动初始化与增量迁移 (冷启动自检, 幂等且并发安全)
 //
 // 适用场景:
-//   - 运维直接 `wrangler deploy` 发布新版 Worker, 无需手工在 D1 Console 粘贴 ALTER SQL
+//   - 运维直接 wrangler deploy 发布新版 Worker, 无需手工在 D1 Console 粘贴 ALTER SQL
 //   - 全新空库: 自动创建全套最新表与索引
 //   - 任意历史版本旧库: 按表结构实况补齐缺表/缺列/复合主键重建/索引
 //
 // 性能与并发策略:
-//   - isolate 级缓存 `_readyVersion`: 检查通过后后续请求 0 次 D1 查询
-//   - 同 isolate 并发冷启动: 共享 `_inFlight` Promise, 不重复执行
-//   - 正常冷启动快速路径: 单条 SELECT 同时校验迁移版本与核心业务表完整性
-//   - 多 isolate 并发迁移:
-//       * CREATE TABLE/INDEX 均带 IF NOT EXISTS, 天然幂等
-//       * ALTER TABLE ADD COLUMN 先查 pragma_table_info 缺失才执行, 并忽略并发 duplicate column name
-//       * player_pbs 主键重建放入单个原子 db.batch() 事务, 首条严格 INSERT 版本号作为主键卫兵,
-//         确保并发竞争时只有一个事务能提交, 其余自动回滚, 绝不丢数据
+//   isolate 级缓存 _readyVersion: 检查通过后后续请求 0 次 D1 查询
+//   同 isolate 并发冷启动: 共享 `_inFlight` Promise, 不重复执行
+//   正常冷启动快速路径: 单条 SELECT 同时校验迁移版本与核心业务表完整性
+//   多 isolate 并发迁移:
+//       CREATE TABLE/INDEX 均带 IF NOT EXISTS, 天然幂等
+//       ALTER TABLE ADD COLUMN 先查 pragma_table_info 缺失才执行, 并忽略并发 duplicate column name
+//       player_pbs 主键重建放入单个原子 db.batch() 事务, 首条严格 INSERT 版本号作为主键卫兵,
+//       确保并发竞争时只有一个事务能提交, 其余自动回滚, 绝不丢数据
 
 const REQUIRED_TABLES = [
   "players",
@@ -232,6 +232,157 @@ const MIGRATIONS = [
         { name: "winner_aff_stats", def: "winner_aff_stats TEXT NOT NULL DEFAULT ''" },
         { name: "loser_aff_stats", def: "loser_aff_stats TEXT NOT NULL DEFAULT ''" },
       ]);
+    },
+  },
+  {
+    version: 9,
+    name: "heal_summit_progress_duration",
+    async up(db) {
+      // 历史脏行修复: 败方迟到上报把赛中观测到的胜方进度 (0.99x) 写进了 settled_matches,
+      // 导致已登顶的胜方被误判为未完赛, duration_ms 被丢弃成 0。
+      // 胜方本人上报过登顶 (reporter_progress >= 0.999) 的局, 补回进度与完赛用时。
+      await db
+        .prepare(
+          `UPDATE settled_matches
+              SET winner_progress = CASE
+                    WHEN winner_progress < 0.999 THEN (
+                      SELECT MAX(r.reporter_progress) FROM match_reports r
+                       WHERE r.invite_code = settled_matches.invite_code
+                         AND r.seed = settled_matches.seed
+                         AND r.reporter_steam_id = settled_matches.winner_steam_id
+                         AND r.is_void = 0
+                    )
+                    ELSE winner_progress
+                  END,
+                  duration_ms = CASE
+                    WHEN COALESCE(duration_ms, 0) <= 0 THEN COALESCE((
+                      SELECT MAX(r.duration_ms) FROM match_reports r
+                       WHERE r.invite_code = settled_matches.invite_code
+                         AND r.seed = settled_matches.seed
+                         AND r.reporter_steam_id = settled_matches.winner_steam_id
+                         AND r.is_void = 0
+                    ), 0)
+                    ELSE duration_ms
+                  END,
+                  end_reason = 'summit'
+            WHERE is_void = 0
+              AND (winner_progress < 0.999 OR COALESCE(duration_ms, 0) <= 0)
+              AND EXISTS (
+                SELECT 1 FROM match_reports r
+                 WHERE r.invite_code = settled_matches.invite_code
+                   AND r.seed = settled_matches.seed
+                   AND r.reporter_steam_id = settled_matches.winner_steam_id
+                   AND r.is_void = 0
+                   AND r.reporter_progress >= 0.999
+              )`,
+        )
+        .run();
+    },
+  },
+  {
+    version: 10,
+    name: "repair_sprint_two_biome_pbs",
+    async up(db) {
+      // 单群系路线 4 (火山+熔炉 / 雾沼+城塞) 连续两段:
+      // 历史客户端把整局用时合并记到了第一段的冲刺 PB, 第二段永远没有成绩。
+      // 用已落库的胜方分段重建这 4 个群系的冲刺 PB 与平均原料。
+      const { results } = await db
+        .prepare(
+          `SELECT s.winner_steam_id AS steam_id, s.playstyle, s.level_index, s.seed, s.ascent, s.settled_at,
+                  sp.winner_splits
+             FROM settled_matches s
+             JOIN match_splits sp ON sp.match_key = s.match_key
+            WHERE s.is_void = 0 AND s.format = 2 AND s.route >= 4
+              AND s.winner_progress >= 0.999 AND s.duration_ms > 0`,
+        )
+        .all();
+      const BIOME_BY_SPLIT_KEY = { CALDERA: 5, "THE KILN": 6, GLOOM: 7, "THE CITADEL": 8 };
+      const agg = new Map();
+      for (const row of results || []) {
+        let splits = [];
+        try {
+          splits = JSON.parse(String(row.winner_splits || "[]"));
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(splits) || splits.length < 2) continue;
+        const steamId = String(row.steam_id || "");
+        if (!steamId) continue;
+        const playstyle = Number(row.playstyle) || 0;
+        let prevCum = 0;
+        for (const it of splits) {
+          const key = String((it && it.key) || "")
+            .trim()
+            .toUpperCase();
+          const biome = BIOME_BY_SPLIT_KEY[key];
+          if (biome === undefined) continue;
+          const cum = parseInt(it.cumMs, 10) || 0;
+          if (cum <= prevCum) continue;
+          const seg = cum - prevCum;
+          prevCum = cum;
+          if (seg <= 0) continue;
+          const mapKey = `${steamId}|${playstyle}|${biome}`;
+          let cur = agg.get(mapKey);
+          if (!cur) {
+            cur = {
+              steamId,
+              playstyle,
+              biome,
+              bestMs: seg,
+              achievedAt: Number(row.settled_at) || 0,
+              levelIndex: Number(row.level_index) || 0,
+              seed: Number(row.seed) || 0,
+              ascent: Number(row.ascent) || 0,
+              finishes: 0,
+              totalMs: 0,
+            };
+            agg.set(mapKey, cur);
+          } else if (seg < cur.bestMs) {
+            cur.bestMs = seg;
+            cur.achievedAt = Number(row.settled_at) || 0;
+            cur.levelIndex = Number(row.level_index) || 0;
+            cur.seed = Number(row.seed) || 0;
+            cur.ascent = Number(row.ascent) || 0;
+          }
+          cur.finishes += 1;
+          cur.totalMs += seg;
+        }
+      }
+      const stmts = [];
+      for (const t of agg.values()) {
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO player_pbs
+                 (steam_id, category, sub_key, playstyle, time_ms, level_index, seed, ascent, format, achieved_at, finishes, total_ms)
+               VALUES (?, 2, ?, ?, ?, ?, ?, ?, 2, ?, ?, ?)
+               ON CONFLICT(steam_id, category, sub_key, playstyle) DO UPDATE SET
+                 time_ms = CASE WHEN excluded.time_ms < player_pbs.time_ms THEN excluded.time_ms ELSE player_pbs.time_ms END,
+                 level_index = CASE WHEN excluded.time_ms < player_pbs.time_ms THEN excluded.level_index ELSE player_pbs.level_index END,
+                 seed = CASE WHEN excluded.time_ms < player_pbs.time_ms THEN excluded.seed ELSE player_pbs.seed END,
+                 ascent = CASE WHEN excluded.time_ms < player_pbs.time_ms THEN excluded.ascent ELSE player_pbs.ascent END,
+                 format = 2,
+                 achieved_at = CASE WHEN excluded.time_ms < player_pbs.time_ms THEN excluded.achieved_at ELSE player_pbs.achieved_at END,
+                 finishes = excluded.finishes,
+                 total_ms = excluded.total_ms`,
+            )
+            .bind(
+              t.steamId,
+              t.biome,
+              t.playstyle,
+              t.bestMs,
+              t.levelIndex,
+              t.seed,
+              t.ascent,
+              t.achievedAt,
+              t.finishes,
+              t.totalMs,
+            ),
+        );
+      }
+      for (let i = 0; i < stmts.length; i += 100) {
+        await db.batch(stmts.slice(i, i + 100));
+      }
     },
   },
 ];

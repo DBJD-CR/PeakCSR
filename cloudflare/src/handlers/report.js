@@ -37,6 +37,15 @@ function numOf(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
+// 单侧进度取值: 本人自报优先, 本人实报缺失时才用对手观测兜底
+// 败方视角观测到的胜方进度是赛中采样, 常停在 0.99x 到不了 0.999,
+// 直接采信会把已登顶的胜方误判为未完赛并丢掉完赛用时
+function pickOwnProgress(selfReported, observedByOpponent) {
+  const self = Number(selfReported);
+  if (Number.isFinite(self) && self > 0) return clamp01(self);
+  return clamp01(observedByOpponent);
+}
+
 // 返回 { row, flagged, reason, blocking }
 function evaluateIntegrity(raw) {
   if (!raw || typeof raw !== "object") return { row: null, flagged: false, reason: "", blocking: false };
@@ -690,24 +699,35 @@ export async function handleMatchReport(body, env) {
     );
     await mergeLateMatchMeta(env, key, existingSettled, reporterId, seedType, biomeCode, endReason, segmentWeightsJson);
 
-    // 后到上报补齐胜者用时: 先到者若是败方自报 (duration_ms=0), 胜方迟到上报时补上
+    // 后到上报补正胜者进度与用时:
+    //   - 先到者是败方时, 落库的 winner_progress 可能来自败方赛中观测 (常停在 0.99x)
+    //   - 胜方本人迟到上报自报登顶 (>=0.999) 时, 把进度补回 0.999+ 并补上完赛用时
     const settledDuration = Number(existingSettled.duration_ms) || 0;
-    if (
-      !existingSettled.is_void &&
-      settledDuration <= 0 &&
+    const settledWinProgress = Number(existingSettled.winner_progress) || 0;
+    const reporterIsWinner =
+      !!winnerId && winnerId === existingSettled.winner_steam_id && reporterId === existingSettled.winner_steam_id;
+    const healedProgress = reporterIsWinner && reporterProgress >= 0.999 && settledWinProgress < 0.999;
+    const nextWinProgress = healedProgress ? Math.max(settledWinProgress, reporterProgress) : settledWinProgress;
+    const canBackfillDuration =
       durationMs > 0 &&
+      settledDuration <= 0 &&
       !!winnerId &&
       winnerId === existingSettled.winner_steam_id &&
-      Number(existingSettled.winner_progress) >= 0.999
-    ) {
+      nextWinProgress >= 0.999;
+    if (!existingSettled.is_void && (healedProgress || canBackfillDuration)) {
       try {
+        const nowSummit = healedProgress ? "summit" : "";
         await env.DB.prepare(
-          "UPDATE settled_matches SET duration_ms = ? WHERE match_key = ? AND is_void = 0 AND COALESCE(duration_ms, 0) <= 0",
+          `UPDATE settled_matches
+              SET winner_progress = CASE WHEN winner_progress < ? THEN ? ELSE winner_progress END,
+                  duration_ms = CASE WHEN COALESCE(duration_ms, 0) <= 0 THEN ? ELSE duration_ms END,
+                  end_reason = CASE WHEN ? <> '' THEN ? ELSE end_reason END
+            WHERE match_key = ? AND is_void = 0`,
         )
-          .bind(durationMs, key)
+          .bind(nextWinProgress, nextWinProgress, durationMs, nowSummit, nowSummit, key)
           .run();
       } catch (e) {
-        console.warn(`[report] 补写后到神者胜者用时失败 key=${key}: ${e && e.message ? e.message : e}`);
+        console.warn(`[report] 补正后到神者胜者进度/用时失败 key=${key}: ${e && e.message ? e.message : e}`);
       }
     }
 
@@ -1183,16 +1203,20 @@ export async function handleMatchReport(body, env) {
   if (reciprocal) {
     verifiedWinnerId = winnerId;
     verifyMethod = "dual_client_consensus";
+    // 双方进度各自取自本人实报, 对手观测只做缺失兜底
+    const oppSelfProgress = clamp01(oppReport.reporter_progress);
+    const oppObservedReporter = clamp01(oppReport.opponent_progress);
+    const oppSelfNadir = !!oppReport.reporter_entered_nadir;
     if (winnerId === reporterId) {
-      winnerProgress = reporterProgress;
-      loserProgress = opponentProgress;
+      winnerProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
+      loserProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
       winnerEnteredNadir = reporterEnteredNadir;
-      loserEnteredNadir = opponentEnteredNadir;
+      loserEnteredNadir = oppSelfNadir;
       settledDurationMs = durationMs;
     } else {
-      winnerProgress = opponentProgress;
-      loserProgress = reporterProgress;
-      winnerEnteredNadir = opponentEnteredNadir;
+      winnerProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
+      loserProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
+      winnerEnteredNadir = oppSelfNadir;
       loserEnteredNadir = reporterEnteredNadir;
       // 本上报方是败者: 用时取对手 (胜者) 那条上报的 durationMs
       settledDurationMs = Number(oppReport.duration_ms) || durationMs;
@@ -1208,20 +1232,22 @@ export async function handleMatchReport(body, env) {
     if (upstreamResult.verified && upstreamResult.winnerSteamId === winnerId) {
       verifiedWinnerId = winnerId;
       verifyMethod = upstreamResult.method || "vanilla_raceservice_cross_check";
-      // 上报方可能是败方, 进度必须按"谁是胜者"来映射, 不能直接按上报视角塞
+      // 上报方可能是败方, 进度必须按"谁是胜者"来映射, 且优先取本人实报进度
+      const oppSelfProgress = oppReport ? clamp01(oppReport.reporter_progress) : 0;
+      const oppObservedReporter = oppReport ? clamp01(oppReport.opponent_progress) : 0;
       if (winnerId === reporterId) {
-        winnerProgress = reporterProgress;
-        loserProgress = opponentProgress;
+        winnerProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
+        loserProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
         winnerEnteredNadir = reporterEnteredNadir;
-        loserEnteredNadir = opponentEnteredNadir;
+        loserEnteredNadir = oppReport ? !!oppReport.reporter_entered_nadir : opponentEnteredNadir;
         settledDurationMs = durationMs;
       } else {
-        winnerProgress = opponentProgress;
-        loserProgress = reporterProgress;
-        winnerEnteredNadir = opponentEnteredNadir;
+        winnerProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
+        loserProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
+        winnerEnteredNadir = oppReport ? !!oppReport.reporter_entered_nadir : opponentEnteredNadir;
         loserEnteredNadir = reporterEnteredNadir;
-        // 上游交叉验证时不一定能拿到对手上报行, 只能保守沿用本地上报用时
-        settledDurationMs = durationMs;
+        // 有胜方上报行时优先取它的用时, 否则沿用本地上报
+        settledDurationMs = Number(oppReport && oppReport.duration_ms) || durationMs;
       }
     } else if (upstreamResult && upstreamResult.reason) {
       // 把上游为什么没验过的原因回给客户端, 让线上日志能定位到具体环节
@@ -1235,9 +1261,12 @@ export async function handleMatchReport(body, env) {
   if (!verifiedWinnerId && winnerId && winnerId === opponentId && reporterId !== winnerId) {
     verifiedWinnerId = winnerId;
     verifyMethod = "reporter_self_loss";
-    winnerProgress = opponentProgress;
-    loserProgress = reporterProgress;
-    winnerEnteredNadir = opponentEnteredNadir;
+    // 上报方是败者: 胜方进度优先取胜方本人上报行, 缺失才用败方观测兜底
+    const oppSelfProgress = oppReport ? clamp01(oppReport.reporter_progress) : 0;
+    const oppObservedReporter = oppReport ? clamp01(oppReport.opponent_progress) : 0;
+    winnerProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
+    loserProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
+    winnerEnteredNadir = oppReport ? !!oppReport.reporter_entered_nadir : opponentEnteredNadir;
     loserEnteredNadir = reporterEnteredNadir;
     // 败方上报的 durationMs 是已知的对手完赛用时; 若对手上报行已存在则优先取它
     settledDurationMs = Number(oppReport && oppReport.duration_ms) || durationMs;
@@ -1305,15 +1334,17 @@ export async function handleMatchReport(body, env) {
       // 仲裁出唯一胜者: 进度与用时按"谁是胜者"重新映射
       verifiedWinnerId = verdict.winnerId;
       verifyMethod = verdict.reason;
+      const oppSelfProgress = clamp01(oppProgress);
+      const oppObservedReporter = clamp01(oppReport.opponent_progress);
       if (verifiedWinnerId === reporterId) {
-        winnerProgress = reporterProgress;
-        loserProgress = opponentProgress;
+        winnerProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
+        loserProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
         winnerEnteredNadir = reporterEnteredNadir;
         loserEnteredNadir = oppEnteredNadir;
         settledDurationMs = durationMs;
       } else {
-        winnerProgress = oppProgress;
-        loserProgress = reporterProgress;
+        winnerProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
+        loserProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
         winnerEnteredNadir = oppEnteredNadir;
         loserEnteredNadir = reporterEnteredNadir;
         settledDurationMs = Number(oppReport.duration_ms) || 0;
@@ -1373,8 +1404,8 @@ export async function handleMatchReport(body, env) {
       }
       verifiedWinnerId = winnerId;
       verifyMethod = "reporter_self_win_unverified";
-      winnerProgress = reporterProgress;
-      loserProgress = opponentProgress;
+      winnerProgress = pickOwnProgress(reporterProgress, clamp01(oppReport.opponent_progress));
+      loserProgress = pickOwnProgress(oppReport.reporter_progress, opponentProgress);
       winnerEnteredNadir = reporterEnteredNadir;
       loserEnteredNadir = opponentEnteredNadir;
       settledDurationMs = durationMs;
