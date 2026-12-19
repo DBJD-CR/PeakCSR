@@ -52,51 +52,110 @@ namespace PeakCSR
 
             if (summited)
             {
-                PersonalBest run = BuildRunPb(data, achievedAt, playstyle);
-                if (run != null) result.Add(run);
+                AddRunPbs(data, achievedAt, playstyle, result);
             }
 
             AddSegmentPbs(data, achievedAt, playstyle, result);
             return result;
         }
 
-        // 整局类 PB (全山 / 天阶 / 冲刺): 返回 null 表示该局不属于任何整局类
-        private static PersonalBest BuildRunPb(CsrPostMatchData data, long achievedAt, PcsrPlaystyle playstyle)
+        // 整局类 PB (全山 / 天阶 / 冲刺)
+        private static void AddRunPbs(CsrPostMatchData data, long achievedAt, PcsrPlaystyle playstyle, List<PersonalBest> result)
         {
+            if (data.Format == PcsrRuleFormat.BiomeSprint)
+            {
+                AddSprintRunPbs(data, achievedAt, playstyle, result);
+                return;
+            }
+
             PbKey key;
             if (data.Format == PcsrRuleFormat.StandardAllPeak)
             {
-                if (data.Ascent > 0) return null;
+                if (data.Ascent > 0) return;
                 key = PbKey.AllPeakFor(playstyle);
             }
             else if (data.Format == PcsrRuleFormat.HardcoreAscent4)
             {
-                if (data.Ascent < 1) return null;
+                if (data.Ascent < 1) return;
                 key = PbKey.AscentFor(data.Ascent, playstyle);
-            }
-            else if (data.Format == PcsrRuleFormat.BiomeSprint)
-            {
-                int biome = ResolveSprintBiome(data);
-                if (biome < 0) return null;
-                key = PbKey.SprintBiomeFor(biome, playstyle);
             }
             else
             {
-                return null;
+                return;
             }
 
+            result.Add(BuildRunPbFor(key, data, achievedAt, data.MyTotalMs));
+        }
+
+        // 单群系冲刺: 路线 4 (火山+熔炉 / 雾沼+城塞) 连续两段一起爬,
+        // 冲刺 PB 必须按各自赛段拆开记; 只有单段路线才用整局完赛用时
+        private static void AddSprintRunPbs(CsrPostMatchData data, long achievedAt, PcsrPlaystyle playstyle, List<PersonalBest> result)
+        {
+            List<KeyValuePair<PbKey, long>> perBiome = CollectSprintBiomeTimes(data, playstyle);
+            if (perBiome.Count >= 2)
+            {
+                for (int i = 0; i < perBiome.Count; i++)
+                {
+                    result.Add(BuildRunPbFor(perBiome[i].Key, data, achievedAt, perBiome[i].Value));
+                }
+                return;
+            }
+
+            if (perBiome.Count == 1)
+            {
+                result.Add(BuildRunPbFor(perBiome[0].Key, data, achievedAt, perBiome[0].Value));
+                return;
+            }
+
+            int biome = ResolveSprintBiome(data);
+            if (biome < 0) return;
+            result.Add(BuildRunPbFor(PbKey.SprintBiomeFor(biome, playstyle), data, achievedAt, data.MyTotalMs));
+        }
+
+        private static PersonalBest BuildRunPbFor(PbKey key, CsrPostMatchData data, long achievedAt, long timeMs)
+        {
             return new PersonalBest
             {
                 Key = key,
-                TimeMs = data.MyTotalMs,
+                TimeMs = timeMs,
                 LevelIndex = data.LevelIndex,
                 Seed = data.Seed,
                 Ascent = data.Ascent,
                 Format = data.Format,
                 AchievedAtMs = achievedAt,
                 Finishes = 1,
-                TotalMs = data.MyTotalMs
+                TotalMs = timeMs
             };
+        }
+
+        // 从分段推本局冲刺覆盖的各群系净用时 (精确且已到达的段才算)
+        private static List<KeyValuePair<PbKey, long>> CollectSprintBiomeTimes(CsrPostMatchData data, PcsrPlaystyle playstyle)
+        {
+            List<KeyValuePair<PbKey, long>> list = new List<KeyValuePair<PbKey, long>>();
+            if (data == null || data.Splits == null || data.Splits.Count == 0) return list;
+            long prevCum = 0L;
+            for (int i = 0; i < data.Splits.Count; i++)
+            {
+                CsrSplitRow row = data.Splits[i];
+                if (row == null || !row.MyReached) continue;
+                long cum = row.MyMs;
+                if (cum <= prevCum) continue;
+                long seg = cum - prevCum;
+                prevCum = cum;
+                if (seg <= 0 || row.MyEstimated) continue;
+                int biome = PersonalBestService.ResolveBiomeFromSegmentKey(row.Key);
+                if (biome < 0 || !BptCalculator.IsCollectibleSegmentBiome(biome)) continue;
+                bool merged = false;
+                for (int k = 0; k < list.Count; k++)
+                {
+                    if (list[k].Key.SubKey != biome) continue;
+                    if (seg < list[k].Value) list[k] = new KeyValuePair<PbKey, long>(list[k].Key, seg);
+                    merged = true;
+                    break;
+                }
+                if (!merged) list.Add(new KeyValuePair<PbKey, long>(PbKey.SprintBiomeFor(biome, playstyle), seg));
+            }
+            return list;
         }
 
         // 赛段 PB: 估算值精度不足不进台账

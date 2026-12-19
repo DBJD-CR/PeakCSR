@@ -274,9 +274,9 @@ namespace PeakCSR
         // 历史 PB 重扫只做一次, 用标记文件守住
         private static int RunOneTimePbRescan()
         {
-            // v4: 新增平均用时原料 (finishes / total_ms)
-            // 换新标记强制再重扫一次, 用本地战报归档把历史样本一次性补出来
-            const string flagFile = "pb_rescan_v4.done";
+            // v5: 单群系冲刺路线 4 双群系拆分修复 (两段分别记冲刺 PB 与平均原料)
+            // 换新标记强制再重扫一次, 用本地战报归档把历史数据一次性修正
+            const string flagFile = "pb_rescan_v5.done";
             try
             {
                 string flagPath = PcsrDataPaths.Resolve(flagFile);

@@ -184,7 +184,12 @@ namespace PeakCSR
                     dst.Format = src.Format;
                     dst.AchievedAtMs = src.AchievedAtMs;
                 }
-                if (src.Finishes > dst.Finishes)
+                // 冲刺 PB 历史口径修正 (路线 4 曾把两段总用时合并记进第一段):
+                // 重扫样本覆盖同等条数时也以重扫结果为准
+                bool preferScannedStats = src.Finishes > dst.Finishes
+                    || (src.Finishes == dst.Finishes && src.Finishes > 0
+                        && kv.Key.Category == PbCategory.SprintBiome);
+                if (preferScannedStats)
                 {
                     dst.Finishes = src.Finishes;
                     dst.TotalMs = src.TotalMs;
