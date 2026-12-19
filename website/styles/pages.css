@@ -993,11 +993,22 @@
   overflow: hidden;
 }
 .live-stamina-bonus {
-  display: block;
-  height: 100%;
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
   border-radius: inherit;
   background: #BFEC1C;
   box-shadow: 0 0 6px rgba(253, 255, 198, .45);
+  transition: width .3s ease;
+}
+.live-stamina-petrify {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  background: var(--seg-fill, #858CAB);
+  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--seg-shadow, #171852) 65%, transparent);
   transition: width .3s ease;
 }
 .live-stamina-affs {

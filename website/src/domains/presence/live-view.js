@@ -137,6 +137,8 @@ function renderStaminaBar(player) {
   const aff = st.st && typeof st.st === "object" ? st.st : {};
 
   let affTotal = 0;
+  let petValue = 0;
+  let petDef = null;
   const affSegs = [];
   const tipParts = [`主体力 ${main}%`];
   if (extra > 0) tipParts.push(`额外体力 +${extra}%`);
@@ -144,9 +146,15 @@ function renderStaminaBar(player) {
   for (const def of AFFLICTION_DEFS) {
     const v = Math.min(100, Math.max(0, integer(aff[def.key])));
     if (v <= 0) continue;
+    tipParts.push(`${def.name} ${v}%`);
+    // 原版 HUD 中石化绘制在额外体力条上，不挤占主精力条上限
+    if (def.key === "pet") {
+      petValue = v;
+      petDef = def;
+      continue;
+    }
     affTotal += v;
     affSegs.push({ ...def, value: v });
-    tipParts.push(`${def.name} ${v}%`);
   }
 
   // 右侧异常从右往左挤压体力上限; 总异常不超过 100%
@@ -154,9 +162,6 @@ function renderStaminaBar(player) {
   const scale = affTotal > 100 ? 100 / affTotal : 1;
   const usableCap = Math.max(0, 100 - clampedAffTotal);
   const mainWidth = Math.min(usableCap, main);
-  // 额外体力画在主体力右侧，或叠在可用区间内
-  const extraLeft = Math.min(100 - Math.min(100, extra), mainWidth);
-  const extraWidth = Math.min(100 - extraLeft, extra);
 
   const affHtml = affSegs.map((seg) => {
     const wNum = seg.value * scale;
@@ -166,17 +171,27 @@ function renderStaminaBar(player) {
     return `<span class="live-aff-seg" style="width:${w}%;--seg-fill:${seg.color};--seg-shadow:${seg.shadow}">${innerIcon}</span>`;
   }).join("");
 
+  const chipDefs = petValue > 0 && petDef ? [...affSegs, { ...petDef, value: petValue }] : affSegs;
   const chipItems = [];
   if (extra > 0) {
     chipItems.push(`<span class="live-aff-chip is-extra" data-tip="额外体力 +${extra}%">${renderStatusMask(EXTRA_STAMINA_ICON)}<b class="mono">+${extra}</b></span>`);
   }
-  for (const s of affSegs.slice(0, 4)) {
+  for (const s of chipDefs.slice(0, 4)) {
     chipItems.push(`<span class="live-aff-chip${s.dark ? " is-dark-aff" : ""}" style="--aff-c:${s.color};--aff-sh:${s.shadow}" data-tip="${esc(s.name)} ${s.value}%">${renderStatusMask(s.icon)}<b class="mono">${s.value}</b></span>`);
   }
-  if (affSegs.length > 4) {
-    chipItems.push(`<span class="live-aff-chip is-more mono">+${affSegs.length - 4}</span>`);
+  if (chipDefs.length > 4) {
+    chipItems.push(`<span class="live-aff-chip is-more mono">+${chipDefs.length - 4}</span>`);
   }
   const labelRight = chipItems.join("");
+
+  const showBonusBar = extra > 0 || petValue > 0;
+  const bonusWidth = Math.min(Math.max(0, 100 - petValue), extra);
+  const bonusAria = petValue > 0
+    ? `额外体力 ${extra}% · 石化 ${petValue}%`
+    : `额外体力 ${extra}%`;
+  const bonusBarHtml = showBonusBar
+    ? `<div class="live-stamina-bonus-track" aria-label="${esc(bonusAria)}">${bonusWidth > 0 ? `<span class="live-stamina-bonus" style="width:${bonusWidth}%"></span>` : ""}${petValue > 0 && petDef ? `<span class="live-stamina-petrify" style="width:${petValue}%;--seg-fill:${petDef.color};--seg-shadow:${petDef.shadow}"></span>` : ""}</div>`
+    : "";
 
   return `<div class="live-stamina" data-tip="体力与状态" data-tip-sub="${esc(tipParts.join(" · "))}">
     <div class="live-stamina-head">
@@ -187,7 +202,7 @@ function renderStaminaBar(player) {
       <span class="live-stamina-main" style="width:${mainWidth}%"></span>
       ${affSegs.length ? `<span class="live-stamina-affs">${affHtml}</span>` : ""}
     </div>
-    ${extra > 0 ? `<div class="live-stamina-bonus-track" aria-label="额外体力 ${extra}%"><span class="live-stamina-bonus" style="width:${extra}%"></span></div>` : ""}
+    ${bonusBarHtml}
   </div>`;
 }
 

@@ -51,7 +51,9 @@ namespace PeakCSR
         }
 
         // 采样本机当前状态: currentMap 为 shortKey -> [0..1] 浮点强度
-        public void ObserveSelf(Dictionary<string, float> currentMap, bool isPassedOut, int deaths)
+        // allowClearMissing=true 表示 currentMap 是完整快照, 未出现的旧键可视为已清零;
+        // allowClearMissing=false 表示局部快照 (如常规状态数组临时不可用、仅采到 petrifyAmount), 只更新显式传入的键
+        public void ObserveSelf(Dictionary<string, float> currentMap, bool isPassedOut, int deaths, bool allowClearMissing = true)
         {
             if (deaths > _selfDeaths) _selfDeaths = Math.Min(MaxCount, deaths);
             if (isPassedOut && !_selfPrevDown && _selfDowns < MaxCount)
@@ -92,8 +94,8 @@ namespace PeakCSR
                 _selfPrev[kv.Key] = cur;
             }
 
-            // 已经完全清零 (不在 currentMap 中) 的旧键重置 prev=0, 下次再中招时能完整计入
-            if (_selfPrev.Count > currentMap.Count)
+            // 仅在完整状态快照下, 才把已经完全清零 (不在 currentMap 中) 的旧键重置 prev=0, 下次再中招时能完整计入
+            if (allowClearMissing && _selfPrev.Count > 0)
             {
                 List<string> cleared = null;
                 foreach (KeyValuePair<string, float> kv in _selfPrev)

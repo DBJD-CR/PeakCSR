@@ -318,11 +318,26 @@ export function sanitizeBiomeCode(raw) {
 // 段名 -> 群系槽位号 (0 海岸 / 1 雨林|森蕈 / 2 雪山|方山 / 3 火山|雾沼|熔炉|城塞)
 const BIOME_SLOT = {
   SHORE: 0,
-  TROPICS: 1, ROOTS: 1,
-  ALPINE: 2, MESA: 2,
-  CALDERA: 3, GLOOM: 3, "THE KILN": 3, "THE CITADEL": 3,
+  TROPICS: 1,
+  ROOTS: 1,
+  ALPINE: 2,
+  MESA: 2,
+  CALDERA: 3,
+  GLOOM: 3,
+  "THE KILN": 3,
+  "THE CITADEL": 3,
 };
-const SLOT_SIG = { SHORE: "S", TROPICS: "T", ROOTS: "R", ALPINE: "A", MESA: "M", CALDERA: "V", GLOOM: "G", "THE KILN": "K", "THE CITADEL": "W" };
+const SLOT_SIG = {
+  SHORE: "S",
+  TROPICS: "T",
+  ROOTS: "R",
+  ALPINE: "A",
+  MESA: "M",
+  CALDERA: "V",
+  GLOOM: "G",
+  "THE KILN": "K",
+  "THE CITADEL": "W",
+};
 
 // 从分段 JSON 反推 4 槽位群系路线码 (如 STAG)
 // 用于纠正旧版客户端按当前地图槽位重算造成的错误群系代码

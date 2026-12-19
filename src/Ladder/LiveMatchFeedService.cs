@@ -44,6 +44,11 @@ namespace PeakCSR
         private string _ackedFinishedRoomCode = "";
         private int _lastReportedProgressBucket = -1;
 
+        // 本地曲线事件边沿追踪: 避免持续石化/倒地期间重复触发事件刷满 32 条上限
+        private MatchSession _lastEventSession;
+        private bool _lastSelfDown;
+        private int _lastSelfPetPct;
+
         public void Initialize(PlayerProfileBridge profile)
         {
             Instance = this;
@@ -119,18 +124,30 @@ namespace PeakCSR
                 _lastPhase = "leave";
                 _lastEventSig = "";
                 _ackedFinishedRoomCode = "";
+                _lastEventSession = null;
+                _lastSelfDown = false;
+                _lastSelfPetPct = 0;
                 Dispatch(liveBaseUrl, leavingRoom, "leave", leavePayload, ActivePushIntervalSeconds, now);
                 return;
             }
 
-            if (string.IsNullOrEmpty(phase) || string.IsNullOrEmpty(roomCode)) return;
+            if (string.IsNullOrEmpty(phase) || string.IsNullOrEmpty(roomCode))
+            {
+                _lastEventSession = null;
+                _lastSelfDown = false;
+                _lastSelfPetPct = 0;
+                return;
+            }
 
-            // 换房重置终局确认标记
+            // 换房重置终局确认标记与事件边沿状态
             if (!string.Equals(roomCode, _lastRoomCode, StringComparison.OrdinalIgnoreCase))
             {
                 _ackedFinishedRoomCode = "";
                 _lastEventSig = "";
                 _lastReportedProgressBucket = -1;
+                _lastEventSession = null;
+                _lastSelfDown = false;
+                _lastSelfPetPct = 0;
             }
 
             // 终局仅在服务端 2xx 确认后停止补推，失败时按退避用新鲜时间戳与签名重试
@@ -156,20 +173,37 @@ namespace PeakCSR
             LiveTelemetrySnapshot snap = CaptureTelemetry(s, mySteamId, phase);
             if (phase == "running" || phase == "finishing")
             {
-                long elapsedMs = s.WallClockElapsedMs();
-                if (elapsedMs > 0L)
+                if (!ReferenceEquals(s, _lastEventSession))
                 {
-                    if (snap.Down && s.SelfDeaths == 0)
-                    {
-                        s.Curves.RecordSelfEvent("down", elapsedMs, snap.Progress);
-                    }
-                    JObject stObj = snap.StaminaJson != null ? snap.StaminaJson["st"] as JObject : null;
+                    _lastEventSession = s;
+                    _lastSelfDown = false;
+                    _lastSelfPetPct = 0;
+                }
+                long elapsedMs = s.WallClockElapsedMs();
+                bool isDownNow = snap.Down && s.SelfDeaths == 0;
+                if (elapsedMs > 0L && isDownNow && !_lastSelfDown)
+                {
+                    s.Curves.RecordSelfEvent("down", elapsedMs, snap.Progress);
+                }
+                _lastSelfDown = isDownNow;
+
+                // 仅在体征快照可用时更新边沿状态，避免读帧临时失败导致恢复后误触发重复石化事件
+                if (snap.StaminaJson != null)
+                {
+                    JObject stObj = snap.StaminaJson["st"] as JObject;
                     int petPct = stObj != null && stObj["pet"] != null ? stObj["pet"].Value<int>() : 0;
-                    if (petPct >= 25)
+                    if (elapsedMs > 0L && petPct >= 25 && _lastSelfPetPct < 25)
                     {
                         s.Curves.RecordSelfEvent("petrify", elapsedMs, snap.Progress);
                     }
+                    _lastSelfPetPct = petPct;
                 }
+            }
+            else
+            {
+                _lastEventSession = null;
+                _lastSelfDown = false;
+                _lastSelfPetPct = 0;
             }
 
             // 失败退避优先于任何事件防抖或心跳分支，避免服务端 503 期间进度变化持续刷请求
@@ -552,8 +586,9 @@ namespace PeakCSR
                 Character local = Character.localCharacter;
                 if (local == null) return;
                 bool passedOut = LocalCharacterReader.IsPassedOut(local);
-                Dictionary<string, float> raw = LocalCharacterReader.ReadRawStatuses(local);
-                s.AffStats.ObserveSelf(raw, passedOut, s.SelfDeaths);
+                bool hasFullStatuses;
+                Dictionary<string, float> raw = LocalCharacterReader.ReadRawStatuses(local, out hasFullStatuses);
+                s.AffStats.ObserveSelf(raw, passedOut, s.SelfDeaths, hasFullStatuses);
             }
             catch
             {
@@ -709,6 +744,7 @@ namespace PeakCSR
             // CharacterData 字段
             private static MemberInfo _mCurrentStamina;
             private static MemberInfo _mExtraStamina;
+            private static MemberInfo _mPetrifyAmount;
             private static MemberInfo _mPassedOut;
             private static MemberInfo _mDead;
 
@@ -825,6 +861,7 @@ namespace PeakCSR
                         Type dt = c.data.GetType();
                         _mCurrentStamina = FindMember(dt, "currentStamina");
                         _mExtraStamina = FindMember(dt, "extraStamina");
+                        _mPetrifyAmount = FindMember(dt, "petrifyAmount");
                         _mPassedOut = FindMember(dt, "passedOut");
                         _mDead = FindMember(dt, "dead");
                     }
@@ -908,30 +945,76 @@ namespace PeakCSR
                 }
             }
 
-            public static Dictionary<string, float> ReadRawStatuses(Character c)
+            private static bool TryReadPetrifyPercent(Character c, out int petPct)
             {
+                petPct = 0;
+                try
+                {
+                    if (c == null || c.data == null || _mPetrifyAmount == null) return false;
+                    object raw = ReadMember(c.data, _mPetrifyAmount);
+                    if (raw == null) return false;
+                    petPct = Mathf.Clamp(Convert.ToInt32(raw), 0, 100);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            public static Dictionary<string, float> ReadRawStatuses(Character c, out bool hasFullStatuses)
+            {
+                hasFullStatuses = false;
                 try
                 {
                     EnsureProbed(c);
-                    if (c == null || c.refs == null || _mAfflictions == null || _mCurrentStatuses == null) return null;
-                    object aff = ReadMember(c.refs, _mAfflictions);
-                    float[] statuses = !IsUnityNull(aff) ? ReadMember(aff, _mCurrentStatuses) as float[] : null;
-                    if (statuses == null || statuses.Length == 0) return null;
-                    Dictionary<string, float> res = new Dictionary<string, float>(StringComparer.Ordinal);
-                    for (int i = 0; i < statuses.Length; i++)
+                    if (c == null) return null;
+                    float[] statuses = null;
+                    if (c.refs != null && _mAfflictions != null && _mCurrentStatuses != null)
                     {
-                        float v = Mathf.Clamp01(statuses[i]);
-                        if (v <= 0f) continue;
-                        string key = MapStatusKey(i);
-                        if (string.IsNullOrEmpty(key)) continue;
-                        float prev;
-                        res.TryGetValue(key, out prev);
-                        res[key] = Mathf.Clamp01(prev + v);
+                        object aff = ReadMember(c.refs, _mAfflictions);
+                        statuses = !IsUnityNull(aff) ? ReadMember(aff, _mCurrentStatuses) as float[] : null;
+                    }
+                    hasFullStatuses = statuses != null && statuses.Length > 0;
+                    int petPct;
+                    bool hasPet = TryReadPetrifyPercent(c, out petPct);
+                    if (!hasFullStatuses && !hasPet) return null;
+
+                    Dictionary<string, float> res = new Dictionary<string, float>(StringComparer.Ordinal);
+                    if (hasFullStatuses)
+                    {
+                        for (int i = 0; i < statuses.Length; i++)
+                        {
+                            float v = Mathf.Clamp01(statuses[i]);
+                            if (v <= 0f) continue;
+                            string key = MapStatusKey(i);
+                            if (string.IsNullOrEmpty(key)) continue;
+                            float prev;
+                            res.TryGetValue(key, out prev);
+                            res[key] = Mathf.Clamp01(prev + v);
+                        }
+                    }
+                    if (hasPet)
+                    {
+                        if (petPct > 0)
+                        {
+                            float pet01 = petPct / 100f;
+                            float prevPet;
+                            res.TryGetValue("pet", out prevPet);
+                            res["pet"] = Mathf.Clamp01(Mathf.Max(prevPet, pet01));
+                        }
+                        else if (!hasFullStatuses)
+                        {
+                            // 常规状态数组暂不可用但已确认石化为 0: 显式写入 0 以重置旧石化基准,
+                            // 搭配 allowClearMissing=false 避免误清其他持续中的异常
+                            res["pet"] = 0f;
+                        }
                     }
                     return res;
                 }
                 catch
                 {
+                    hasFullStatuses = false;
                     return null;
                 }
             }
@@ -960,6 +1043,8 @@ namespace PeakCSR
                     // 体力每 5% 量化进事件指纹，避免微小抖动导致高频重推
                     sigBuilder.Append(mainPct / 5).Append(':').Append(extraPct / 5);
 
+                    bool petInSig = false;
+                    int prevPet = 0;
                     if (c.refs != null && _mAfflictions != null && _mCurrentStatuses != null)
                     {
                         object aff = ReadMember(c.refs, _mAfflictions);
@@ -974,9 +1059,28 @@ namespace PeakCSR
                                 if (string.IsNullOrEmpty(shortKey)) continue;
                                 if (affObj == null) affObj = new JObject();
                                 int prev = affObj[shortKey] != null ? affObj[shortKey].Value<int>() : 0;
-                                affObj[shortKey] = Mathf.Clamp(prev + pct, 0, 100);
+                                int merged = Mathf.Clamp(prev + pct, 0, 100);
+                                affObj[shortKey] = merged;
                                 sigBuilder.Append(',').Append(shortKey).Append('=').Append(pct / 5);
+                                if (shortKey == "pet")
+                                {
+                                    petInSig = true;
+                                    prevPet = merged;
+                                }
                             }
+                        }
+                    }
+
+                    // PEAK 3.20 中石化不写入 currentStatuses[13]，而是独立存储在 CharacterData.petrifyAmount (0..100)
+                    int petPct;
+                    if (TryReadPetrifyPercent(c, out petPct) && petPct > 0)
+                    {
+                        if (affObj == null) affObj = new JObject();
+                        int finalPet = Mathf.Clamp(Mathf.Max(prevPet, petPct), 0, 100);
+                        affObj["pet"] = finalPet;
+                        if (!petInSig || finalPet > prevPet)
+                        {
+                            sigBuilder.Append(",pet=").Append(finalPet / 5);
                         }
                     }
 
@@ -994,9 +1098,19 @@ namespace PeakCSR
 
             private static string MapStatusKey(int index)
             {
-                if (_statusEnumNames != null && index >= 0 && index < _statusEnumNames.Length)
+                string rawName = null;
+                if (_statusEnumType != null && _statusEnumType.IsEnum)
                 {
-                    string name = _statusEnumNames[index].ToLowerInvariant();
+                    try { rawName = Enum.GetName(_statusEnumType, index); }
+                    catch { }
+                }
+                if (string.IsNullOrEmpty(rawName) && _statusEnumNames != null && index >= 0 && index < _statusEnumNames.Length)
+                {
+                    rawName = _statusEnumNames[index];
+                }
+                if (!string.IsNullOrEmpty(rawName))
+                {
+                    string name = rawName.ToLowerInvariant();
                     if (name.Contains("injur")) return "inj";
                     if (name.Contains("hung")) return "hun";
                     if (name.Contains("cold") || name.Contains("freez")) return "cld";
@@ -1012,7 +1126,6 @@ namespace PeakCSR
                     if (name.Contains("arrow")) return "arr";
                     if (name.Contains("petrif")) return "pet";
                     if (name.Contains("flytrap")) return "fly";
-                    return "";
                 }
                 // 兜底索引映射 (严格对齐 CharacterAfflictions.STATUSTYPE 0..14)
                 switch (index)
