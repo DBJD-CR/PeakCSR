@@ -262,6 +262,48 @@ namespace PeakCSR
         public int Players;
     }
 
+    // 全服公开战报流条目 (/api/matches/recent)
+    public sealed class CloudRecentMatch
+    {
+        public string MatchKey = "";
+        public string InviteCode = "";
+        public int Seed;
+        public string WinnerSteamId = "";
+        public string LoserSteamId = "";
+        public string WinnerName = "";
+        public string LoserName = "";
+        public int WinnerDelta;
+        public int LoserDelta;
+        public int WinnerEloBefore;
+        public int WinnerEloAfter;
+        public int LoserEloBefore;
+        public int LoserEloAfter;
+        public int LevelIndex;
+        public int Ascent;
+        public int Format;
+        public int Playstyle;
+        public int Route;
+        public int SeedType = -1;
+        public string BiomeCode = "";
+        public string EndReason = "";
+        public long DurationMs;
+        public float WinnerProgress;
+        public float LoserProgress;
+        public bool WinnerEnteredNadir;
+        public bool LoserEnteredNadir;
+        public string VerifyMethod = "";
+        public long SettledAtMs;
+    }
+
+    // 一次全服对局拉取的完整结果
+    public sealed class RecentMatchesResult
+    {
+        public bool Ok;
+        public string Error = "";
+        public long RefreshedAtMs;
+        public readonly List<CloudRecentMatch> Matches = new List<CloudRecentMatch>();
+    }
+
     // 一次 HTTP 往返的完整快照
     public sealed class HttpResult
     {

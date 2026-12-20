@@ -727,6 +727,94 @@ namespace PeakCSR
             }
         }
 
+        // ===== 全服公开战报流 =====
+        // limit 走服务端固定档位 5/20/40/100, 这里固定拉满 100 条
+        private const int RecentMatchesFetchLimit = 100;
+
+        public IEnumerator FetchRecentMatches(int limit, Action<RecentMatchesResult> onDone)
+        {
+            if (limit <= 0) limit = RecentMatchesFetchLimit;
+            string path = "/api/matches/recent?limit=" + limit;
+            RecentMatchesResult result = new RecentMatchesResult();
+            HttpResult res = null;
+            yield return GetWithFailover(path, r => res = r);
+            if (res == null || !res.Ok)
+            {
+                result.Ok = false;
+                result.Error = res != null && !string.IsNullOrEmpty(res.Error)
+                    ? res.Error
+                    : ("HTTP " + (res != null ? res.Code : 0));
+                if (onDone != null) onDone(result);
+                yield break;
+            }
+            try
+            {
+                JObject root = JObject.Parse(res.Text);
+                result.RefreshedAtMs = root["refreshedAt"] != null && root["refreshedAt"].Type != JTokenType.Null
+                    ? root["refreshedAt"].Value<long>()
+                    : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                JArray arr = root["matches"] as JArray;
+                if (arr == null)
+                {
+                    result.Ok = false;
+                    result.Error = "invalid_matches_payload";
+                    if (onDone != null) onDone(result);
+                    yield break;
+                }
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    JToken item = arr[i];
+                    if (item == null || item.Type != JTokenType.Object)
+                    {
+                        result.Ok = false;
+                        result.Error = "invalid_match_entry";
+                        result.Matches.Clear();
+                        if (onDone != null) onDone(result);
+                        yield break;
+                    }
+                    result.Matches.Add(new CloudRecentMatch
+                    {
+                        MatchKey = Str(item, "matchKey"),
+                        InviteCode = Str(item, "inviteCode"),
+                        Seed = Int(item, "seed", 0),
+                        WinnerSteamId = Str(item, "winnerSteamId"),
+                        LoserSteamId = Str(item, "loserSteamId"),
+                        WinnerName = Str(item, "winnerName"),
+                        LoserName = Str(item, "loserName"),
+                        WinnerDelta = Int(item, "winnerDelta", 0),
+                        LoserDelta = Int(item, "loserDelta", 0),
+                        WinnerEloBefore = Int(item, "winnerEloBefore", 0),
+                        WinnerEloAfter = Int(item, "winnerEloAfter", 0),
+                        LoserEloBefore = Int(item, "loserEloBefore", 0),
+                        LoserEloAfter = Int(item, "loserEloAfter", 0),
+                        LevelIndex = Int(item, "levelIndex", 0),
+                        Ascent = Int(item, "ascent", 0),
+                        Format = Int(item, "format", 0),
+                        Playstyle = Int(item, "playstyle", 0),
+                        Route = Int(item, "route", 0),
+                        SeedType = Int(item, "seedType", -1),
+                        BiomeCode = Str(item, "biomeCode"),
+                        EndReason = Str(item, "endReason"),
+                        DurationMs = Long(item, "durationMs", 0),
+                        WinnerProgress = Float(item, "winnerProgress", 0f),
+                        LoserProgress = Float(item, "loserProgress", 0f),
+                        WinnerEnteredNadir = Bool(item, "winnerEnteredNadir"),
+                        LoserEnteredNadir = Bool(item, "loserEnteredNadir"),
+                        VerifyMethod = Str(item, "verifyMethod"),
+                        SettledAtMs = Long(item, "settledAt", 0)
+                    });
+                }
+                result.Ok = true;
+            }
+            catch (Exception ex)
+            {
+                result.Ok = false;
+                result.Error = ex.Message;
+                result.Matches.Clear();
+            }
+            if (onDone != null) onDone(result);
+        }
+
         // 档案推送唯一实现: 入参走命令对象, 取代原先 2 个位置参数重载
         // keepNickname = true 时云端完全不碰昵称字段 (昵称编辑器的那条 "" 才是真正的清空)
         // country: 已归一的国籍码, 空串表示未设置

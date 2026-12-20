@@ -792,6 +792,36 @@ namespace PeakCSR
             if (onDone != null) onDone(result);
         }
 
+        // 拉取全服公开对局流 (全服对局记录窗口调用)
+        public void FetchRecentMatches(int limit, Action<RecentMatchesResult> onDone)
+        {
+            if (_client == null || !IsCloudConfigured())
+            {
+                RecentMatchesResult r = new RecentMatchesResult();
+                r.Ok = false;
+                r.Error = "cloud_unconfigured";
+                if (onDone != null) onDone(r);
+                return;
+            }
+            StartCoroutine(FetchRecentMatchesRoutine(limit, onDone));
+        }
+
+        private IEnumerator FetchRecentMatchesRoutine(int limit, Action<RecentMatchesResult> onDone)
+        {
+            RecentMatchesResult result = null;
+            yield return _client.FetchRecentMatches(limit, delegate (RecentMatchesResult r)
+            {
+                result = r;
+            });
+            if (result == null)
+            {
+                result = new RecentMatchesResult();
+                result.Ok = false;
+                result.Error = "request_failed";
+            }
+            if (onDone != null) onDone(result);
+        }
+
         // 拉取任意玩家档案 (天梯行点选查看)
         public void RequestProfile(string steamId, Action<CloudProfile> onDone)
         {

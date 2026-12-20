@@ -23,6 +23,7 @@ namespace PeakCSR
         private TextMeshProUGUI _lblProgress;
         private TextMeshProUGUI _lblVitals;
         private Button _btnAction;
+        private Button _btnSpectate;
         private Button _btnReroll;
         private Button _btnRerollAccept;
         private Button _btnRerollDecline;
@@ -47,6 +48,12 @@ namespace PeakCSR
 
             _btnAction = PeakWindowStyle.CreatePill(Box, "BtnAction", CsrLoc.T("hud.btn.queue"), BoxPad, 240f, 300f, 42f, 18f);
             _btnAction.onClick.AddListener(new UnityAction(OnActionClicked));
+
+            // 观战其他对局: 紧挨开始匹配, 一步打开 RANKED 实时竞速窗口的加入/观战页
+            _btnSpectate = PeakWindowStyle.CreatePill(Box, "BtnSpectateLive", CsrLoc.T("hud.btn.spectate_live"),
+                BoxPad + 300f + 8f, 240f, Mathf.Max(120f, inner - 300f - 8f), 42f, 17f);
+            _btnSpectate.onClick.AddListener(new UnityAction(OnSpectateClicked));
+            LocalizedTextBinder.BindPill(_btnSpectate, "hud.btn.spectate_live");
 
             // 换图行三段贴排, 投降放最右且给足宽度; 平局单独占下面一行
             const float rowY = 288f;
@@ -114,6 +121,14 @@ namespace PeakCSR
                     break;
             }
             _host.RefreshAll();
+        }
+
+        private void OnSpectateClicked()
+        {
+            if (!ClickGuard.Allow("match.spectate_live", 1f)) return;
+            // 先收起排位中心: 否则 Esc 会同时关掉排位中心和原版竞速窗口
+            if (_host != null) _host.Close();
+            LiveRaceSpectateLauncher.Open();
         }
 
         private void OnRerollClicked()
@@ -321,6 +336,7 @@ namespace PeakCSR
             if (practicing)
             {
                 UiKit.SetActive(_btnAction, false);
+                UiKit.SetActive(_btnSpectate, false);
                 UiKit.SetActive(_btnReroll, false);
                 UiKit.SetActive(_btnRerollAccept, false);
                 UiKit.SetActive(_btnRerollDecline, false);
@@ -334,6 +350,7 @@ namespace PeakCSR
             // 练习结束/交棒失败后必须把动作按钮重新打开:
             // 上面那条分支只关不开, 少了这一句按钮会永久消失直到重建整棵 UI 树
             UiKit.SetActive(_btnAction, true);
+            UiKit.SetActive(_btnSpectate, true);
 
             string actionText;
             bool actionInteractable = true;
@@ -362,6 +379,11 @@ namespace PeakCSR
             {
                 PeakWindowStyle.SetPillText(_btnAction, actionText);
                 _btnAction.interactable = actionInteractable;
+            }
+            // 观战只在空闲时可点: 匹配/对局期间打开竞速窗口没意义
+            if (_btnSpectate != null)
+            {
+                _btnSpectate.interactable = state == CsMatchState.Idle;
             }
 
             bool inMatch = state == CsMatchState.LoadingLevel

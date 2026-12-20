@@ -94,13 +94,23 @@ namespace PeakCSR
             Box = PeakWindowStyle.CreateBox(body, "BoxHistory", CsrLoc.T("win.box.history"), x, y, w, h);
             LocalizedTextBinder.BindBoxHeading(Box, "win.box.history");
 
-            _lblMeta = UiKit.CreateText(Box, "HistoryMeta", "", 16f, PeakWindowStyle.TextMuted, BoxPad, 52f, inner - 200f, 24f);
+            // 两个按钮合计占内容区一半宽度, 贴右缘等分: 刷新战绩 | 查看全服对局记录
+            float halfAreaW = inner * 0.5f;
+            float halfBtnW = (halfAreaW - 8f) / 2f;
+            float rightButtonsX = BoxPad + inner - halfAreaW;
+            _lblMeta = UiKit.CreateText(Box, "HistoryMeta", "", 16f, PeakWindowStyle.TextMuted, BoxPad, 52f, inner - halfAreaW - 12f, 24f);
             Button btnRefresh = PeakWindowStyle.CreatePill(
                 Box, "BtnHistoryRefresh", CsrLoc.T("hud.btn.refresh_history"),
-                w - BoxPad - 176f, RefreshBtnY, 176f, RefreshBtnH, 16f);
+                rightButtonsX, RefreshBtnY, halfBtnW, RefreshBtnH, 16f);
             btnRefresh.onClick.AddListener(new UnityAction(OnRefreshClicked));
             LocalizedTextBinder.BindPill(btnRefresh, "hud.btn.refresh_history");
-            UiKit.ShortenBoxHeading(Box, w, 176f + 12f);
+
+            Button btnGlobal = PeakWindowStyle.CreatePill(
+                Box, "BtnGlobalMatches", CsrLoc.T("win.history.view_global"),
+                rightButtonsX + halfBtnW + 8f, RefreshBtnY, halfBtnW, RefreshBtnH, 16f);
+            btnGlobal.onClick.AddListener(new UnityAction(OnOpenGlobalMatches));
+            LocalizedTextBinder.BindPill(btnGlobal, "win.history.view_global");
+            UiKit.ShortenBoxHeading(Box, w, halfAreaW + 12f);
 
             BuildFilters(inner);
             LoadFilterPrefs();
@@ -325,6 +335,12 @@ namespace PeakCSR
             LadderSyncService svc = LadderSyncService.Instance;
             if (svc != null) svc.RefreshHistory(true);
             _host.RefreshDynamic();
+        }
+
+        private void OnOpenGlobalMatches()
+        {
+            if (!ClickGuard.Allow("gm.open", 1f)) return;
+            GlobalMatchesView.ShowWindow();
         }
 
         // 点行: 打开该场战报 (本地归档 → 云端分段 → 基础降级)
