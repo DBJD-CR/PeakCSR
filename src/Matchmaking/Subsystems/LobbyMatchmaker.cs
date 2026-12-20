@@ -763,8 +763,13 @@ namespace PeakCSR
         private static bool IsEnvironmentMismatchError(string err)
         {
             if (string.IsNullOrEmpty(err)) return false;
+            // 自建后端带 code 后, 客户端会把 version_mismatch 翻成本地化文案 (含 "版本"/"version" 等)
             return err.IndexOf("version mismatch", StringComparison.OrdinalIgnoreCase) >= 0
-                || err.IndexOf("mapSetHash", StringComparison.OrdinalIgnoreCase) >= 0;
+                || err.IndexOf("mapSetHash", StringComparison.OrdinalIgnoreCase) >= 0
+                || err.IndexOf("版本", StringComparison.Ordinal) >= 0
+                || err.IndexOf("game version", StringComparison.OrdinalIgnoreCase) >= 0
+                || err.IndexOf(" Spielversion", StringComparison.OrdinalIgnoreCase) >= 0
+                || err.IndexOf("버전", StringComparison.Ordinal) >= 0;
         }
 
         // 瞬态网络错误判定: 与 CloudLadderClient.IsTransientTlsError 保持同一套关键词

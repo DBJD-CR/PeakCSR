@@ -447,6 +447,7 @@ namespace PeakCSR
         public void CreateRace(int seed, int levelIndex, int ascent, int route, bool isPublic,
             Action<RaceInfo> onSuccess, Action<string> onError)
         {
+            PcsrLateStateGate.Clear();
             RaceRules rules = new RaceRules();
             rules.ReviveDead = false;
             RunInternalCreate(delegate
@@ -520,11 +521,14 @@ namespace PeakCSR
 
         public void JoinRace(string code, Action<RaceInfo> onSuccess, Action<string> onError)
         {
+            PcsrLateStateGate.Clear();
             RunInternal(delegate { RaceService.Instance.JoinRace(code, onSuccess, onError); });
         }
 
         public void LeaveRace()
         {
+            // 主动离房后短暂屏蔽迟到快照 (SetPublic 的 /config 响应等), 防止房间被 ApplyState 写回
+            try { PcsrLateStateGate.SuppressAfterLeave(); } catch { }
             // 先断 PCSR 自己的实时连接
             try
             {

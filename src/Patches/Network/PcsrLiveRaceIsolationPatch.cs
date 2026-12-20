@@ -86,7 +86,11 @@ namespace PeakCSR
         {
             try
             {
-                if (!PcsrLiveRaceIsolation.ShouldBlock("创建普通实时竞速房间")) return true;
+                if (!PcsrLiveRaceIsolation.ShouldBlock("创建普通实时竞速房间"))
+                {
+                    PcsrLateStateGate.Clear();
+                    return true;
+                }
                 PcsrLiveRaceIsolation.ReportBlocked("CreateRace", false);
                 PcsrLiveRaceIsolation.NotifyBlocked();
                 if (__14 != null)
@@ -118,6 +122,7 @@ namespace PeakCSR
             {
                 if (!PcsrLiveRaceIsolation.ShouldBlock("加入普通实时竞速房间 [" + (__0 ?? "?") + "]"))
                 {
+                    PcsrLateStateGate.Clear();
                     return true;
                 }
                 PcsrLiveRaceIsolation.ReportBlocked("JoinRace", false);
