@@ -63,6 +63,13 @@ namespace PeakCSR
         private static readonly Color GainColor = new Color(0.42f, 0.90f, 0.58f);
         private static readonly Color UnderlineColor = new Color(0.72f, 0.77f, 0.84f, 0.14f);
         private static readonly Color AccentLineColor = new Color(0.95f, 0.76f, 0.34f, 0.55f);
+        // 右上角玩法标签: 纯体术小字, 比正文暗一档
+        private static readonly Color PlaystyleTagColor = new Color(0.95f, 0.76f, 0.34f, 0.78f);
+        private const float PlaystyleTagSize = 16f;
+        private const float PlaystyleTagWidth = 140f;
+        private const float PlaystyleTagHeight = 24f;
+        private const float PlaystyleTagRight = 20f;
+        private const float PlaystyleTagTop = 11f;
 
         // 右列起始占文本区宽度的比例 (时间从这里起排)
         private const float TimeColumnRatio = 0.30f;
@@ -119,6 +126,7 @@ namespace PeakCSR
         private TextMeshProUGUI _titleLabel;
         private TextMeshProUGUI _nameLabel;
         private TextMeshProUGUI _valueLabel;
+        private TextMeshProUGUI _playstyleTag;
         private bool _built;
 
         public static void Ensure()
@@ -483,6 +491,7 @@ namespace PeakCSR
             _titleLabel = null;
             _nameLabel = null;
             _valueLabel = null;
+            _playstyleTag = null;
         }
 
         private bool Build()
@@ -574,6 +583,14 @@ namespace PeakCSR
             _valueLabel.textWrappingMode = TextWrappingModes.NoWrap;
             _valueLabel.margin = Vector4.zero;
 
+            // 右上角玩法标签: 仅纯体术显示, 不参与左列宽度竞争
+            _playstyleTag = UiKit.CreateTextRight(
+                (RectTransform)fill.transform, "PlaystyleTag", "", PlaystyleTagSize, PlaystyleTagColor,
+                _cardWidth - PlaystyleTagRight - PlaystyleTagWidth, PlaystyleTagTop,
+                PlaystyleTagWidth, PlaystyleTagHeight);
+            _playstyleTag.richText = false;
+            _playstyleTag.fontStyle = FontStyles.Normal;
+
             Image underline = PeakWindowStyle.CreateSurface(
                 (RectTransform)fill.transform, "Underline", UnderlineColor, 0);
             NativeUiFactory.Place(
@@ -594,16 +611,25 @@ namespace PeakCSR
         private void ApplyText(PbBreakage item)
         {
             bool pureBody = item.Key.Playstyle == PcsrPlaystyle.PureBody;
-            SetFittedText(_titleLabel, CsrLoc.T(pureBody ? "toast.pb.title.purebody" : "toast.pb.title"));
+            SetFittedText(_titleLabel, CsrLoc.T("toast.pb.title"));
+
+            if (_playstyleTag != null)
+            {
+                if (pureBody)
+                {
+                    _playstyleTag.text = CsrLoc.T("playstyle.short.purebody");
+                    _playstyleTag.gameObject.SetActive(true);
+                }
+                else
+                {
+                    _playstyleTag.text = "";
+                    _playstyleTag.gameObject.SetActive(false);
+                }
+            }
 
             // 群系名用色卡着色; 测宽与截断必须基于去标签后的纯文本
             string plainName = DescribeKey(item.Key, item.BiomeIndex, item.Ascent, true);
             string coloredName = DescribeKey(item.Key, item.BiomeIndex, item.Ascent, false);
-            if (pureBody)
-            {
-                plainName = CsrLoc.T("toast.pb.purebody", plainName);
-                coloredName = CsrLoc.T("toast.pb.purebody", coloredName);
-            }
             SetFittedRichText(_nameLabel, plainName, coloredName);
 
             if (_valueLabel != null)
