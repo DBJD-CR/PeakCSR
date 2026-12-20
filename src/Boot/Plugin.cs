@@ -223,6 +223,9 @@ namespace PeakCSR
                 _coordinator.TickActiveSession();
             }
 
+            // RANKED 待上传队列落盘/评分刷新节流: 防止本地中转秒回时连续写盘卡主线程
+            RankedUploadThrottle.Tick();
+
             // Photon 加固参数晚于 Photon 自身初始化, 这里做一次幂等补挂
             PhotonResilience.ApplyTransportTuning();
             // 加载遮罩卡死监控: Photon 掉线会让原版载图协程永久挂起
@@ -346,6 +349,8 @@ namespace PeakCSR
 #if PCSR_DEV
             LogTailWindow.Close();
 #endif
+            // 退出前补一次节流期间未落盘的 RANKED 待上传队列
+            try { RankedUploadThrottle.FlushOnQuit(); } catch { }
             // 国旗 Sprite/Texture2D 是静态缓存, 不随 UI 树销毁, 这里显式释放
             FlagSprites.Clear();
             // 手册内二维码图片同理
