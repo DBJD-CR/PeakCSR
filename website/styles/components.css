@@ -103,6 +103,31 @@
 }
 .perforation::before { left: -9px; }
 .perforation::after { right: -9px; }
+/* 带挖孔的卡片原本 overflow:hidden 会把伸出卡片外的挖孔圆裁掉, 导致外框描边横穿孔洞形成白边;
+   改用 clip + clip-margin 让挖孔圆可覆盖外框, 同时仍裁切其它内容 */
+.notice-sheet:has(> .perforation),
+.hero:has(> .perforation) {
+  overflow: clip;
+  overflow-clip-margin: 12px;
+}
+@supports not (overflow: clip) {
+  .notice-sheet:has(> .perforation),
+  .hero:has(> .perforation) {
+    overflow: visible;
+  }
+}
+.hero:has(> .perforation) .hero-band {
+  border-radius: calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0 0;
+}
+.hero:has(> .perforation) .hero-metrics {
+  border-radius: 0 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px);
+}
+.hero:has(> .perforation) .hero-landscape {
+  clip-path: inset(0 round var(--radius-lg));
+}
+.hero:has(> .perforation)::after {
+  border-radius: var(--radius-lg);
+}
 
 .tag {
   display: inline-flex;
@@ -1023,10 +1048,6 @@ button.info-cap.is-copied { border-color: var(--live); color: var(--live); backg
   gap: 8px;
   min-width: 0;
 }
-.aff-stats-note {
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
 .aff-cards-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1090,6 +1111,7 @@ button.info-cap.is-copied { border-color: var(--live); color: var(--live); backg
   flex-shrink: 0;
 }
 .aff-counter {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1138,6 +1160,7 @@ button.info-cap.is-copied { border-color: var(--live); color: var(--live); backg
   min-height: 22px;
 }
 .aff-stat-item {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1150,6 +1173,36 @@ button.info-cap.is-copied { border-color: var(--live); color: var(--live); backg
 .aff-stat-item b {
   font-weight: 800;
   letter-spacing: .2px;
+  transition: transform .22s var(--ease-out), color .22s ease;
+}
+.aff-stat-item b.is-bumped,
+.aff-counter b.is-bumped {
+  transform: scale(1.1);
+  color: var(--accent-hi);
+}
+.aff-counter b {
+  transition: transform .22s var(--ease-out), color .22s ease;
+}
+.aff-delta-pop {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 2px);
+  transform: translateX(-50%);
+  color: currentColor;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+  pointer-events: none;
+  white-space: nowrap;
+  animation: affDeltaPop .72s ease-out forwards;
+}
+@keyframes affDeltaPop {
+  0% { opacity: 0; transform: translate(-50%, 4px); }
+  25% { opacity: 1; transform: translate(-50%, 0); }
+  100% { opacity: 0; transform: translate(-50%, -10px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .aff-delta-pop { animation: none; opacity: 0; }
 }
 .aff-stat-item.is-dark-aff {
   filter: drop-shadow(0 0 1.4px rgba(223, 218, 194, .82)) drop-shadow(0 0 3px var(--aff-sh, #635660));

@@ -103,23 +103,66 @@ function withAlpha(color, alpha) {
   return c;
 }
 
+// 剔除孤立回退毛刺: 骤降后短时间内恢复到原高位 (网络快照瞬时为 0 等脏采样)
+// 只处理起点不是持续下降段的骤降, 缓慢下坡/持续回落原样保留
+function dropIsolatedDips(pts, { minDip = 100, maxRunMs = 30_000 } = {}) {
+  if (!Array.isArray(pts) || pts.length < 3) return pts;
+  const out = [pts[0]];
+  let i = 1;
+  while (i < pts.length) {
+    const prev = out[out.length - 1];
+    const beforePrev = out.length >= 2 ? out[out.length - 2] : null;
+    const cur = pts[i];
+    const dip = prev[1] - cur[1];
+    // 毛刺起点必须是局部高位; 若 prev 本身处于下降途中, 视为正常回落
+    const sudden = !beforePrev || prev[1] >= beforePrev[1] - 1;
+    if (dip < minDip || !sudden) {
+      out.push(cur);
+      i += 1;
+      continue;
+    }
+    // 连续低位段: 若在短时间窗内回到原高位附近, 整段视为脏采样丢弃
+    let j = i + 1;
+    while (j < pts.length && pts[j][1] < prev[1] - minDip && pts[j][0] - cur[0] <= maxRunMs) {
+      j += 1;
+    }
+    const recovered = j < pts.length
+      && pts[j][0] - cur[0] <= maxRunMs
+      && pts[j][1] >= prev[1] - minDip;
+    if (recovered) {
+      i = j;
+      continue;
+    }
+    out.push(cur);
+    i += 1;
+  }
+  return out;
+}
+
 // 清洗原始 [[t, p], ...] 点列, 确保 t 递增、p 在 0..1000 且以原点起步
-// monotonic=true 时强制进度不回退 (实时曲线混入旧观测值时避免折线向下跳变)
-function normalizePoints(raw, { monotonic = false } = {}) {
+// monotonic=true 时强制进度不回退; dropSpikes=true 时剔除单点骤降后恢复的毛刺
+function normalizePoints(raw, { monotonic = false, dropSpikes = false } = {}) {
   if (!Array.isArray(raw) || !raw.length) return [];
-  const out = [];
+  let out = [];
   for (const item of raw) {
     if (!Array.isArray(item) || item.length < 2) continue;
     const t = Math.round(Number(item[0]));
     const p = Math.round(Number(item[1]));
     if (!Number.isFinite(t) || !Number.isFinite(p) || t < 0) continue;
-    let clampedP = Math.max(0, Math.min(1000, p));
-    if (monotonic && out.length) clampedP = Math.max(out[out.length - 1][1], clampedP);
+    const clampedP = Math.max(0, Math.min(1000, p));
     if (out.length && t <= out[out.length - 1][0]) {
       if (t === out[out.length - 1][0]) out[out.length - 1][1] = clampedP;
       continue;
     }
     out.push([t, clampedP]);
+  }
+  if (dropSpikes) out = dropIsolatedDips(out);
+  if (monotonic && out.length) {
+    let peak = out[0][1];
+    for (let i = 1; i < out.length; i += 1) {
+      if (out[i][1] < peak) out[i][1] = peak;
+      else peak = out[i][1];
+    }
   }
   if (out.length && out[0][0] > 0) {
     out.unshift([0, 0]);
@@ -224,6 +267,19 @@ function normalizeEvents(raw) {
   return out;
 }
 
+// 将事件点 p 与清洗后的曲线对齐: 事件记录的瞬时进度若被脏采样压到低位, 改用曲线采样值
+function alignEventPoints(events, pts) {
+  if (!Array.isArray(events) || !events.length || !Array.isArray(pts) || pts.length < 2) return events;
+  return events.map((ev) => {
+    const sampled = sampleProgressAt(pts, ev.t);
+    if (sampled === null) return ev;
+    if (ev.p === null || ev.p === undefined || ev.p < sampled - 60) {
+      return { ...ev, p: Math.round(sampled) };
+    }
+    return ev;
+  });
+}
+
 function isDiedEndReason(reason) {
   const s = String(reason || "").trim().toLowerCase();
   return s === "loser_died" || s === "opp_died" || s === "died" || s === "death" || s === "dnf" || s === "loser_dnf";
@@ -235,8 +291,9 @@ export function buildMatchClimbModel(meta, detail) {
   const leftSplits = Array.isArray(detail?.mySplits) ? detail.mySplits : [];
   const rightSplits = Array.isArray(detail?.oppSplits) ? detail.oppSplits : [];
 
-  const leftRaw = normalizePoints(detail?.myCurve);
-  const rightRaw = normalizePoints(detail?.oppCurve);
+  // 历史曲线只剔除骤降又恢复的孤立毛刺, 不做强制单调, 保留真实回落
+  const leftRaw = normalizePoints(detail?.myCurve, { dropSpikes: true });
+  const rightRaw = normalizePoints(detail?.oppCurve, { dropSpikes: true });
   const hasRealCurve = leftRaw.length >= 2 || rightRaw.length >= 2;
 
   // 估算用于旧局兜底的总时长
@@ -275,8 +332,8 @@ export function buildMatchClimbModel(meta, detail) {
   if (leftRaw.length >= 2) leftPts = sealIfSummited(leftPts, leftSummited, leftSplits);
   if (rightRaw.length >= 2) rightPts = sealIfSummited(rightPts, rightSummited, rightSplits);
 
-  const leftEvents = normalizeEvents(detail?.myEvents);
-  const rightEvents = normalizeEvents(detail?.oppEvents);
+  const leftEvents = alignEventPoints(normalizeEvents(detail?.myEvents), leftPts);
+  const rightEvents = alignEventPoints(normalizeEvents(detail?.oppEvents), rightPts);
 
   // 若是败方阵亡局且事件列表里尚未包含死亡点, 自动在败方终点补一枚死亡标记
   const loserDied = !meta?.isVoid && isDiedEndReason(meta?.endReason);
@@ -399,7 +456,7 @@ export function buildLiveClimbModel(match, segments, curveBySteamId, serverNow =
     }
 
     const rawEv = sid && eventsBySteamId instanceof Map ? eventsBySteamId.get(sid) : null;
-    const events = normalizeEvents(rawEv);
+    const events = alignEventPoints(normalizeEvents(rawEv), pts);
     const deadNow = Number(player?.deaths) > 0 && !summited;
     if (deadNow && pts.length && !events.some((e) => e.type === "death")) {
       const last = pts[pts.length - 1];
@@ -440,12 +497,15 @@ export function buildLiveClimbModel(match, segments, curveBySteamId, serverNow =
 }
 
 // ===== 3. HTML 外壳渲染 =====
-export function renderClimbCurveShell({ live = false, compact = false, reconstructed = false } = {}) {
+export function renderClimbCurveShell({ live = false, compact = false, reconstructed = false, heightToggle = live } = {}) {
   const badgeHtml = live
     ? `<span class="climb-badge is-live"><i aria-hidden="true"></i>实时追踪</span>`
     : reconstructed
       ? `<span class="climb-badge is-est" data-tip="该局未记录高频轨迹采样，按篝火打卡时间重构曲线">分段点估算</span>`
       : "";
+  const hint = heightToggle
+    ? "按住鼠标框选区域放大 · ← → 或横向滚动移动 · 右键还原 · 中键切换高度视图"
+    : "按住鼠标框选区域放大 · ← → 或横向滚动移动 · 右键还原";
 
   return `<section class="climb-curve-section${compact ? " is-compact" : ""}" aria-label="攀登曲线">
     <div class="climb-curve-head">
@@ -453,7 +513,7 @@ export function renderClimbCurveShell({ live = false, compact = false, reconstru
         <span class="mcard-section-title">攀登曲线</span>
         ${badgeHtml}
       </div>
-      <span class="climb-curve-hint">按住鼠标框选区域放大 · ← → 或横向滚动移动 · 右键还原</span>
+      <span class="climb-curve-hint">${hint}</span>
     </div>
     <div class="climb-curve-stage">
       <canvas class="climb-curve-canvas"></canvas>
@@ -684,7 +744,7 @@ function pickTimeTickStep(spanMs, plotW) {
 }
 
 // ===== 5. 挂载交互式攀登曲线组件 =====
-export function mountClimbCurve(sectionEl, initialModel) {
+export function mountClimbCurve(sectionEl, initialModel, { allowYToggle = false } = {}) {
   if (!sectionEl) return { update() {}, destroy() {} };
 
   const stage = sectionEl.querySelector(".climb-curve-stage");
@@ -698,12 +758,24 @@ export function mountClimbCurve(sectionEl, initialModel) {
   const hiddenPlayers = new Set();
   const hiddenEventTypes = new Set();
   let showCampfires = true;
+  // 高度轴缩放模式: "auto" 动态跟随当前攀爬进度, "full" 100% 全览 (仅实时对局支持中键切换)
+  // 对局已结束的卡片直接以 100% 全览打开, 方便完整回看双方高度差
+  let yMode = allowYToggle && initialModel?.live !== false ? "auto" : "full";
 
   // 缩放视口状态 (null 表示完整全览 [0, totalMs])
   let zoomRange = null; // { minT, maxT }
+  // 实时自动模式下的时间轴窗口 (跟随高度窗口滚动, 由 draw 计算)
+  let autoRange = null; // { minT, maxT }
   let hoverT = null;
   let dragState = null; // { startX, curX, active }
   let geom = null; // 最近一次 draw 的几何信息
+
+  function toggleYMode() {
+    if (!allowYToggle) return;
+    yMode = yMode === "auto" ? "full" : "auto";
+    syncLegend();
+    draw();
+  }
 
   function getTotalMs() {
     const raw = Number(model?.durationMs) || 0;
@@ -712,11 +784,16 @@ export function mountClimbCurve(sectionEl, initialModel) {
 
   function getViewRange() {
     const total = getTotalMs();
-    if (!zoomRange) return { minT: 0, maxT: total, zoomed: false };
-    const minT = Math.max(0, Math.min(total - 2000, zoomRange.minT));
-    const maxT = Math.max(minT + 2000, Math.min(total, zoomRange.maxT));
-    const zoomed = (maxT - minT) < total - 1500;
-    return { minT: zoomed ? minT : 0, maxT: zoomed ? maxT : total, zoomed };
+    if (zoomRange) {
+      const minT = Math.max(0, Math.min(total - 2000, zoomRange.minT));
+      const maxT = Math.max(minT + 2000, Math.min(total, zoomRange.maxT));
+      const zoomed = (maxT - minT) < total - 1500;
+      if (zoomed) return { minT, maxT, zoomed: true };
+    }
+    if (autoRange && yMode !== "full") {
+      return { minT: autoRange.minT, maxT: autoRange.maxT, zoomed: false };
+    }
+    return { minT: 0, maxT: total, zoomed: false };
   }
 
   function resetZoom() {
@@ -843,15 +920,20 @@ export function mountClimbCurve(sectionEl, initialModel) {
         return info && seg.sig && info.sig.toUpperCase() === seg.sig.toUpperCase();
       });
 
+      // 下一段能否继续绘制: 尚未真正进入下一段 (停留在本段顶部等待) 时,
+      // 本段底色需要一直铺到最新时刻, 不能停在营火打卡/跨段瞬间
+      const nextSeg = segments[i + 1] || null;
+      const nextBlocked = !nextSeg || refEndP <= nextSeg.start + 0.002;
+
+      // 段终点取真正跨越本段结束进度的时刻; 营火打卡只是段内节点, 不能提前截断底色
       let endT = null;
-      if (splitHit && splitHit.cumMs > cursorT) {
-        endT = splitHit.cumMs;
-      } else if (i < segments.length - 1 && refEndP >= seg.end - 0.001) {
+      if (!nextBlocked && refEndP >= seg.end - 0.001) {
         const cross = findFirstCrossingTime(refPlayer.points, Math.round(seg.end * 1000));
         if (cross && cross > cursorT) endT = cross;
+        else if (splitHit && splitHit.cumMs > cursorT) endT = splitHit.cumMs;
       }
 
-      const isLastReached = endT === null || i === segments.length - 1;
+      const isLastReached = endT === null;
       const clampedEnd = isLastReached ? Math.max(cursorT + 1, totalMs) : Math.min(totalMs, endT);
       const subText = splitHit && splitHit.segMs > 0
         ? formatCompactDur(splitHit.segMs)
@@ -993,12 +1075,10 @@ export function mountClimbCurve(sectionEl, initialModel) {
     const plotBottom = pad.top + plotH;
 
     const totalMs = getTotalMs();
-    const { minT, maxT, zoomed } = getViewRange();
-    const spanT = Math.max(1, maxT - minT);
-
-    const xOf = (t) => pad.left + ((t - minT) / spanT) * plotW;
-    const yOf = (pPermille) => curveTop + (1 - Math.max(0, Math.min(1000, pPermille)) / 1000) * curveH;
-    const tOfX = (x) => minT + ((x - pad.left) / plotW) * spanT;
+    const viewRange = getViewRange();
+    const zoomed = viewRange.zoomed;
+    let minT = zoomed ? viewRange.minT : 0;
+    let maxT = zoomed ? viewRange.maxT : totalMs;
 
     const players = Array.isArray(model.players) ? model.players : [];
     const resolvedPlayers = players.map((pl) => ({
@@ -1006,13 +1086,104 @@ export function mountClimbCurve(sectionEl, initialModel) {
       color: resolveCssColor(`var(${pl.colorVar})`, pl.fallbackColor)
     }));
     const visiblePlayers = resolvedPlayers.filter((pl) => !hiddenPlayers.has(pl.id) && pl.points.length >= 2);
+
+    // 高度轴动态缩放: 按双方实际进度差智能取区间, 上下保留像素级留白, 最高者贴近视图顶部
+    let yMin = 0;
+    let yMax = 1000;
+    if (yMode !== "full") {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const pl of visiblePlayers) {
+        if (!pl.points.length) continue;
+        if (zoomed) {
+          for (const [t, p] of pl.points) {
+            if (t < minT || t > maxT) continue;
+            if (p < lo) lo = p;
+            if (p > hi) hi = p;
+          }
+        } else {
+          // 取视口右端对应的攀爬头部进度, 不把起点 0 强行锁在视窗里
+          let head = null;
+          for (let i = pl.points.length - 1; i >= 0; i -= 1) {
+            if (pl.points[i][0] <= maxT) {
+              head = pl.points[i][1];
+              break;
+            }
+          }
+          if (head === null) head = pl.points[0][1];
+          if (head < lo) lo = head;
+          if (head > hi) hi = head;
+        }
+      }
+      if (Number.isFinite(lo) && Number.isFinite(hi)) {
+        const MIN_SPAN = 60;
+        const MAX_SPAN = 1000;
+        const gap = Math.max(0, hi - lo);
+        // 上下留白合计约占曲线高度的 16%~26% (按像素估算, 合计约 28px), 不再固定窗口高度
+        const padRatio = Math.min(0.34, Math.max(0.14, 28 / Math.max(80, curveH)));
+        // 智能动态区间: 仅包住两位选手高度差, 加上下留白, 并受最小/最大跨度约束
+        const span = Math.min(MAX_SPAN, Math.max(MIN_SPAN, gap / (1 - padRatio)));
+        const padHalf = (span * padRatio) / 2;
+        // 最高者贴顶只留顶部留白, 较慢一方完整落在视窗内
+        yMax = Math.min(MAX_SPAN, hi + padHalf);
+        yMin = yMax - span;
+        if (yMin < 0) {
+          // 贴地时对齐 0 并保持完整窗口跨度, 避免开局阶段视窗被压得过窄
+          yMin = 0;
+          yMax = Math.min(MAX_SPAN, Math.max(yMax, span));
+        }
+        yMin = Math.max(0, Math.round(yMin));
+        yMax = Math.min(MAX_SPAN, Math.round(yMax));
+        if (yMax - yMin < 2) yMax = Math.min(MAX_SPAN, yMin + 2);
+      }
+    }
+    const ySpan = Math.max(1, yMax - yMin);
+
+    // 实时自动模式: 时间轴跟随高度窗口滚动, 最高曲线与窗口底边的交点精确落在左边界
+    if (!zoomed && yMode !== "full" && model.live) {
+      let ref = null;
+      for (const pl of visiblePlayers) {
+        if (!pl.points.length) continue;
+        if (!ref || pl.points[pl.points.length - 1][1] > ref.points[ref.points.length - 1][1]) ref = pl;
+      }
+      let tEnter = null;
+      if (ref) {
+        for (let i = 1; i < ref.points.length; i += 1) {
+          const [t0, p0] = ref.points[i - 1];
+          const [t1, p1] = ref.points[i];
+          if (p1 >= yMin && p0 < yMin) {
+            tEnter = p1 === p0 ? t1 : t0 + ((yMin - p0) / (p1 - p0)) * (t1 - t0);
+            break;
+          }
+        }
+        if (tEnter === null && ref.points[0][1] >= yMin) {
+          // 曲线起点就在窗口内: 从首个采样点开始
+          tEnter = ref.points[0][0];
+        }
+      }
+      minT = tEnter !== null && Number.isFinite(tEnter)
+        ? Math.max(0, Math.min(tEnter, maxT))
+        : 0;
+      // 极小兜底: 避免窗口宽度坍缩成 0 导致坐标换算失真
+      if (maxT - minT < 1_000) minT = Math.max(0, maxT - 1_000);
+      autoRange = { minT, maxT };
+    } else {
+      autoRange = null;
+    }
+    const spanT = Math.max(1, maxT - minT);
+
+    const xOf = (t) => pad.left + ((t - minT) / spanT) * plotW;
+    // 超出高度窗口的进度点不钳到边缘(会形成假平线), 由 plot 裁切区自然裁掉
+    const yOfRaw = (pPermille) => curveTop + (1 - (pPermille - yMin) / ySpan) * curveH;
+    const yOf = (pPermille) => yOfRaw(Math.max(yMin, Math.min(yMax, pPermille)));
+    const tOfX = (x) => minT + ((x - pad.left) / plotW) * spanT;
     const zones = buildBiomeZones(resolvedPlayers, model.segments, totalMs);
     const campfires = showCampfires ? collectCampfires(resolvedPlayers, model.segments) : [];
     const events = collectEvents(resolvedPlayers);
 
     geom = {
       width, height, pad, plotW, plotH, curveTop, curveH, plotBottom,
-      minT, maxT, spanT, totalMs, zoomed, xOf, yOf, tOfX,
+      minT, maxT, spanT, totalMs, zoomed, yMin, yMax, ySpan, xOf, yOf, yOfRaw, tOfX,
       players: resolvedPlayers, visiblePlayers, zones, campfires, events
     };
 
@@ -1087,7 +1258,7 @@ export function mountClimbCurve(sectionEl, initialModel) {
         let lastX = 0;
         for (let i = 0; i < pts.length; i += 1) {
           const px = xOf(pts[i][0]);
-          const py = yOf(pts[i][1]);
+          const py = yOfRaw(pts[i][1]);
           if (!started) {
             ctx.moveTo(px, py);
             firstX = px;
@@ -1112,8 +1283,11 @@ export function mountClimbCurve(sectionEl, initialModel) {
       }
     }
 
-    // 4. 水平网格线
-    const yTicks = [0, 250, 500, 750, 1000];
+    // 4. 水平网格线 (按动态高度轴均匀取 5 个刻度)
+    const yTicks = [];
+    for (let i = 0; i <= 4; i += 1) {
+      yTicks.push(Math.round(yMin + (ySpan * i) / 4));
+    }
     ctx.strokeStyle = gridColor;
     ctx.lineWidth = 1;
     for (const v of yTicks) {
@@ -1162,7 +1336,7 @@ export function mountClimbCurve(sectionEl, initialModel) {
       ctx.beginPath();
       pts.forEach(([t, p], idx) => {
         const px = xOf(t);
-        const py = yOf(p);
+        const py = yOfRaw(p);
         if (idx === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       });
@@ -1489,6 +1663,20 @@ export function mountClimbCurve(sectionEl, initialModel) {
     resetZoom();
   }
 
+  function onAuxClick(e) {
+    // 鼠标中键在动态高度与 100% 全览之间切换 (仅实时对局允许)
+    if (e.button !== 1) return;
+    if (!geom || !allowYToggle) return;
+    e.preventDefault();
+    toggleYMode();
+  }
+
+  function onMouseDownAux(e) {
+    // 阻止中键默认自动滚动
+    if (e.button !== 1 || !geom) return;
+    e.preventDefault();
+  }
+
   function onDblClick() {
     resetZoom();
   }
@@ -1592,6 +1780,8 @@ export function mountClimbCurve(sectionEl, initialModel) {
     canvas.removeEventListener("pointerleave", onPointerLeave);
     canvas.removeEventListener("contextmenu", onContextMenu);
     canvas.removeEventListener("dblclick", onDblClick);
+    canvas.removeEventListener("auxclick", onAuxClick);
+    canvas.removeEventListener("mousedown", onMouseDownAux);
     canvas.removeEventListener("wheel", onWheel);
     canvas.removeEventListener("keydown", onKeyDown);
     legendEl.removeEventListener("click", onLegendClick);
@@ -1607,6 +1797,8 @@ export function mountClimbCurve(sectionEl, initialModel) {
   canvas.addEventListener("pointerleave", onPointerLeave);
   canvas.addEventListener("contextmenu", onContextMenu);
   canvas.addEventListener("dblclick", onDblClick);
+  canvas.addEventListener("auxclick", onAuxClick);
+  canvas.addEventListener("mousedown", onMouseDownAux);
   canvas.addEventListener("wheel", onWheel, { passive: false });
   canvas.addEventListener("keydown", onKeyDown);
   legendEl.addEventListener("click", onLegendClick);
@@ -1627,7 +1819,12 @@ export function mountClimbCurve(sectionEl, initialModel) {
 
   return {
     update(nextModel) {
+      const wasLive = Boolean(model?.live);
       model = nextModel;
+      // 实时对局结束 (live -> finished): 自动切到 100% 高度全览
+      if (allowYToggle && wasLive && nextModel && nextModel.live === false) {
+        yMode = "full";
+      }
       syncLegend();
       draw();
     },

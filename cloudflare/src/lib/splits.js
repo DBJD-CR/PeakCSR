@@ -116,6 +116,38 @@ export function parseCurveArray(raw) {
   }
 }
 
+// 剔除孤立回退毛刺: 骤降后短时间内恢复到原高位, 多为网络快照瞬时为 0 的脏采样
+// 只处理起点不是持续下降段的骤降, 缓慢下坡/持续回落原样保留
+function dropIsolatedDips(pts, minDip = 100, maxRunMs = 30_000) {
+  if (!Array.isArray(pts) || pts.length < 3) return pts;
+  const out = [pts[0]];
+  let i = 1;
+  while (i < pts.length) {
+    const prev = out[out.length - 1];
+    const beforePrev = out.length >= 2 ? out[out.length - 2] : null;
+    const cur = pts[i];
+    const dip = prev[1] - cur[1];
+    const sudden = !beforePrev || prev[1] >= beforePrev[1] - 1;
+    if (dip < minDip || !sudden) {
+      out.push(cur);
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < pts.length && pts[j][1] < prev[1] - minDip && pts[j][0] - cur[0] <= maxRunMs) {
+      j++;
+    }
+    const recovered = j < pts.length && pts[j][0] - cur[0] <= maxRunMs && pts[j][1] >= prev[1] - minDip;
+    if (recovered) {
+      i = j;
+      continue;
+    }
+    out.push(cur);
+    i++;
+  }
+  return out;
+}
+
 // 清洗并压缩成 JSON 字符串; 非法/不足 2 点返回 ""
 export function sanitizeCurveJson(raw) {
   const input = parseCurveArray(raw);
@@ -132,13 +164,15 @@ export function sanitizeCurveJson(raw) {
     prevT = t;
     pts.push([t, Math.max(0, Math.min(1000, p))]);
   }
-  if (pts.length < 2) return "";
+  const cleaned = dropIsolatedDips(pts);
+  if (cleaned.length < 2) return "";
 
-  let out = pts;
-  if (pts.length > CURVE_MAX_POINTS) {
+  let out = cleaned;
+  if (out.length > CURVE_MAX_POINTS) {
+    const src = out;
     out = [];
     for (let i = 0; i < CURVE_MAX_POINTS; i++) {
-      out.push(pts[Math.round((i * (pts.length - 1)) / (CURVE_MAX_POINTS - 1))]);
+      out.push(src[Math.round((i * (src.length - 1)) / (CURVE_MAX_POINTS - 1))]);
     }
   }
   try {

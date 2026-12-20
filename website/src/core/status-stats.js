@@ -57,6 +57,8 @@ export function renderAffStatsCard(playerName, stats, { roleTag = "", sideClass 
   const valid = stats && typeof stats === "object";
   const downs = valid ? Math.max(0, integer(stats.downs)) : 0;
   const deaths = valid ? Math.max(0, integer(stats.deaths)) : 0;
+  // 计数 key 按左右侧隔离, 避免双方同名状态在动画对比时互相覆盖
+  const keyPrefix = sideClass || "side";
 
   const entries = [];
   if (valid && stats.aff && typeof stats.aff === "object") {
@@ -76,7 +78,7 @@ export function renderAffStatsCard(playerName, stats, { roleTag = "", sideClass 
     : entries.length
       ? entries.map(({ def, val }) => {
         const cls = `aff-stat-item${def.dark ? " is-dark-aff" : ""}${def.lightOnLight ? " is-light-aff" : ""}`;
-        return `<span class="${cls}" style="--aff-c:${def.color};--aff-sh:${def.shadow}" data-tip="${esc(def.name)} · 累计承受 ${val}">${renderStatusMask(def.icon, "aff-stat-ico")}<b class="mono">${val}</b></span>`;
+        return `<span class="${cls}" style="--aff-c:${def.color};--aff-sh:${def.shadow}" data-tip="${esc(def.name)} · 累计承受 ${val}">${renderStatusMask(def.icon, "aff-stat-ico")}<b class="mono" data-count-key="${esc(keyPrefix)}:aff:${esc(def.key)}" data-count-value="${val}">${val}</b></span>`;
       }).join("")
       : `<span class="aff-card-empty">暂未承受异常状态</span>`;
 
@@ -88,8 +90,8 @@ export function renderAffStatsCard(playerName, stats, { roleTag = "", sideClass 
         ${roleTag ? `<span class="aff-card-role">${esc(roleTag)}</span>` : ""}
       </div>
       <div class="aff-card-counters">
-        <span class="aff-counter${downs > 0 ? " is-nonzero" : ""}" data-tip="累计昏迷（倒地）${downs} 次">${renderStatusMask(DOWN_STATUS_ICON, "aff-meta-ico")}<b class="mono">${downs}</b></span>
-        <span class="aff-counter is-death${deaths > 0 ? " is-nonzero" : ""}" data-tip="累计死亡 ${deaths} 次">${renderDeadIcon("aff-meta-img")}<b class="mono">${deaths}</b></span>
+        <span class="aff-counter${downs > 0 ? " is-nonzero" : ""}" data-tip="累计昏迷（倒地）${downs} 次">${renderStatusMask(DOWN_STATUS_ICON, "aff-meta-ico")}<b class="mono" data-count-key="${esc(keyPrefix)}:downs" data-count-value="${downs}">${downs}</b></span>
+        <span class="aff-counter is-death${deaths > 0 ? " is-nonzero" : ""}" data-tip="累计死亡 ${deaths} 次">${renderDeadIcon("aff-meta-img")}<b class="mono" data-count-key="${esc(keyPrefix)}:deaths" data-count-value="${deaths}">${deaths}</b></span>
       </div>
     </div>
     <div class="aff-card-grid">${itemsHtml}</div>
@@ -110,7 +112,6 @@ export function renderAffStatsSection({
   return `<section class="aff-stats-section${compact ? " is-compact" : ""}" aria-label="${esc(title)}">
     <div class="mcard-section-head">
       <span class="mcard-section-title">${esc(title)}</span>
-      <span class="aff-stats-note">累计承受异常值 · 昏迷与死亡次数</span>
     </div>
     <div class="aff-cards-grid">
       ${renderAffStatsCard(leftName, leftStats, { roleTag: leftRole, sideClass: "is-left" })}

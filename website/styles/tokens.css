@@ -82,7 +82,7 @@
   --podium-hover-shadow: 0 18px 38px rgba(0, 0, 0, .36);
   --subtable-head-bg: rgba(61, 99, 214, .16);
   --rule-notes-bg: rgba(29, 35, 55, .4);
-  --winrate-loss-bg: linear-gradient(90deg, rgba(255, 107, 92, .44), rgba(255, 107, 92, .72));
+  --winrate-loss-bg: linear-gradient(90deg, rgba(255, 129, 117, .60), rgba(255, 141, 130, .90));
   --history-win-edge: rgba(74, 222, 128, .5);
   --history-loss-edge: rgba(255, 107, 92, .5);
   --history-void-edge: rgba(154, 161, 181, .4);
@@ -237,7 +237,7 @@
   --podium-hover-shadow: 0 14px 30px rgba(18, 26, 47, .12);
   --subtable-head-bg: rgba(47, 87, 203, .09);
   --rule-notes-bg: rgba(235, 240, 248, .75);
-  --winrate-loss-bg: linear-gradient(90deg, rgba(220, 38, 38, .24), rgba(220, 38, 38, .46));
+  --winrate-loss-bg: linear-gradient(90deg, rgba(228, 52, 52, .32), rgba(236, 70, 70, .58));
   --history-win-edge: rgba(21, 128, 61, .55);
   --history-loss-edge: rgba(220, 38, 38, .55);
   --history-void-edge: rgba(107, 120, 146, .45);

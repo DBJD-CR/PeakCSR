@@ -145,6 +145,18 @@ function buildSpriteStyle(sprite, size) {
   return `background-image:url('${esc(url)}');background-size:${bgW} ${bgH};background-position:${bgX} ${bgY}`;
 }
 
+// 槽位内精灵图: 尺寸全部挂在 --slot-icon 上, 由 CSS 随槽位宽度等比缩放
+const SLOT_ICON_UNIT = "var(--slot-icon, 30px)";
+function buildSlotSpriteStyle(sprite) {
+  const { url, x, y, tile, width, height } = sprite;
+  const t = tile > 0 ? tile : 48;
+  const bgW = width > 0 ? `calc(${SLOT_ICON_UNIT} * ${(width / t).toFixed(4)})` : "auto";
+  const bgH = height > 0 ? `calc(${SLOT_ICON_UNIT} * ${(height / t).toFixed(4)})` : "auto";
+  const bgX = `calc(${SLOT_ICON_UNIT} * ${(-x / t).toFixed(4)})`;
+  const bgY = `calc(${SLOT_ICON_UNIT} * ${(-y / t).toFixed(4)})`;
+  return `background-image:url('${esc(url)}');background-size:${bgW} ${bgH};background-position:${bgX} ${bgY}`;
+}
+
 export function renderItemSpriteHtml(key, { size = 18, className = "" } = {}) {
   const cleanKey = String(key || "").trim();
   if (!cleanKey) return "";
@@ -218,8 +230,7 @@ export function renderItemSlotHtml(slot, { selected = false, mini = false } = {}
   const usesHtml = meta.uses > 0 ? `<em class="live-slot-uses mono">${meta.uses}</em>` : "";
 
   if (meta.sprite) {
-    const size = mini ? 24 : 28;
-    const style = buildSpriteStyle(meta.sprite, size);
+    const style = buildSlotSpriteStyle(meta.sprite);
     return `<span class="${cls} has-sprite" data-tip="${esc(meta.zh)}"${tipSub ? ` data-tip-sub="${esc(tipSub)}"` : ""}><i class="live-slot-sprite" style="${style}" aria-hidden="true"></i>${usesHtml}</span>`;
   }
 

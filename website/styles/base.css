@@ -18,6 +18,7 @@ body {
   transition: background-color 220ms ease-out, color 220ms ease-out;
 }
 body[data-page="matches"] { --content: 1480px; }
+body[data-page="presence"] { --content: 1160px; }
 body::before {
   content: "";
   position: fixed;

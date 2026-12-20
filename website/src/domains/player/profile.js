@@ -34,11 +34,16 @@ export function profileHero(player, rank) {
 
 export function profileCells(player) {
   const rate = winRate(player);
+  const wins = integer(player.wins);
+  const losses = integer(player.losses);
+  const played = wins + losses;
+  // 三态: 无对局(中性灰) / 全负(红) / 有胜(绿)
+  const rateTone = played === 0 ? "is-empty" : wins === 0 ? "is-loss" : "is-win";
   const state = streak(player.streak);
   const total = integer(player.wins) + integer(player.losses) + integer(player.draws);
   return `<div class="profile-quick-stats">
     <div class="profile-cell"><span>总战绩</span><strong>${total} 场</strong><small>${esc(record(player))}</small></div>
-    <div class="profile-cell"><span>当前胜率</span><strong>${rate}%</strong><div class="winrate-track" aria-label="胜率 ${rate}%"><i style="width:${rate}%"></i></div></div>
+    <div class="profile-cell"><span>当前胜率</span><strong class="winrate-rate ${rateTone}">${rate}%</strong><div class="winrate-track ${rateTone}" aria-label="${played === 0 ? "暂无对局" : `胜率 ${rate}%`}"><i style="width:${rate}%"></i></div></div>
     <div class="profile-cell"><span>近期表现</span><strong class="${state.className}">${state.icon} ${esc(state.text)}</strong></div>
     <div class="profile-cell"><span>最长连胜</span><strong>${integer(player.best_streak)}</strong></div>
   </div>`;
@@ -91,13 +96,15 @@ export function modeGrid(player) {
   return `<div class="mode-grid">${modes.map((mode) => {
     const wins = integer(mode.wins);
     const losses = integer(mode.losses);
-    const gameCount = integer(mode.games) || wins + losses;
+    const played = wins + losses;
+    const tone = played === 0 ? "is-empty" : wins === 0 ? "is-loss" : "is-win";
+    const gameCount = integer(mode.games) || played;
     const rate = modeWinRate(wins, losses);
     return `<article class="mode-cell">
-      <div class="mode-head"><h3>${esc(mode.label)}</h3><span class="mode-rate">${rate}%</span></div>
+      <div class="mode-head"><h3>${esc(mode.label)}</h3><span class="mode-rate ${tone}">${rate}%</span></div>
       <strong>${gameCount} 局</strong>
       <p>${wins} 胜 ${losses} 负</p>
-      <div class="winrate-track small" aria-label="${mode.label} 胜率 ${rate}%"><i style="width:${rate}%"></i></div>
+      <div class="winrate-track small ${tone}" aria-label="${played === 0 ? `${mode.label} 暂无对局` : `${mode.label} 胜率 ${rate}%`}"><i style="width:${rate}%"></i></div>
     </article>`;
   }).join("")}</div>`;
 }

@@ -1,9 +1,7 @@
 import { esc, flag, icon } from "../../core/dom.js";
 import { clockMs, integer, percent } from "../../core/format.js";
-import {
-  ascentMultiplier, biomeByKey, formatInfo, PURE_BODY_MULTIPLIER,
-  resolveProgressSegments, SPRINT_FACTOR, tierInfo
-} from "../../core/game.js";
+import { biomeByKey, formatInfo, resolveProgressSegments, tierInfo } from "../../core/game.js";
+import { estimatePlayerStakes, formatStakeDelta } from "../../core/rating.js";
 import { renderSegmentedBar } from "../match/detail.js";
 import { gradePill } from "../../core/grade.js";
 import { getItemAtlasState, renderItemSlotHtml } from "../../core/items.js";
@@ -60,20 +58,92 @@ export function filterLiveMatches(matches, filterKey) {
   return list.filter((m) => Number(m.format) === fmt);
 }
 
-// 粗估预期 ELO 涨跌 (仅观赛参考，按标准 K=32 + 天阶/纯体术/冲刺倍率估算)
+// 基于完整评分规则的实时 ELO 预估 (定级 K / 高分 K / 防刷分 / 进度补偿 / 领先补偿)
 function estimateEloStakes(match, pA, pB) {
   if (!match?.rated || !pA || !pB) return null;
-  const rA = Number(pA.elo) || 1000;
-  const rB = Number(pB.elo) || 1000;
-  const expA = 1 / (1 + Math.pow(10, (rB - rA) / 400));
-  let mult = ascentMultiplier(match.ascent);
-  if (Number(match.playstyle) === 1) mult *= PURE_BODY_MULTIPLIER;
-  if (Number(match.format) === 2) mult *= SPRINT_FACTOR;
-  const k = 32 * mult;
+  const a = estimatePlayerStakes(match, pA, pB);
+  const b = estimatePlayerStakes(match, pB, pA);
+  if (!a || !b) return null;
   return {
-    winA: Math.max(1, Math.round(k * (1 - expA))),
-    winB: Math.max(1, Math.round(k * expA))
+    winA: a.win,
+    loseA: a.lose,
+    winB: b.win,
+    loseB: b.lose,
+    antiBoost: a.antiBoost
   };
+}
+
+function readCountValue(el) {
+  if (!el) return 0;
+  const raw = el.dataset.countValue;
+  if (raw !== undefined && raw !== "") {
+    const n = Number(raw);
+    if (Number.isFinite(n)) return n;
+  }
+  return Number(el.textContent) || 0;
+}
+
+function captureAffCounts(root) {
+  const map = new Map();
+  if (!root) return map;
+  root.querySelectorAll("[data-count-key]").forEach((el) => {
+    map.set(el.dataset.countKey, readCountValue(el));
+  });
+  return map;
+}
+
+function spawnDeltaPop(node, delta) {
+  if (!node || !(delta > 0)) return;
+  const host = node.parentElement;
+  if (!host) return;
+  host.querySelectorAll(".aff-delta-pop").forEach((el) => el.remove());
+  const pop = document.createElement("span");
+  pop.className = "aff-delta-pop mono";
+  pop.textContent = `+${delta}`;
+  host.appendChild(pop);
+  const cleanup = () => pop.remove();
+  pop.addEventListener("animationend", cleanup, { once: true });
+  setTimeout(cleanup, 900);
+}
+
+function applyAffCountAnimations(root, prev) {
+  if (!root || !(prev instanceof Map)) return;
+  root.querySelectorAll("[data-count-key]").forEach((el) => {
+    const key = el.dataset.countKey;
+    const next = readCountValue(el);
+    const old = prev.has(key) ? prev.get(key) : 0;
+    const delta = next - old;
+    if (delta <= 0) return;
+    // 幅度小用匀速, 幅度大用先快后慢
+    const large = delta > 5;
+    const dur = large ? 520 : 300;
+    animateNumber(el, old, next, dur, large ? "outCubic" : "linear");
+    el.classList.add("is-bumped");
+    setTimeout(() => el.classList.remove("is-bumped"), dur + 80);
+    spawnDeltaPop(el, delta);
+  });
+}
+
+function animateNumber(node, from, to, dur = 320, easing = "outCubic", suffix = "") {
+  if (!node) return;
+  const startVal = Number(from);
+  const endVal = Number(to);
+  if (!Number.isFinite(endVal)) return;
+  if (!Number.isFinite(startVal) || startVal === endVal || dur <= 0) {
+    node.textContent = `${endVal}${suffix}`;
+    return;
+  }
+  const token = (node._numToken || 0) + 1;
+  node._numToken = token;
+  const started = performance.now();
+  const step = (now) => {
+    if (node._numToken !== token) return;
+    const t = Math.min(1, (now - started) / dur);
+    const eased = easing === "linear" ? t : 1 - Math.pow(1 - t, 3);
+    node.textContent = `${Math.round(startVal + (endVal - startVal) * eased)}${suffix}`;
+    if (t < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
 }
 
 export function formatLiveClock(ms) {
@@ -118,23 +188,16 @@ function stateBadge(match) {
     case "finishing":
       return `<span class="live-phase is-finishing">冲线倒计时</span>`;
     case "finished":
-      return `<span class="live-phase is-finished">刚刚冲线</span>`;
+      return `<span class="live-phase is-finished">刚刚结束</span>`;
     default:
       return `<span class="live-phase is-running"><i aria-hidden="true"></i>激战中</span>`;
   }
 }
 
-function renderStaminaBar(player) {
-  const st = player?.stamina;
-  if (!st) {
-    return `<div class="live-stamina is-unavailable" data-tip="等待该选手客户端上报体征">
-      <div class="live-stamina-track"><span class="live-stamina-placeholder">体征同步中…</span></div>
-    </div>`;
-  }
-
-  const main = Math.min(100, Math.max(0, integer(st.s)));
-  const extra = Math.min(100, Math.max(0, integer(st.ex)));
-  const aff = st.st && typeof st.st === "object" ? st.st : {};
+function computeStaminaLayout(st) {
+  const main = Math.min(100, Math.max(0, integer(st?.s)));
+  const extra = Math.min(100, Math.max(0, integer(st?.ex)));
+  const aff = st?.st && typeof st.st === "object" ? st.st : {};
 
   let affTotal = 0;
   let petValue = 0;
@@ -154,7 +217,7 @@ function renderStaminaBar(player) {
       continue;
     }
     affTotal += v;
-    affSegs.push({ ...def, value: v });
+    affSegs.push({ ...def, key: def.key, value: v });
   }
 
   // 右侧异常从右往左挤压体力上限; 总异常不超过 100%
@@ -162,30 +225,46 @@ function renderStaminaBar(player) {
   const scale = affTotal > 100 ? 100 / affTotal : 1;
   const usableCap = Math.max(0, 100 - clampedAffTotal);
   const mainWidth = Math.min(usableCap, main);
+  const affWidths = affSegs.map((seg) => ({ key: seg.key, width: Math.max(0, seg.value * scale) }));
+  const bonusWidth = Math.min(Math.max(0, 100 - petValue), extra);
 
-  const affHtml = affSegs.map((seg) => {
-    const wNum = seg.value * scale;
+  return { main, extra, petValue, petDef, affSegs, affWidths, mainWidth, bonusWidth, tipParts, scale };
+}
+
+function renderStaminaBar(player) {
+  const st = player?.stamina;
+  if (!st) {
+    return `<div class="live-stamina is-unavailable" data-tip="等待该选手客户端上报体征">
+      <div class="live-stamina-track"><span class="live-stamina-placeholder">体征同步中…</span></div>
+    </div>`;
+  }
+
+  const L = computeStaminaLayout(st);
+  const { main, extra, petValue, petDef, affSegs, affWidths, mainWidth, bonusWidth, tipParts } = L;
+
+  const affHtml = affSegs.map((seg, idx) => {
+    const wNum = affWidths[idx].width;
     const w = wNum.toFixed(1);
     // 较宽的异常段内嵌一枚原版 PNG mask 小图标，还原 PEAK 体力条质感
     const innerIcon = wNum >= 11 ? renderStatusMask(seg.icon, `live-aff-bar-ico${seg.dark ? " is-light" : ""}`) : "";
-    return `<span class="live-aff-seg" style="width:${w}%;--seg-fill:${seg.color};--seg-shadow:${seg.shadow}">${innerIcon}</span>`;
+    return `<span class="live-aff-seg" data-aff="${esc(seg.key)}" style="width:${w}%;--seg-fill:${seg.color};--seg-shadow:${seg.shadow}">${innerIcon}</span>`;
   }).join("");
 
-  const chipDefs = petValue > 0 && petDef ? [...affSegs, { ...petDef, value: petValue }] : affSegs;
+  // 状态小图标与体力条视觉顺序对齐: 额外体力在最左, 主条异常段从右往左积压故反向排列, 石化居末
   const chipItems = [];
   if (extra > 0) {
-    chipItems.push(`<span class="live-aff-chip is-extra" data-tip="额外体力 +${extra}%">${renderStatusMask(EXTRA_STAMINA_ICON)}<b class="mono">+${extra}</b></span>`);
+    chipItems.push(`<span class="live-aff-chip is-extra" data-tip="额外体力 +${extra}%">${renderStatusMask(EXTRA_STAMINA_ICON)}<b class="mono" data-chip="ex">${extra}</b></span>`);
   }
-  for (const s of chipDefs.slice(0, 4)) {
-    chipItems.push(`<span class="live-aff-chip${s.dark ? " is-dark-aff" : ""}" style="--aff-c:${s.color};--aff-sh:${s.shadow}" data-tip="${esc(s.name)} ${s.value}%">${renderStatusMask(s.icon)}<b class="mono">${s.value}</b></span>`);
+  for (const s of [...affSegs].reverse()) {
+    chipItems.push(`<span class="live-aff-chip${s.dark ? " is-dark-aff" : ""}" data-chip-key="${esc(s.key)}" style="--aff-c:${s.color};--aff-sh:${s.shadow}" data-tip="${esc(s.name)} ${s.value}%">${renderStatusMask(s.icon)}<b class="mono">${s.value}</b></span>`);
   }
-  if (chipDefs.length > 4) {
-    chipItems.push(`<span class="live-aff-chip is-more mono">+${chipDefs.length - 4}</span>`);
+  if (petValue > 0 && petDef) {
+    const s = { ...petDef, key: "pet", value: petValue };
+    chipItems.push(`<span class="live-aff-chip${s.dark ? " is-dark-aff" : ""}" data-chip-key="pet" style="--aff-c:${s.color};--aff-sh:${s.shadow}" data-tip="${esc(s.name)} ${s.value}%">${renderStatusMask(s.icon)}<b class="mono">${s.value}</b></span>`);
   }
   const labelRight = chipItems.join("");
 
   const showBonusBar = extra > 0 || petValue > 0;
-  const bonusWidth = Math.min(Math.max(0, 100 - petValue), extra);
   const bonusAria = petValue > 0
     ? `额外体力 ${extra}% · 石化 ${petValue}%`
     : `额外体力 ${extra}%`;
@@ -198,12 +277,235 @@ function renderStaminaBar(player) {
       <span class="live-stamina-label">体力 <strong class="mono">${main}%</strong>${extra > 0 ? `<em class="live-stamina-extra mono">+${extra}%</em>` : ""}</span>
       <span class="live-stamina-chips">${labelRight}</span>
     </div>
-    <div class="live-stamina-track${main <= 0 ? " is-depleted" : ""}" role="meter" aria-label="${esc(player.name)} 体力 ${main}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${main}">
+    <div class="live-stamina-track" role="meter" aria-label="${esc(player.name)} 体力 ${main}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${main}">
       <span class="live-stamina-main" style="width:${mainWidth}%"></span>
       ${affSegs.length ? `<span class="live-stamina-affs">${affHtml}</span>` : ""}
     </div>
     ${bonusBarHtml}
   </div>`;
+}
+
+// 单包内的平滑插值时长 (60FPS rAF 缓动), 与推送包间隔解耦
+const LIVE_SMOOTH_MS = 360;
+
+// 以 60FPS rAF 对宽度做缓动插值；被打断时从当前视觉宽度无缝续接
+function animateWidth(el, toPct, dur = LIVE_SMOOTH_MS) {
+  if (!el || !Number.isFinite(toPct)) return;
+  const token = (el._wToken || 0) + 1;
+  el._wToken = token;
+  const cur = parseFloat(el.style.width);
+  const startPct = Number.isFinite(cur) ? cur : toPct;
+  if (Math.abs(startPct - toPct) < 0.01) {
+    el.style.width = `${toPct}%`;
+    return;
+  }
+  const started = performance.now();
+  const step = (now) => {
+    if (el._wToken !== token) return;
+    const t = Math.min(1, (now - started) / dur);
+    const eased = 1 - Math.pow(1 - t, 3);
+    el.style.width = `${(startPct + (toPct - startPct) * eased).toFixed(2)}%`;
+    if (t < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+// innerHTML 重建前抓取当前视觉宽度，插值起点与用户看到的一致
+function captureStaminaWidths(slot) {
+  const out = { main: null, aff: new Map(), bonus: null, pet: null };
+  if (!slot) return out;
+  // 停在旧节点上的 rAF 循环在重建后自然失效
+  const stopOld = (el) => { if (el) el._wToken = (el._wToken || 0) + 1; };
+  const mainEl = slot.querySelector(".live-stamina-main");
+  if (mainEl) { out.main = parseFloat(mainEl.style.width); stopOld(mainEl); }
+  slot.querySelectorAll(".live-aff-seg[data-aff]").forEach((el) => {
+    out.aff.set(el.dataset.aff, parseFloat(el.style.width));
+    stopOld(el);
+  });
+  const bonusEl = slot.querySelector(".live-stamina-bonus");
+  if (bonusEl) { out.bonus = parseFloat(bonusEl.style.width); stopOld(bonusEl); }
+  const petEl = slot.querySelector(".live-stamina-petrify");
+  if (petEl) { out.pet = parseFloat(petEl.style.width); stopOld(petEl); }
+  return out;
+}
+
+function animateStaminaFromCaptured(slot, captured, nextSt) {
+  const next = computeStaminaLayout(nextSt);
+  const mainEl = slot.querySelector(".live-stamina-main");
+  if (mainEl) {
+    if (captured && Number.isFinite(captured.main)) {
+      mainEl.style.width = `${captured.main}%`;
+      animateWidth(mainEl, next.mainWidth);
+    } else {
+      mainEl.style.width = `${next.mainWidth}%`;
+    }
+  }
+  slot.querySelectorAll(".live-aff-seg[data-aff]").forEach((el) => {
+    const key = el.dataset.aff;
+    const target = next.affWidths.find((w) => w.key === key);
+    if (!target) return;
+    // 新增异常段从 0 展开; 已有段从当前视觉宽度续接
+    const from = captured?.aff?.has(key) && Number.isFinite(captured.aff.get(key)) ? captured.aff.get(key) : null;
+    if (from !== null) {
+      el.style.width = `${from}%`;
+      animateWidth(el, target.width);
+    } else {
+      el.style.width = `${target.width}%`;
+    }
+  });
+  const bonusEl = slot.querySelector(".live-stamina-bonus");
+  if (bonusEl) {
+    if (captured && Number.isFinite(captured.bonus)) {
+      bonusEl.style.width = `${captured.bonus}%`;
+      animateWidth(bonusEl, next.bonusWidth);
+    } else {
+      bonusEl.style.width = `${next.bonusWidth}%`;
+    }
+  }
+  const petEl = slot.querySelector(".live-stamina-petrify");
+  if (petEl) {
+    if (captured && Number.isFinite(captured.pet)) {
+      petEl.style.width = `${captured.pet}%`;
+      animateWidth(petEl, next.petValue);
+    } else {
+      petEl.style.width = `${next.petValue}%`;
+    }
+  }
+}
+
+// 体力包缓冲：短时间多包只保留最后一包，让宽度过渡完整播完不抖动
+const STAMINA_BUFFER_MS = 120;
+function queueStaminaUpdate(slot, player) {
+  slot._latestPlayer = player;
+  if (slot._queueTimer) return;
+  slot._queueTimer = setTimeout(() => {
+    slot._queueTimer = null;
+    flushStaminaSlot(slot);
+  }, STAMINA_BUFFER_MS);
+}
+
+// 仅当体力条结构 (异常段集合/额外体力/石化出现与否) 变化时才重建 DOM, 否则原地增量刷新
+// 保持 .live-stamina-track 节点稳定, 这样透明度/背景闪烁动画不会被 innerHTML 重建打断
+function staminaStructSig(layout) {
+  const { affSegs, affWidths, extra, petValue } = layout;
+  const affSig = affSegs.map((seg, idx) => `${seg.key}:${(affWidths[idx]?.width || 0) >= 11 ? 1 : 0}`).join(",");
+  return `${affSig}|${extra > 0 ? 1 : 0}|${petValue > 0 ? 1 : 0}`;
+}
+
+function patchStaminaSlot(slot, player, layout) {
+  const root = slot.querySelector(".live-stamina");
+  if (!root) return false;
+  const { main, extra, petValue, petDef, affSegs, tipParts } = layout;
+  root.setAttribute("data-tip-sub", tipParts.join(" · "));
+
+  const labelStrong = root.querySelector(".live-stamina-label strong");
+  if (labelStrong) labelStrong.textContent = `${main}%`;
+  const extraEm = root.querySelector(".live-stamina-extra");
+  if (extraEm) extraEm.textContent = `+${extra}%`;
+
+  root.querySelectorAll(".live-aff-chip").forEach((chip) => {
+    const b = chip.querySelector("b");
+    if (!b) return;
+    if (chip.dataset.chip === "ex") {
+      b.textContent = String(extra);
+      chip.setAttribute("data-tip", `额外体力 +${extra}%`);
+      return;
+    }
+    const key = chip.dataset.chipKey;
+    if (!key) return;
+    if (key === "pet") {
+      b.textContent = String(petValue);
+      if (petDef) chip.setAttribute("data-tip", `${petDef.name} ${petValue}%`);
+      return;
+    }
+    const seg = affSegs.find((s) => s.key === key);
+    if (!seg) return;
+    b.textContent = String(seg.value);
+    chip.setAttribute("data-tip", `${seg.name} ${seg.value}%`);
+  });
+
+  const track = root.querySelector(".live-stamina-track");
+  if (track) {
+    track.setAttribute("aria-label", `${player.name} 体力 ${main}%`);
+    track.setAttribute("aria-valuenow", String(main));
+  }
+  return true;
+}
+
+function flushStaminaSlot(slot) {
+  const player = slot._latestPlayer;
+  if (!player) return;
+  const nextSt = player.stamina || null;
+  if (!nextSt) {
+    if (slot.dataset.sig !== "null") {
+      slot.dataset.sig = "null";
+      // 体征暂时读不到不是"空体力", 清掉旧目标避免恢复时误判成掉空
+      slot._targetSt = null;
+      slot._staminaStruct = null;
+      slot.innerHTML = renderStaminaBar(player);
+    }
+    return;
+  }
+  const stSig = JSON.stringify(nextSt);
+  if (slot.dataset.sig === stSig) return;
+
+  const hasPrev = Boolean(slot._targetSt);
+  const prevSt = slot._targetSt || null;
+  const prevTrack = slot.querySelector(".live-stamina-track");
+  const captured = hasPrev ? captureStaminaWidths(slot) : null;
+  const layout = computeStaminaLayout(nextSt);
+  const structSig = staminaStructSig(layout);
+  const needRebuild = !hasPrev || slot._staminaStruct !== structSig;
+
+  slot._targetSt = nextSt;
+  slot._prevSt = prevSt;
+  slot.dataset.sig = stSig;
+
+  if (needRebuild) {
+    slot._staminaStruct = structSig;
+    slot.innerHTML = renderStaminaBar(player);
+    animateStaminaFromCaptured(slot, captured, nextSt);
+  } else {
+    patchStaminaSlot(slot, player, layout);
+    animateStaminaFromCaptured(slot, captured, nextSt);
+  }
+
+  const now = performance.now();
+  const track = slot.querySelector(".live-stamina-track");
+
+  // 结构重建换掉了正在闪烁的节点时, 同一次耗尽补播剩余时长 (不会产生第二次闪烁)
+  if (track && track !== prevTrack && slot._flashUntil && now < slot._flashUntil) {
+    flashTrackOnce(track, slot._flashUntil - now);
+  }
+
+  const prevMain = prevSt ? Math.min(100, Math.max(0, integer(prevSt.s))) : null;
+  const nowMain = Math.min(100, Math.max(0, integer(nextSt.s)));
+  // 严格的前沿跃迁: 上一包仍有体力, 这一包掉空才触发一次闪烁, 且受冷却保护
+  if (hasPrev && prevMain !== null && prevMain > 0 && nowMain <= 0 && track && now >= (slot._blinkUntil || 0)) {
+    slot._blinkUntil = now + 2000;
+    slot._flashUntil = now + STAMINA_FLASH_MS;
+    flashTrackOnce(track);
+  }
+}
+
+// 单通道 Web Animations 脉冲: 只播一次 (iterations: 1, fill: none), 不再叠加 CSS keyframes
+const STAMINA_FLASH_MS = 460;
+function flashTrackOnce(track, duration = STAMINA_FLASH_MS) {
+  if (!track || typeof track.animate !== "function") return;
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+  const dur = Math.max(120, Math.round(duration));
+  try {
+    track.getAnimations?.().forEach((anim) => { if (anim.__deplete) anim.cancel(); });
+    const anim = track.animate(
+      [
+        { backgroundColor: "#1A444D", offset: 0 },
+        { backgroundColor: "#900202", offset: 0.5 },
+        { backgroundColor: "#1A444D", offset: 1 }
+      ],
+      { duration: dur, easing: "ease-in-out", iterations: 1, fill: "none" }
+    );
+    anim.__deplete = true;
+  } catch {}
 }
 
 function renderInventory(player) {
@@ -283,7 +585,7 @@ function renderPlayerPanel(match, player, sideIndex, stakeDelta, segments) {
     : "";
 
   const stakeHtml = stakeDelta && match.state !== "finished"
-    ? `<span class="live-stake mono" data-tip="本局若胜预计 ELO 涨幅">+${stakeDelta}</span>`
+    ? `<span class="live-stake mono" data-tip="若胜 / 若负预计 ELO 变化"><span class="live-stake-win">胜 <b>${esc(formatStakeDelta(stakeDelta.win))}</b></span><span class="live-stake-lose">负 <b>${esc(formatStakeDelta(stakeDelta.lose))}</b></span></span>`
     : "";
 
   const segSig = segments.map((s) => `${s.sig || "?"}:${s.ratio.toFixed(3)}`).join("|");
@@ -297,7 +599,7 @@ function renderPlayerPanel(match, player, sideIndex, stakeDelta, segments) {
       </div>
       <div class="live-player-elo mono">
         <span class="live-tier-dot" style="background:${tier.hex}" data-tip="${esc(tier.name)}"></span>
-        <span>${integer(player.elo, 1000)}</span>
+        <span class="live-elo-val">${integer(player.elo, 1000)}</span>
         ${stakeHtml}
       </div>
     </div>
@@ -443,9 +745,9 @@ export function renderLiveMatchCard(match, { serverNow = Date.now(), expanded = 
       </div>
     </header>
     <div class="live-card-arena">
-      ${renderPlayerPanel(match, pA, 0, stakes?.winA, segments)}
+      ${renderPlayerPanel(match, pA, 0, stakes ? { win: stakes.winA, lose: stakes.loseA } : null, segments)}
       <div class="live-vs-divider" aria-hidden="true"><span>VS</span></div>
-      ${renderPlayerPanel(match, pB, 1, stakes?.winB, segments)}
+      ${renderPlayerPanel(match, pB, 1, stakes ? { win: stakes.winB, lose: stakes.loseB } : null, segments)}
     </div>
     <footer class="live-card-foot">
       <button type="button" class="live-splits-toggle" data-live-toggle="${esc(match.id)}" aria-expanded="${expanded ? "true" : "false"}">
@@ -455,7 +757,7 @@ export function renderLiveMatchCard(match, { serverNow = Date.now(), expanded = 
       ${match.state === "finished" ? `<a class="text-link live-to-matches" href="#/matches">去战报页看完整结算 ${icon("arrow")}</a>` : ""}
     </footer>
     <div class="live-splits-drawer"${expanded ? "" : " hidden"}>
-      <div class="live-curve-slot">${renderClimbCurveShell({ live: match.state !== "finished", compact: true })}</div>
+      <div class="live-curve-slot">${renderClimbCurveShell({ live: match.state !== "finished", compact: true, heightToggle: true })}</div>
       <div class="live-aff-slot">${renderLiveAffDrawer(pA, pB, affBySteamId)}</div>
       <div class="live-splits-slot">${renderLiveSplitsDrawer(match, pA, pB)}</div>
     </div>
@@ -585,14 +887,23 @@ function patchPlayerPanel(el, match, player, stakeDelta, segments) {
         const fillPct = fill * 100;
         node.classList.toggle("has-fill", fill > 0.001);
         const fillEl = node.querySelector("i");
-        if (fillEl) fillEl.style.width = `${fillPct.toFixed(2)}%`;
+        if (fillEl) animateWidth(fillEl, fillPct);
         const statusText = fill >= 0.999 ? "已通过" : fill <= 0.001 ? "未到达" : `段内 ${Math.round(fillPct)}%`;
         node.setAttribute("data-tip-sub", `${player.name || "匿名攀登者"} · ${statusText}`);
       });
     }
   }
   const pctEl = el.querySelector(".live-progress-pct");
-  if (pctEl) pctEl.textContent = percent(progress);
+  if (pctEl) {
+    const nextPct = Math.round(progress * 100);
+    const prevPct = Number(pctEl.dataset.pct);
+    pctEl.dataset.pct = String(nextPct);
+    if (Number.isFinite(prevPct) && prevPct !== nextPct) {
+      animateNumber(pctEl, prevPct, nextPct, 420, Math.abs(nextPct - prevPct) > 5 ? "outCubic" : "linear", "%");
+    } else {
+      pctEl.textContent = `${nextPct}%`;
+    }
+  }
 
   const biomeEl = el.querySelector(".live-biome-pill");
   if (biomeEl) {
@@ -624,11 +935,7 @@ function patchPlayerPanel(el, match, player, stakeDelta, segments) {
 
   const staminaSlot = el.querySelector(".live-stamina-slot");
   if (staminaSlot) {
-    const stSig = JSON.stringify(player.stamina || null);
-    if (staminaSlot.dataset.sig !== stSig) {
-      staminaSlot.dataset.sig = stSig;
-      staminaSlot.innerHTML = renderStaminaBar(player);
-    }
+    queueStaminaUpdate(staminaSlot, player);
   }
 
   const invSlot = el.querySelector(".live-inv-slot");
@@ -642,8 +949,10 @@ function patchPlayerPanel(el, match, player, stakeDelta, segments) {
 
   const stakeEl = el.querySelector(".live-stake");
   if (stakeEl && stakeDelta && match.state !== "finished") {
-    stakeEl.textContent = `+${stakeDelta}`;
+    stakeEl.innerHTML = `<span class="live-stake-win">胜 <b>${esc(formatStakeDelta(stakeDelta.win))}</b></span><span class="live-stake-lose">负 <b>${esc(formatStakeDelta(stakeDelta.lose))}</b></span>`;
   }
+  el.dataset.stakeWin = stakeDelta ? String(stakeDelta.win) : "";
+  el.dataset.stakeLose = stakeDelta ? String(stakeDelta.lose) : "";
 }
 
 function destroyCardCurve(card) {
@@ -668,7 +977,7 @@ function syncCardCurve(card, match, segments, curveBySteamId, eventsBySteamId, s
   } else {
     const section = slot.querySelector(".climb-curve-section");
     if (section) {
-      card._liveCurveCtrl = mountClimbCurve(section, model);
+      card._liveCurveCtrl = mountClimbCurve(section, model, { allowYToggle: true });
     }
   }
 }
@@ -732,8 +1041,21 @@ function patchMatchCard(card, match, serverNow, { expanded = false, curveBySteam
   const segments = resolveLiveSegments(match);
   const leftPanel = card.querySelector('[data-live-side="0"]');
   const rightPanel = card.querySelector('[data-live-side="1"]');
-  patchPlayerPanel(leftPanel, match, pA, stakes?.winA, segments);
-  patchPlayerPanel(rightPanel, match, pB, stakes?.winB, segments);
+  patchPlayerPanel(leftPanel, match, pA, stakes ? { win: stakes.winA, lose: stakes.loseA } : null, segments);
+  patchPlayerPanel(rightPanel, match, pB, stakes ? { win: stakes.winB, lose: stakes.loseB } : null, segments);
+  // ELO 数字变化平滑过渡
+  [leftPanel, rightPanel].forEach((panel, idx) => {
+    if (!panel) return;
+    const pl = idx === 0 ? pA : pB;
+    const eloEl = panel.querySelector(".live-elo-val");
+    const nextElo = integer(pl?.elo, 1000);
+    if (eloEl && eloEl.dataset.elo !== String(nextElo)) {
+      const prev = Number(eloEl.dataset.elo);
+      eloEl.dataset.elo = String(nextElo);
+      if (Number.isFinite(prev)) animateNumber(eloEl, prev, nextElo);
+      else eloEl.textContent = String(nextElo);
+    }
+  });
 
   const splitCount = Math.max(
     Array.isArray(pA.splits) ? pA.splits.length : 0,
@@ -756,8 +1078,11 @@ function patchMatchCard(card, match, serverNow, { expanded = false, curveBySteam
       const sB = resolveLivePlayerAffStats(pB, affBySteamId);
       const affSig = JSON.stringify([pA.name || "", sA, pB.name || "", sB]);
       if (affSlot.dataset.sig !== affSig) {
+        const hadPrev = Boolean(affSlot.dataset.sig);
+        const prevBump = hadPrev ? captureAffCounts(affSlot) : null;
         affSlot.dataset.sig = affSig;
         affSlot.innerHTML = renderLiveAffDrawer(pA, pB, affBySteamId);
+        if (prevBump) applyAffCountAnimations(affSlot, prevBump);
       }
     }
     const splitsSlot = drawer.querySelector(".live-splits-slot");

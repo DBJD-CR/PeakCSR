@@ -165,7 +165,8 @@ export function createLiveMatchStream({ onStateChange } = {}) {
         pushEv("down");
         prev.lastDownT = tRound;
       }
-      if (curPet >= 25 && prev.pet < 25 && tRound - prev.lastPetT >= 15000) {
+      // 额外体力条被石化占满 (100%) 的上升沿才算一次石化
+      if (curPet >= 100 && prev.pet < 100 && tRound - prev.lastPetT >= 15000) {
         pushEv("petrify");
         prev.lastPetT = tRound;
       }

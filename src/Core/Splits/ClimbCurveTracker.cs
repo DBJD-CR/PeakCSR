@@ -29,6 +29,8 @@ namespace PeakCSR
         // 两个相邻采样的最小间隔; 进度跳变超过 MinJumpPermille 时不受此限
         private const long MinIntervalMs = 2000L;
         private const int MinJumpPermille = 15;
+        // 孤立回退毛刺判定: 骤降超过该千分比后短时间内恢复则丢弃
+        private const int SpikeDropPermille = 100;
         // 单人原始采样上限 (2s 一个点约 2 小时)
         private const int MaxRawPoints = 3600;
         // 上传点数上限 (与云端 sanitizeCurveJson 的 400 保持余量)
@@ -149,17 +151,62 @@ namespace PeakCSR
             list.Add(new ClimbCurvePoint { T = peakMs, P = 1000 });
         }
 
+        // 剔除孤立回退毛刺: 骤降后短时间内恢复原高位视为脏采样
+        // 起点不是持续下降段才算骤降, 缓慢下坡/天底切换等真实回落原样保留
+        private const long SpikeRecoverMaxMs = 30000L;
+
+        private static List<ClimbCurvePoint> DropIsolatedDips(List<ClimbCurvePoint> src)
+        {
+            int n = src.Count;
+            if (n < 3) return src;
+            List<ClimbCurvePoint> outList = new List<ClimbCurvePoint>(n);
+            outList.Add(src[0]);
+            int i = 1;
+            while (i < n)
+            {
+                ClimbCurvePoint prev = outList[outList.Count - 1];
+                ClimbCurvePoint beforePrev = outList.Count >= 2 ? outList[outList.Count - 2] : prev;
+                ClimbCurvePoint cur = src[i];
+                int dip = prev.P - cur.P;
+                bool sudden = outList.Count < 2 || prev.P >= beforePrev.P - 1;
+                if (dip < SpikeDropPermille || !sudden)
+                {
+                    outList.Add(cur);
+                    i++;
+                    continue;
+                }
+                int j = i + 1;
+                while (j < n && src[j].P < prev.P - SpikeDropPermille && src[j].T - cur.T <= SpikeRecoverMaxMs)
+                {
+                    j++;
+                }
+                bool recovered = j < n
+                    && src[j].T - cur.T <= SpikeRecoverMaxMs
+                    && src[j].P >= prev.P - SpikeDropPermille;
+                if (recovered)
+                {
+                    i = j;
+                    continue;
+                }
+                outList.Add(cur);
+                i++;
+            }
+            return outList;
+        }
+
         // 导出为 [[t, p], ...]; 点数不足 2 不上传 (画不出曲线)
         private static long[][] Export(List<ClimbCurvePoint> list)
         {
-            int n = list.Count;
+            if (list == null) return null;
+            List<ClimbCurvePoint> cleaned = DropIsolatedDips(list);
+            int n = cleaned.Count;
             if (n < 2) return null;
             int take = n <= MaxUploadPoints ? n : MaxUploadPoints;
             long[][] result = new long[take][];
             for (int i = 0; i < take; i++)
             {
                 int idx = take == n ? i : (int)Math.Round(i * (double)(n - 1) / (take - 1));
-                ClimbCurvePoint pt = list[idx];
+                ClimbCurvePoint pt = cleaned[idx];
                 result[i] = new long[] { pt.T, pt.P };
             }
             return result;

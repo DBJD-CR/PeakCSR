@@ -127,10 +127,9 @@ namespace PeakCSR
                 return value;
             }
 
-            // 单调不减。容差只能削"回落", 不能削"上升"
-            const float Tolerance = 0.002f;
+            // 单调不减: 只接受上升, 任何回落都保持上一次上报值
+            // 天底切换的合法回落已在上方由 _allowOneRollback 放行
             if (value > _lastReported) _lastReported = value;
-            else if (value < _lastReported - Tolerance) _lastReported = value;
             return _lastReported;
         }
 

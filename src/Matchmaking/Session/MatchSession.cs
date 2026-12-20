@@ -813,29 +813,29 @@ namespace PeakCSR
             long elapsed = WallClockElapsedMs();
             if (elapsed <= 0L) return;
 
-            if (self != null && self.State != "finished"
-                && !(SelfProgress >= 0.999f && MyBestProgress < 0.999f))
+            // 用已做单调/天底校正的最佳进度采样, 避免瞬时快照回落 (如传送/重连归零)
+            // 在曲线里留下单点骤降毛刺; 已完赛一方的终点由 Seal*Finish 补写
+            if (self != null && self.State != "finished")
             {
-                Curves.RecordSelf(elapsed, SelfProgress);
+                Curves.RecordSelf(elapsed, MyBestProgress);
             }
-            if (opp != null && opp.State != "finished"
-                && !(OpponentProgress >= 0.999f && OppBestProgress < 0.999f))
+            if (opp != null && opp.State != "finished")
             {
-                Curves.RecordOpp(elapsed, OpponentProgress);
+                Curves.RecordOpp(elapsed, OppBestProgress);
             }
             if (SelfDeaths > _curveLastSelfDeaths)
             {
                 _curveLastSelfDeaths = SelfDeaths;
-                Curves.RecordSelfEvent("death", elapsed, SelfProgress);
+                Curves.RecordSelfEvent("death", elapsed, MyBestProgress);
             }
             if (OppDeaths > _curveLastOppDeaths)
             {
                 _curveLastOppDeaths = OppDeaths;
-                Curves.RecordOppEvent("death", elapsed, OpponentProgress);
+                Curves.RecordOppEvent("death", elapsed, OppBestProgress);
             }
             if (OpponentDown && !_curveLastOppDown)
             {
-                Curves.RecordOppEvent("down", elapsed, OpponentProgress);
+                Curves.RecordOppEvent("down", elapsed, OppBestProgress);
             }
             _curveLastOppDown = OpponentDown;
             AffStats.ObserveOpp(OpponentDown, OppDeaths);
