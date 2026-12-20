@@ -134,6 +134,7 @@ A mutually exclusive, orthogonal toggle that applies to every format and ascent:
   - `Ascent 6`: `1.50x`
   - `Ascent 7`: `1.60x`
   - `Ascent 8`: `1.75x`
+  - **Biome Sprint Ascent Mapping**: Under Biome Sprint, `Ascent 4` maps to `Ascent 3` (`1.18x`) and `Ascent 8` maps to `Ascent 7` (`1.60x`); other formats are unaffected.
 - **Minimum Win ELO Floor**:
   - Standard All-Peak / Hardcore Ascent: `8 × Ascent Multiplier` (rounded; e.g., `+8` on `Peak`, `+14` on `Ascent 8`; capped at `+12` for high-ELO players at `1650+`).
   - Biome Sprint: `2 × Ascent Multiplier` (floored; e.g., `+2` on `Peak`, `+3` on `Ascent 8`).

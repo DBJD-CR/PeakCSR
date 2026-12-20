@@ -384,11 +384,16 @@ export function tierColorFromElo(elo) {
 
 // 难度倍率 (shared/rating-rules.json)
 export const ASCENT_MULTIPLIERS = [1.0, 1.06, 1.12, 1.18, 1.2, 1.35, 1.5, 1.6, 1.75];
+// 单群系冲刺下的天阶倍率映射: 天阶 4 -> 天阶 3, 天阶 8 -> 天阶 7
+export const BIOME_SPRINT_ASCENT_REMAP = { 4: 3, 8: 7 };
 
-export function ascentMultiplier(ascent) {
+export function ascentMultiplier(ascent, format = -1) {
   const n = Number(ascent);
-  if (n < 0) return 0.75;
-  return ASCENT_MULTIPLIERS[n] ?? 1.0;
+  const effective = Number(format) === 2 && Object.prototype.hasOwnProperty.call(BIOME_SPRINT_ASCENT_REMAP, n)
+    ? BIOME_SPRINT_ASCENT_REMAP[n]
+    : n;
+  if (effective < 0) return 0.75;
+  return ASCENT_MULTIPLIERS[effective] ?? 1.0;
 }
 
 export const PURE_BODY_MULTIPLIER = 1.25;

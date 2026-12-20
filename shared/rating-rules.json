@@ -23,6 +23,8 @@
   "biomeSprintFactor": 0.22,
   "biomeSprintSummitRouteFactor": 1.8,
   "commentBiomeSprintSummitRouteFactor": "单群系路线 >= 4 (火山/雾沼) 的额外倍率",
+  "biomeSprintAscentRemap": { "4": 3, "8": 7 },
+  "commentBiomeSprintAscentRemap": "单群系冲刺下天阶倍率映射: 天阶 4 -> 天阶 3, 天阶 8 -> 天阶 7, 其他赛制不受影响",
   "placementMatches": 10,
   "kFactors": {
     "placement": 50,

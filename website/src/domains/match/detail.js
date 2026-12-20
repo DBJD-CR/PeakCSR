@@ -239,7 +239,7 @@ function renderInfoColumn(meta, detail) {
   const fmt = formatInfo(meta.format);
   const ps = playstyleInfo(meta.playstyle);
   const isPure = Number(meta.playstyle) === 1;
-  const mult = ascentMultiplier(meta.ascent);
+  const mult = ascentMultiplier(meta.ascent, meta.format);
   const totalMult = (isPure ? mult * PURE_BODY_MULTIPLIER : mult).toFixed(2);
   const gemText = Number(meta.seedType) >= 0 ? seedTypeStartName(meta.seedType) : "";
   const gemColor = Number(meta.seedType) >= 0 ? seedTypeHex(meta.seedType) : "";
@@ -247,7 +247,7 @@ function renderInfoColumn(meta, detail) {
   const seedVal = Number(meta.seed) > 0 ? String(integer(meta.seed)) : "";
   const routeCap = renderRouteCodeCapsule(meta, detail);
   const shareUrl = `${location.origin}${location.pathname}${buildHash("/matches", { match: meta.matchKey })}`;
-  const isNadir = Number(meta.ascent) >= 8;
+  const isNadir = Number(meta.format) !== 2 && Number(meta.ascent) >= 8;
 
   // 严格按主要程度视觉层级排列：
   // 1) 玩法 → 赛制 → 难度

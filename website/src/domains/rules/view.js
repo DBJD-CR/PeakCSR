@@ -56,6 +56,7 @@ export function rulesPage() {
         <ul class="rule-list">
           <li><strong>零和结算</strong>：胜者加分与败者扣分对称，K 值定级期 50、常规 40、高分（1650+）32。</li>
           <li><strong>天阶倍率</strong>：难度越高倍率越高，影响基础分权重。</li>
+          <li><strong>单群系冲刺天阶映射</strong>：天阶 4 按天阶 3 倍率（1.18x）、天阶 8 按天阶 7 倍率（1.60x）计算，其他赛制不受影响。</li>
           <li><strong>进度补偿</strong>：胜者领先幅度越大奖励越高；败者爬得越多扣得越少（高分 1650+ 取消完成度减免）。</li>
           <li><strong>获胜保底</strong>：胜者存在最低加分明细，不随赛制倍率缩放。</li>
           <li><strong>防刷分</strong>：分差超过 650 权重减半；30 分钟内同对手超过 3 局记 0 ELO；重复匹配同对手权重衰减。</li>

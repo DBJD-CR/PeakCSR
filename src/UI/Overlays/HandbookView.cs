@@ -395,6 +395,7 @@ namespace PeakCSR
                 CsrLoc.T("handbook.rules.mult.sprint_summit"),
                 EloEngine.GetModeMultiplier(PcsrRuleFormat.BiomeSprint, sprintAscent, EloEngine.SummitRouteMin)
                     .ToString("F2") + "x");
+            flow.Paragraph(CsrLoc.T("handbook.rules.mult.sprint_remap"));
             flow.Gap(12f);
 
             // 二、核心对局法则

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using Newtonsoft.Json;
 
@@ -104,6 +105,8 @@ namespace PeakCSR
         public PlaystyleMultipliersSection PlaystyleMultipliers;
         // 单群系顶峰收尾路线 (route >= 4, 火山/雾沼) 的额外倍率
         public double BiomeSprintSummitRouteFactor;
+        // 单群系冲刺下的天阶倍率映射 (如天阶 4 -> 3, 天阶 8 -> 7), 其他赛制不受影响
+        public Dictionary<int, int> BiomeSprintAscentRemap;
         public int PlacementMatches;
         [JsonProperty("kFactors")] public KFactors K;
         [JsonProperty("minWinDelta")] public WinFloor WinFloorSection;

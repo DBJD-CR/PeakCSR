@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace PeakCSR
 {
@@ -39,6 +40,17 @@ namespace PeakCSR
             return table[clamped];
         }
 
+        // 单群系冲刺下的天阶倍率映射: 天阶 4 -> 天阶 3, 天阶 8 -> 天阶 7; 其他赛制不受影响
+        public static int ResolveAscentForFormat(PcsrRuleFormat format, int ascent)
+        {
+            if (format != PcsrRuleFormat.BiomeSprint) return ascent;
+            Dictionary<int, int> remap = R.BiomeSprintAscentRemap;
+            if (remap == null) return ascent;
+            int mapped;
+            if (remap.TryGetValue(ascent, out mapped)) return mapped;
+            return ascent;
+        }
+
         // 单群系"顶峰收尾"路线的最小路线号
         public const int SummitRouteMin = 4;
 
@@ -52,7 +64,8 @@ namespace PeakCSR
         }
 
         // 计算模式与天阶难度 ELO 倍率：菜鸟新人(A-1)为 0.75x，全山顶峰(A0)为基准 1.00x，
-        // 天阶 1~8 递增，单群系冲刺乘 0.22x，其中顶峰收尾路线 (route >= 4) 再乘 1.80x；
+        // 天阶 1~8 递增，单群系冲刺乘 0.22x（天阶 4 按天阶 3、天阶 8 按天阶 7 计难度倍率），
+        // 其中顶峰收尾路线 (route >= 4) 再乘 1.80x；
         // 玩法维度在全部倍率之后统一乘 (纯体术 1.25x)，与 Worker 保持同口径
         //
         // route 省略时按全山 (0) 处理: 非单群系赛制不受 route 影响
@@ -68,7 +81,7 @@ namespace PeakCSR
 
         public static double GetModeMultiplier(PcsrRuleFormat format, int ascent, int route, PcsrPlaystyle playstyle)
         {
-            double ascentMult = GetAscentMultiplier(ascent);
+            double ascentMult = GetAscentMultiplier(ResolveAscentForFormat(format, ascent));
             double mult = ascentMult;
             if (format == PcsrRuleFormat.BiomeSprint)
             {
@@ -88,7 +101,7 @@ namespace PeakCSR
         // 1650+ 高端分段先把保底钳制到 12, 避免顶端出现刷分情况
         public static int GetMinWinDelta(PcsrRuleFormat format, int ascent, int currentElo)
         {
-            double ascentMult = GetAscentMultiplier(ascent);
+            double ascentMult = GetAscentMultiplier(ResolveAscentForFormat(format, ascent));
             int baseMin = format == PcsrRuleFormat.BiomeSprint ? R.WinFloorSection.BiomeSprint : R.WinFloorSection.FullPeak;
             double scaled = baseMin * ascentMult;
             int result = format == PcsrRuleFormat.BiomeSprint

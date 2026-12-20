@@ -12,6 +12,17 @@ export function getAscentMultiplier(ascent) {
 // 单群系顶峰收尾路线
 export const SUMMIT_ROUTE_MIN = 4;
 
+// 单群系冲刺下的天阶倍率映射: 天阶 4 -> 天阶 3, 天阶 8 -> 天阶 7; 其他赛制不受影响
+function resolveAscentForFormat(format, ascent) {
+  const a = Math.max(-1, Math.min(8, ascent | 0));
+  if (format === 2) {
+    const remap = rules.biomeSprintAscentRemap || {};
+    const mapped = remap[String(a)];
+    if (mapped !== undefined && mapped !== null && Number.isFinite(Number(mapped))) return Number(mapped);
+  }
+  return a;
+}
+
 // 玩法维度倍率: 纯体术 1.25x 只乘基础分权重, 与客户端 GetPlaystyleMultiplier 一致
 export function getPlaystyleMultiplier(playstyle) {
   const table = rules.playstyleMultipliers || {};
@@ -23,7 +34,7 @@ export function getPlaystyleMultiplier(playstyle) {
 // route 省略 (=0) 表示全山, 不参与顶峰收尾加成
 // playstyle 省略 (=0) 表示标准玩法
 export function getModeMultiplier(format, ascent, route, playstyle = 0) {
-  const ascentMult = getAscentMultiplier(ascent);
+  const ascentMult = getAscentMultiplier(resolveAscentForFormat(format, ascent));
   let mult = ascentMult;
   if (format === 2) {
     let factor = rules.biomeSprintFactor;
@@ -51,7 +62,7 @@ export function scaleMinLoseDelta(minLoseDelta, antiBoostWeight) {
 
 // 与客户端 EloEngine.GetMinWinDelta 严格一致: 保底是绝对下限, 不参与赛制倍率
 export function getMinWinDelta(format, ascent, currentElo) {
-  const ascentMult = getAscentMultiplier(ascent);
+  const ascentMult = getAscentMultiplier(resolveAscentForFormat(format, ascent));
   const baseMin = format === 2 ? rules.minWinDelta.biomeSprint : rules.minWinDelta.fullPeak;
   const scaled = baseMin * ascentMult;
   let result = format === 2 ? Math.floor(scaled) : Math.round(scaled);
