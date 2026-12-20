@@ -178,7 +178,7 @@ DROP TABLE IF EXISTS admin_audit;
 | `/api/profile` | `steamId` | 玩家档案，含 `rank` 与 `tier` |
 | `/api/history` | `steamId`、`limit`(1~500, 默认100) | 个人战绩 |
 | `/api/pbs` | `steamId` | 个人最佳成绩 |
-| `/api/matches/recent` | `limit`(1~50, 默认20) | 全服公开战报流（已过滤作废局） |
+| `/api/matches/recent` | `limit`(档位 5/20/40/100, 默认20) | 全服公开战报流（已过滤作废局） |
 | `/api/stats` | 无 | 全服概览：玩家数 / 总局数 / 近24h对局 / 平均ELO |
 | `/api/search` | `q`(2~32 字符) | 按昵称或 Steam 名模糊搜索玩家 |
 | `/api/presence/summary` | 无 | 全服实时在线聚合人数 |

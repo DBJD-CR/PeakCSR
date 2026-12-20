@@ -11,11 +11,11 @@ export function searchPanel(initialQuery = "") {
         <div class="search-field">
           <label class="sr-only" for="player-query">搜索 PCSR 昵称或 Steam 名</label>
           ${icon("search")}
-          <input id="player-query" name="q" type="search" minlength="2" maxlength="32" value="${esc(initialQuery)}" placeholder="输入 PCSR 昵称或 Steam 名，至少 2 个字符…" autocomplete="off" spellcheck="false" aria-describedby="search-hint" required>
+          <input id="player-query" name="q" type="search" minlength="1" maxlength="32" value="${esc(initialQuery)}" placeholder="输入 PCSR 昵称或 Steam 名…" autocomplete="off" spellcheck="false" aria-describedby="search-hint" required>
         </div>
         <button class="button button-primary" type="submit">搜索玩家 ${icon("arrow")}</button>
       </form>
-      <p class="form-hint" id="search-hint">支持 PCSR 昵称与 Steam 名模糊搜索，按 Enter 直接查找。</p>
+      <p class="form-hint" id="search-hint">支持 PCSR 昵称与 Steam 名模糊搜索，单字名字也可直接查找，按 Enter 搜索。</p>
       <p class="field-error" id="search-error" role="alert" hidden></p>
     </div>
   </section>`;

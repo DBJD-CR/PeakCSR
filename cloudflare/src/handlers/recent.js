@@ -5,11 +5,20 @@
 import { jsonResp, parseMaybeInt } from "../lib/http.js";
 import { parseSegmentWeights, deriveBiomeCodeFromSplits } from "../lib/splits.js";
 
-const MAX_LIMIT = 50;
+// limit 只认固定档位: 防止任意 limit 值把边缘缓存键撑爆
+const LIMIT_TIERS = [5, 20, 40, 100];
 const DEFAULT_LIMIT = 20;
 
+function normalizeLimit(raw) {
+  const n = parseMaybeInt(raw, DEFAULT_LIMIT);
+  for (let i = 0; i < LIMIT_TIERS.length; i++) {
+    if (n <= LIMIT_TIERS[i]) return LIMIT_TIERS[i];
+  }
+  return LIMIT_TIERS[LIMIT_TIERS.length - 1];
+}
+
 export async function handleRecentMatches(url, env) {
-  const limit = Math.min(MAX_LIMIT, Math.max(1, parseMaybeInt(url.searchParams.get("limit"), DEFAULT_LIMIT)));
+  const limit = normalizeLimit(url.searchParams.get("limit"));
 
   // LEFT JOIN 双方档案取昵称/Steam 名, 与 history.js 同款
   // 只过滤 is_void: 作废局不该出现在公开战报流

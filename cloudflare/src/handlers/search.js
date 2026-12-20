@@ -5,7 +5,8 @@ import { derivePreferencesBatch } from "../domain/preferences.js";
 import { PLAYER_COLUMNS } from "../db/players.js";
 
 const MAX_RESULTS = 20;
-const MIN_QUERY_LEN = 2;
+// 允许单字检索: 单字 Steam 名的玩家也必须能被搜到
+const MIN_QUERY_LEN = 1;
 const MAX_QUERY_LEN = 32;
 
 export async function handleSearch(url, env) {

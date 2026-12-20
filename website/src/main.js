@@ -531,7 +531,7 @@ async function renderMatches(params = new URLSearchParams()) {
         refreshBtn.disabled = true;
         refreshBtn.textContent = "刷新中…";
         try {
-          const fresh = await api("/matches/recent?limit=40", { force: true, signal: pageController?.signal });
+          const fresh = await api("/matches/recent?limit=100", { force: true, signal: pageController?.signal });
           if (isStale(version)) return;
           const nextMatches = Array.isArray(fresh.matches) ? fresh.matches : [];
           matchesState.cache = nextMatches;
@@ -550,7 +550,7 @@ async function renderMatches(params = new URLSearchParams()) {
   };
 
   try {
-    const data = await api("/matches/recent?limit=40", { signal });
+    const data = await api("/matches/recent?limit=100", { signal });
     if (isStale(version)) return;
     const matches = Array.isArray(data.matches) ? data.matches : [];
     matchesState.cache = matches;
@@ -565,7 +565,7 @@ function renderPlayers(params = new URLSearchParams()) {
   const initialQuery = String(params.get("q") || "").trim();
   const { version } = beginPage("players", "寻找玩家");
   app.innerHTML = `<div class="page-masthead enter"><div><div class="eyebrow">CLIMBER DIRECTORY</div><h1>玩家名录</h1><p>找到你的战友或下一个对手，看看他们一路如何走来。</p></div></div>
-    ${searchPanel(initialQuery)}<div class="search-results" id="search-results" aria-live="polite">${emptyState("输入名字，开始寻找", "至少输入 2 个字符，即可搜索云端玩家名录——PCSR 昵称与 Steam 名都行。", '<a class="button button-secondary" href="#/leaderboard">浏览冲线榜</a>')}</div>`;
+    ${searchPanel(initialQuery)}<div class="search-results" id="search-results" aria-live="polite">${emptyState("输入名字，开始寻找", "输入 PCSR 昵称或 Steam 名即可搜索云端玩家名录。", '<a class="button button-secondary" href="#/leaderboard">浏览冲线榜</a>')}</div>`;
   footStats.textContent = "玩家档案来自 PCSR 天梯云端";
   setRefreshed();
   const form = document.getElementById("player-search");
@@ -576,8 +576,8 @@ function renderPlayers(params = new URLSearchParams()) {
 
   async function runSearch(query, { syncUrl = true } = {}) {
     errorMessage.hidden = true;
-    if (query.length < 2) {
-      errorMessage.textContent = "请至少输入 2 个字符再搜索。";
+    if (!query) {
+      errorMessage.textContent = "请输入要搜索的名字或 Steam 名。";
       errorMessage.hidden = false;
       input.setAttribute("aria-invalid", "true");
       input.focus();
@@ -617,7 +617,7 @@ function renderPlayers(params = new URLSearchParams()) {
     runSearch(input.value.trim(), { syncUrl: true });
   });
 
-  if (initialQuery.length >= 2) {
+  if (initialQuery) {
     runSearch(initialQuery, { syncUrl: false });
   }
 }
@@ -905,10 +905,15 @@ async function renderPresence() {
     liveStream = createLiveMatchStream({
       onStateChange(next) {
         liveState = next;
-        // 首次有活跃对局时默认展开焦点首局并预拉服务端曲线历史, 方便观众直达攀登曲线
-        const activeFirst = Array.isArray(next.matches) ? next.matches.find((m) => m && m.id) : null;
-        if (activeFirst && !expandedLiveIds.size && !userToggledLiveIds.has(activeFirst.id)) {
-          expandedLiveIds.add(activeFirst.id);
+        // 默认展开所有对局卡片; 用户手动折叠过的保持其选择
+        const currentIds = new Set();
+        for (const m of Array.isArray(next.matches) ? next.matches : []) {
+          if (!m || !m.id) continue;
+          currentIds.add(m.id);
+          if (!userToggledLiveIds.has(m.id)) expandedLiveIds.add(m.id);
+        }
+        for (const id of Array.from(expandedLiveIds)) {
+          if (!currentIds.has(id)) expandedLiveIds.delete(id);
         }
         for (const id of expandedLiveIds) {
           if (liveStream) liveStream.ensureCurve(id);
