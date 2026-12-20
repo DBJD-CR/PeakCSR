@@ -1,15 +1,26 @@
 using System;
 using HarmonyLib;
 using RankedPeak.Live;
+using RankedPeak.Services;
 
 namespace PeakCSR
 {
     // 路线 A: 让 PCSR 房的观战真的能看到人
     //
     // 三处补丁分工, A2 与 A3 判据互斥, 不会同时作用于同一台机器:
-    //   A1 SampleLocal    -> 参赛者始终上报位置/动画 (观战端才有东西可画)
+    //   A1 SampleLocal    -> 参赛者在房内有观战者时上报位置/动画 (观战端才有东西可画)
     //   A2 GhostsVisible  -> 观战者本地把开关抬成可见 (否则幽灵收集直接 Clear)
     //   A3 MaxVisible     -> 参赛者本地渲染上限压成 0 (看到对手幽灵就是透视)
+
+    // 观测服务端下发的 hasSpectators 字段 (自建后端会在房间 JSON 中携带)
+    [HarmonyPatch(typeof(RaceService), "ApplyState")]
+    public static class PcsrHasSpectatorObservePatch
+    {
+        public static void Postfix(string json)
+        {
+            try { PcsrLiveRaceGate.ObserveRaceJson(json); } catch { }
+        }
+    }
 
     // A1: 位置/朝向/姿态/动画/手持偏移 由 withGhostFields 控制
     [HarmonyPatch(typeof(LiveFrame), "SampleLocal")]
@@ -25,6 +36,13 @@ namespace PeakCSR
 
                 // 观战者/跑完转观战的人不能上报自己的位置
                 if (PcsrLiveRaceGate.IsWatchingOthers())
+                {
+                    withGhostFields = false;
+                    return;
+                }
+
+                // 房间里没人观战: 参赛视角本来就禁渲染对手幽灵, 不必上传位置/姿态/动画
+                if (!PcsrLiveRaceGate.HasActiveSpectators)
                 {
                     withGhostFields = false;
                     return;

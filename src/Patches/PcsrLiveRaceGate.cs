@@ -98,6 +98,33 @@ namespace PeakCSR
         // Steam 未初始化时会返回空串, 那时继续重试
         private static string _cachedSteamId = "";
 
+        // 房间当前是否存在观战者 (由服务端 hasSpectators 字段提供)
+        // 默认 true: 兼容尚未下发该字段的旧后端, 保持原行为
+        private static bool _hasActiveSpectators = true;
+
+        public static bool HasActiveSpectators
+        {
+            get { return _hasActiveSpectators; }
+        }
+
+        public static void ObserveRaceJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return;
+            int idx = json.IndexOf("\"hasSpectators\"", System.StringComparison.Ordinal);
+            if (idx < 0)
+            {
+                // 旧后端不带该字段: 退回原行为, 始终上报幽灵字段
+                _hasActiveSpectators = true;
+                return;
+            }
+            int colon = json.IndexOf(':', idx + 1);
+            if (colon < 0) return;
+            int p = colon + 1;
+            while (p < json.Length && char.IsWhiteSpace(json[p])) p++;
+            _hasActiveSpectators = p + 4 <= json.Length
+                && string.CompareOrdinal(json, p, "true", 0, 4) == 0;
+        }
+
         // 该参与者是不是我自己 (观战补丁与 HUD 裁剪共用)
         public static bool IsSelf(RaceParticipant p)
         {
