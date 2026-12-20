@@ -1,10 +1,15 @@
-# PeakCSR 实时对局 SSE 服务（Go · VPS 本机部署）
+# PeakCSR 实时对局 SSE + RANKED 兼容匹配服务（Go · VPS 本机部署）
 
-`pcsr-live` 是运行在 VPS 本机的超轻量 Go 单二进制内存聚合服务，专门承接 **游戏客户端赛中实时状态推送** 与 **网页端 0 延迟 SSE 直播流**。
+`pcsr-live` 是运行在 VPS 本机的超轻量 Go 单二进制内存聚合服务，同时承接：
 
+1. **游戏客户端赛中实时状态推送 + 网页端 0 延迟 SSE 直播流**（`/api/live/*`）；
+2. **RANKED 兼容的匹配/房间/实时 WebSocket 服务**（`/ranked/*`，经 Caddy `/rp/*` 对外暴露）。
+
+- **彻底摆脱 RANKED 上游依赖**：客户端的 [`RankedRelayPatch`](../src/Patches/Network/RankedRelayPatch.cs) 把 `followme-peak.ddns.net` 的 HTTPS/WSS 改道到 `/rp/*`，本服务直接提供房间状态机、`/ranked/races/{code}/live` WS 与 `LiveFrame` 扇出；即使原 RANKED 后端 502 也不影响匹配与开赛。
 - **赛中遥测与 SSE 绕过 Workers**：赛中进度、体力条、物品栏、分段打卡与 SSE 直播流全在 VPS 内存聚合并扇出；仅当玩家档案未命中或 8 分钟缓存过期时，异步向上游 `PCSR_PROFILE_API_BASE` 请求一次 `/api/profile`（同一 `steamId` 过期后回流会再次触发刷新）。
 - **不暴露房间邀请码**：客户端上报的 `roomCode` 在服务端立刻转为单向 SHA-256 匿名 ID（`m_xxxxxxxxxxxx`），绝不泄露给前端。
 - **严守盲打红线**：协议不含 `seed`、`levelIndex` 或未到达的后续群系路线。
+- **实时帧带宽裁剪**：非观战者收不到 `Position/Anim/Look/Pose` 字段，单场直播带宽约降 60~80%，不影响进度/体力/状态/物品/分段等 PCSR 判定数据。
 
 ---
 
@@ -77,6 +82,23 @@ handle /api/live/* {
         header_up X-Forwarded-For {remote_host}
     }
 }
+
+# RANKED 兼容匹配 + 实时 WebSocket（客户端 RankedRelayPatch 映射到 /rp/*）
+# 不剥离前缀：Go 服务同时接受 /rp/ranked/... 与 /ranked/...
+# WebSocket 需要长连接与不缓冲，关闭上游压缩并放宽超时
+handle /rp/* {
+    reverse_proxy 127.0.0.1:8788 {
+        flush_interval -1
+        header_up -CF-Connecting-IP
+        header_up -X-Real-IP
+        header_up X-Forwarded-For {remote_host}
+        transport http {
+            read_timeout 0
+            write_timeout 0
+            compression off
+        }
+    }
+}
 ```
 
 重载 Caddy：
@@ -99,3 +121,4 @@ sudo systemctl reload caddy
 | `PCSR_TRUST_PROXY` | `true` | 信任本机 Caddy 的 `X-Forwarded-For` |
 | `PCSR_MAX_CONNS` | `400` | 全局最大并发 SSE 连接数 |
 | `PCSR_MAX_CONNS_PER_IP` | `5` | 单 IP 最大并发 SSE 连接数 |
+| `PCSR_RANKED_REQUIRE_KEY` | `true` | 是否校验 RANKED 客户端自带的 `X-API-Key` |

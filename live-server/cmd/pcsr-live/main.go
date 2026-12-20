@@ -38,6 +38,16 @@ func main() {
 	profiles := live.NewProfileCache(profileAPI, 8*time.Minute, hub.OnProfileUpdated)
 	hub.SetProfileCache(profiles)
 
+	// RANKED 兼容匹配/实时服务: 接管原 followme-peak 后端的房间与 WS 通道
+	rankedHub := live.NewRankedHub()
+	// 大厅列表用档案缓存里的 PCSR 昵称做展示名 (没有档案时回退 Steam 名)
+	rankedHub.SetProfileCache(profiles)
+	rankedHandler := live.NewRankedHandler(rankedHub, live.RankedConfig{
+		TrustProxy: trustProxy,
+		RequireKey: envBool("PCSR_RANKED_REQUIRE_KEY", true),
+		Logger:     logger,
+	})
+
 	mux := http.NewServeMux()
 	handler := live.NewHandler(hub, live.ServerConfig{
 		SharedSalt:        sharedSalt,
@@ -50,13 +60,26 @@ func main() {
 		Logger:            logger,
 	})
 	handler.RegisterRoutes(mux)
+	rankedHandler.RegisterRoutes(mux)
+
+	// 兼容 Caddy 未剥离前缀的场景: /rp/ranked/... 直接落到 /ranked/...
+	// 不用 http.StripPrefix: 它会包装 ResponseWriter 导致 WebSocket Hijack 失败
+	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/rp/") {
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = strings.TrimPrefix(r.URL.Path, "/rp")
+			mux.ServeHTTP(w, r2)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           root,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		// SSE 是长连接，不能设全局 WriteTimeout 否则会被强制断开
+		// SSE/WebSocket 是长连接，不能设全局 WriteTimeout 否则会被强制断开
 		WriteTimeout: 0,
 		IdleTimeout:  120 * time.Second,
 	}
@@ -66,7 +89,7 @@ func main() {
 
 	serveErrCh := make(chan error, 1)
 	go func() {
-		logger.Info("PeakCSR 实时对局 SSE 服务启动",
+		logger.Info("PeakCSR 实时对局与 RANKED 兼容服务启动",
 			"addr", addr,
 			"profile_api", profileAPI,
 			"require_sig", requireSig,
@@ -83,8 +106,9 @@ func main() {
 	<-ctx.Done()
 	logger.Info("收到退出信号，正在优雅关闭实时服务...")
 
-	// 先断开所有 SSE 订阅者，避免 srv.Shutdown 被长连接拖住
+	// 先断开所有 SSE/WS 长连接，避免 srv.Shutdown 被拖住
 	hub.Close()
+	rankedHub.Close()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
