@@ -13,14 +13,15 @@ import (
 
 // CachedProfile 是从云端天梯 /api/profile 拉取并缓存的玩家公开信息。
 type CachedProfile struct {
-	SteamID  string
-	Name     string
-	Country  string
-	Elo      int
-	Tier     *TierView
-	Streak   int
-	LoadedAt time.Time
-	Failed   bool
+	SteamID    string
+	Name       string
+	Country    string
+	Elo        int
+	Tier       *TierView
+	Streak     int
+	TotalGames int
+	LoadedAt   time.Time
+	Failed     bool
 }
 
 type profileApiResp struct {
@@ -31,6 +32,9 @@ type profileApiResp struct {
 		Nickname   string    `json:"nickname"`
 		Elo        int       `json:"elo"`
 		Streak     int       `json:"streak"`
+		Wins       int       `json:"wins"`
+		Losses     int       `json:"losses"`
+		Draws      int       `json:"draws"`
 		Country    string    `json:"country"`
 		Tier       *TierView `json:"tier"`
 	} `json:"profile"`
@@ -160,13 +164,14 @@ func (c *ProfileCache) fetchAsync(steamID string) {
 	}
 
 	prof := &CachedProfile{
-		SteamID:  steamID,
-		Name:     sanitizeDisplayName(name),
-		Country:  country,
-		Elo:      decoded.Profile.Elo,
-		Tier:     tier,
-		Streak:   decoded.Profile.Streak,
-		LoadedAt: time.Now(),
+		SteamID:    steamID,
+		Name:       sanitizeDisplayName(name),
+		Country:    country,
+		Elo:        decoded.Profile.Elo,
+		Tier:       tier,
+		Streak:     decoded.Profile.Streak,
+		TotalGames: decoded.Profile.Wins + decoded.Profile.Losses + decoded.Profile.Draws,
+		LoadedAt:   time.Now(),
 	}
 
 	c.mu.Lock()

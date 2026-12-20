@@ -44,6 +44,13 @@ namespace PeakCSR
         private string _ackedFinishedRoomCode = "";
         private int _lastReportedProgressBucket = -1;
 
+        // 遥测采样缓存: CaptureTelemetry 涉及反射读背包/体征, 不能每帧跑
+        private LiveTelemetrySnapshot _snapCache;
+        private float _snapCacheAt = -999f;
+        private MatchSession _snapCacheSession;
+        private string _snapCachePhase = "";
+        private const float TelemetrySampleSeconds = 0.2f;
+
         // 本地曲线事件边沿追踪: 避免持续石化/倒地期间重复触发事件刷满 32 条上限
         private MatchSession _lastEventSession;
         private bool _lastSelfDown;
@@ -170,7 +177,18 @@ namespace PeakCSR
                 SampleSelfAfflictionStats(s);
             }
 
-            LiveTelemetrySnapshot snap = CaptureTelemetry(s, mySteamId, phase);
+            // 遥测采集限频到 0.2s: 2.5s 推送节奏下完全够用, 彻底消除每帧反射读背包/体征的开销
+            bool snapFresh = ReferenceEquals(s, _snapCacheSession)
+                && string.Equals(phase, _snapCachePhase, StringComparison.Ordinal)
+                && now - _snapCacheAt < TelemetrySampleSeconds;
+            if (!snapFresh)
+            {
+                _snapCache = CaptureTelemetry(s, mySteamId, phase);
+                _snapCacheAt = now;
+                _snapCacheSession = s;
+                _snapCachePhase = phase;
+            }
+            LiveTelemetrySnapshot snap = _snapCache;
             if (phase == "running" || phase == "finishing")
             {
                 if (!ReferenceEquals(s, _lastEventSession))
@@ -192,7 +210,8 @@ namespace PeakCSR
                 {
                     JObject stObj = snap.StaminaJson["st"] as JObject;
                     int petPct = stObj != null && stObj["pet"] != null ? stObj["pet"].Value<int>() : 0;
-                    if (elapsedMs > 0L && petPct >= 25 && _lastSelfPetPct < 25)
+                    // 额外体力条被石化占满 (100%) 才算触发一次石化
+                    if (elapsedMs > 0L && petPct >= 100 && _lastSelfPetPct < 100)
                     {
                         s.Curves.RecordSelfEvent("petrify", elapsedMs, snap.Progress);
                     }
@@ -424,6 +443,7 @@ namespace PeakCSR
                 ["phase"] = phase,
                 ["format"] = (int)s.Format,
                 ["ascent"] = s.Ascent,
+                ["route"] = s.Route,
                 ["playstyle"] = (int)s.Playstyle,
                 ["rated"] = s.IsRatedMatch,
                 ["progress"] = Math.Round(Mathf.Clamp01(snap.Progress), 3),
@@ -435,6 +455,7 @@ namespace PeakCSR
                 ["ts"] = ts,
                 ["sig"] = SignPush(roomCode, steamId, phase, ts)
             };
+            if (_profile != null) root["games"] = _profile.TotalGames;
 
             if (startedAtMs > 0) root["startedAtMs"] = startedAtMs;
             if (!string.IsNullOrEmpty(snap.CurrentBiome)) root["biome"] = snap.CurrentBiome;
@@ -782,6 +803,29 @@ namespace PeakCSR
                 return null;
             }
 
+            // 反射查找结果缓存: 槽位/物品类型在运行期高度稳定, 沿继承链反复扫描是纯浪费
+            private static readonly Dictionary<Type, Dictionary<string, MemberInfo>> _memberCache =
+                new Dictionary<Type, Dictionary<string, MemberInfo>>();
+            private static readonly Dictionary<Type, MethodInfo> _isEmptyCache =
+                new Dictionary<Type, MethodInfo>();
+
+            private static MemberInfo FindMemberCached(Type type, string name, BindingFlags flags = InstFlags)
+            {
+                if (type == null) return null;
+                Dictionary<string, MemberInfo> map;
+                if (!_memberCache.TryGetValue(type, out map))
+                {
+                    map = new Dictionary<string, MemberInfo>(StringComparer.Ordinal);
+                    _memberCache[type] = map;
+                }
+                string key = (flags == StaticFlags ? "s:" : "i:") + name;
+                MemberInfo cached;
+                if (map.TryGetValue(key, out cached)) return cached;
+                MemberInfo found = FindMember(type, name, flags);
+                map[key] = found;
+                return found;
+            }
+
             private static object ReadMember(object target, MemberInfo member)
             {
                 if (member == null) return null;
@@ -795,7 +839,7 @@ namespace PeakCSR
             private static object ReadMemberByName(object target, string name)
             {
                 if (IsUnityNull(target)) return null;
-                MemberInfo m = FindMember(target.GetType(), name);
+                MemberInfo m = FindMemberCached(target.GetType(), name);
                 return ReadMember(target, m);
             }
 
@@ -805,15 +849,25 @@ namespace PeakCSR
                 if (slotObj == null) return false;
                 try
                 {
-                    for (Type t = slotObj.GetType(); t != null; t = t.BaseType)
+                    Type t0 = slotObj.GetType();
+                    MethodInfo mi;
+                    if (!_isEmptyCache.TryGetValue(t0, out mi))
                     {
-                        MethodInfo mi = t.GetMethod("IsEmpty", InstFlags, null, Type.EmptyTypes, null);
-                        if (mi != null && mi.ReturnType == typeof(bool))
+                        mi = null;
+                        for (Type t = t0; t != null; t = t.BaseType)
                         {
-                            isEmpty = Convert.ToBoolean(mi.Invoke(slotObj, null));
-                            return true;
+                            MethodInfo cand = t.GetMethod("IsEmpty", InstFlags, null, Type.EmptyTypes, null);
+                            if (cand != null && cand.ReturnType == typeof(bool))
+                            {
+                                mi = cand;
+                                break;
+                            }
                         }
+                        _isEmptyCache[t0] = mi;
                     }
+                    if (mi == null) return false;
+                    isEmpty = Convert.ToBoolean(mi.Invoke(slotObj, null));
+                    return true;
                 }
                 catch
                 {
@@ -1249,9 +1303,9 @@ namespace PeakCSR
                     object opt = ReadMember(c.refs.items, _mSelectedSlot);
                     if (opt == null) return -1;
                     Type ot = opt.GetType();
-                    MemberInfo isSomeMem = FindMember(ot, "IsSome");
+                    MemberInfo isSomeMem = FindMemberCached(ot, "IsSome");
                     if (isSomeMem != null && !Convert.ToBoolean(ReadMember(opt, isSomeMem))) return -1;
-                    MemberInfo valMem = FindMember(ot, "Value");
+                    MemberInfo valMem = FindMemberCached(ot, "Value");
                     if (valMem != null) return Convert.ToInt32(ReadMember(opt, valMem));
                 }
                 catch
@@ -1363,7 +1417,7 @@ namespace PeakCSR
                         if (kv.Value == null) continue;
                         Type vt = kv.Value.GetType();
                         if (vt.Name.IndexOf("Backpack", StringComparison.OrdinalIgnoreCase) >= 0
-                            || FindMember(vt, "itemSlots") != null)
+                            || FindMemberCached(vt, "itemSlots") != null)
                         {
                             return kv.Value;
                         }

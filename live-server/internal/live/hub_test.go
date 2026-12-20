@@ -275,7 +275,7 @@ func TestLiveClimbCurveEndpointAndDecimation(t *testing.T) {
 			Deaths:          map[int]int{2: 1}[i],
 			Stamina: &StaminaPayload{
 				Main: 60,
-				Aff:  map[string]int{"pet": map[int]int{1: 40}[i]},
+				Aff:  map[string]int{"pet": map[int]int{1: 100}[i]},
 			},
 			OppHint: &OpponentHint{
 				SteamID:  sidB,
@@ -351,7 +351,7 @@ func TestLiveClimbCurveEndpointAndDecimation(t *testing.T) {
 		t.Fatalf("expected affStats on player snapshot")
 	}
 	affA := snap.Matches[0].Players[0].AffStats
-	if affA.Downs != 1 || affA.Deaths != 1 || affA.Aff["pet"] != 40 {
+	if affA.Downs != 1 || affA.Deaths != 1 || affA.Aff["pet"] != 100 {
 		t.Fatalf("unexpected fallback affStats: %+v", affA)
 	}
 	if _, hasWt := affA.Aff["wt"]; hasWt {

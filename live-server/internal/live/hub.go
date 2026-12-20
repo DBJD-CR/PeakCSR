@@ -24,7 +24,7 @@ func DefaultHubConfig() HubConfig {
 		MatchIDSalt:    DefaultSharedSalt,
 		ActiveTTL:      60 * time.Second,
 		PlayerOnline:   25 * time.Second,
-		FinishedLinger: 2 * time.Minute,
+		FinishedLinger: 60 * time.Second,
 		SpectatorTTL:   45 * time.Second,
 		CoalesceWindow: 250 * time.Millisecond,
 		MaxConns:       400,
@@ -89,6 +89,8 @@ type playerSlot struct {
 	// 本局累计异常状态与昏迷/死亡计数 (新客户端直传优先, 旧客户端由 stamina.st 正增量自动累加兜底)
 	affStats        *AffStatsPayload
 	lastAffSnapshot map[string]int
+	// 客户端上报的累计对局场次 (判断定级期 / 高分 K 值)
+	totalGames *int
 }
 
 type liveMatch struct {
@@ -97,8 +99,10 @@ type liveMatch struct {
 	state       string
 	format      int
 	ascent      int
+	route       int
 	playstyle   int
 	rated       bool
+	antiBoost   float64
 	startedAt   int64
 	endedAt     int64
 	endReason   string
@@ -120,6 +124,7 @@ type Hub struct {
 	mu           sync.RWMutex
 	matches      map[string]*liveMatch // key: roomCode
 	roomByID     map[string]string     // matchID -> roomCode
+	encounters   map[string][]int64    // "sidA|sidB" -> 近 30 分钟交手时间戳(ms)
 	dirtyUpsert  map[string]struct{}   // matchID
 	dirtyRemove  map[string]struct{}   // matchID
 	subs         map[uint64]*Subscriber
@@ -166,6 +171,7 @@ func NewHub(cfg HubConfig, profiles *ProfileCache) *Hub {
 		nowFn:        time.Now,
 		matches:      make(map[string]*liveMatch, 32),
 		roomByID:     make(map[string]string, 32),
+		encounters:   make(map[string][]int64, 64),
 		dirtyUpsert:  make(map[string]struct{}, 16),
 		dirtyRemove:  make(map[string]struct{}, 8),
 		subs:         make(map[uint64]*Subscriber, 64),
@@ -387,8 +393,10 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 			state:      p.Phase,
 			format:     p.Format,
 			ascent:     p.Ascent,
+			route:      p.Route,
 			playstyle:  p.Playstyle,
 			rated:      rated,
+			antiBoost:  1.0,
 			createdAt:  now,
 			updatedAt:  now,
 			players:    make(map[string]*playerSlot, 2),
@@ -408,6 +416,7 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 	// 同步房间元数据（不覆盖已落定的结束态）
 	m.format = p.Format
 	m.ascent = p.Ascent
+	m.route = p.Route
 	m.playstyle = p.Playstyle
 	if p.Rated != nil {
 		m.rated = *p.Rated
@@ -429,6 +438,10 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 	}
 	if p.Elo > 0 {
 		self.fallbackElo = p.Elo
+	}
+	if p.Games != nil {
+		g := *p.Games
+		self.totalGames = &g
 	}
 	self.progress = p.Progress
 	if p.Biome != "" {
@@ -547,6 +560,9 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 
 	// 只有识别到 2 名参赛者（完整 1v1）时才对外公开，避免单人未配对空房出现在列表里
 	if len(m.playerOrder) >= 2 {
+		if !m.published {
+			m.antiBoost = h.recordEncounterLocked(m, now)
+		}
 		m.published = true
 		delete(h.dirtyRemove, m.id)
 		h.dirtyUpsert[m.id] = struct{}{}
@@ -632,6 +648,7 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 		elo := slot.fallbackElo
 		country := ""
 		streak := 0
+		totalGames := 0
 		var tier *TierView
 		if prof != nil {
 			if prof.Name != "" {
@@ -642,7 +659,11 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 			}
 			country = prof.Country
 			streak = prof.Streak
+			totalGames = prof.TotalGames
 			tier = prof.Tier
+		}
+		if slot.totalGames != nil && *slot.totalGames > totalGames {
+			totalGames = *slot.totalGames
 		}
 		if name == "" {
 			name = "匿名攀登者"
@@ -661,6 +682,7 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 			Name:          name,
 			Country:       country,
 			Elo:           elo,
+			TotalGames:    totalGames,
 			Tier:          tier,
 			Streak:        streak,
 			Progress:      slot.progress,
@@ -678,13 +700,19 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 		})
 	}
 
+	antiBoost := m.antiBoost
+	if antiBoost <= 0 {
+		antiBoost = 1.0
+	}
 	return MatchView{
 		ID:         m.id,
 		State:      m.state,
 		Format:     m.format,
 		Ascent:     m.ascent,
+		Route:      m.route,
 		Playstyle:  m.playstyle,
 		Rated:      m.rated,
+		AntiBoost:  antiBoost,
 		StartedAt:  m.startedAt,
 		EndedAt:    m.endedAt,
 		EndReason:  m.endReason,
@@ -693,6 +721,73 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 		UpdatedAt:  m.updatedAt.UnixMilli(),
 		Players:    players,
 	}
+}
+
+// 与 shared/rating-rules.json antiBoost 保持一致
+const (
+	antiBoostGapThreshold              = 650
+	antiBoostGapWeight                 = 0.5
+	antiBoostWindowMs            int64  = 30 * 60 * 1000
+	antiBoostMaxRecentSameOpponent     = 3
+	antiBoostRepeatWeight              = 0.5
+)
+
+// recordEncounterLocked 在房间首次公开时登记本场并返回防刷分权重,
+// 判定顺序对齐 AntiBoostPolicy.Evaluate: 频次上限 -> 分差 -> 第3局衰减 -> 1.0
+func (h *Hub) recordEncounterLocked(m *liveMatch, now time.Time) float64 {
+	if m == nil || len(m.playerOrder) < 2 {
+		return 1.0
+	}
+	if !m.rated {
+		return 0.0
+	}
+	a, b := m.playerOrder[0], m.playerOrder[1]
+	if a == b {
+		return 0.0
+	}
+	if a > b {
+		a, b = b, a
+	}
+	key := a + "|" + b
+	nowMs := now.UnixMilli()
+	cutoff := nowMs - antiBoostWindowMs
+	list := h.encounters[key]
+	recent := 0
+	for _, ts := range list {
+		if ts > cutoff {
+			list[recent] = ts
+			recent++
+		}
+	}
+	list = list[:recent]
+	h.encounters[key] = append(list, nowMs)
+
+	var gap int
+	eloA, eloB := slotElo(m.players[a]), slotElo(m.players[b])
+	gap = eloA - eloB
+	if gap < 0 {
+		gap = -gap
+	}
+	if recent >= antiBoostMaxRecentSameOpponent {
+		return 0.0
+	}
+	if gap > antiBoostGapThreshold {
+		return antiBoostGapWeight
+	}
+	if recent == 2 {
+		return antiBoostRepeatWeight
+	}
+	return 1.0
+}
+
+func slotElo(slot *playerSlot) int {
+	if slot == nil {
+		return 1000
+	}
+	if slot.fallbackElo > 0 {
+		return slot.fallbackElo
+	}
+	return 1000
 }
 
 func (h *Hub) buildSnapshotLocked(now time.Time) SnapshotEvent {
@@ -789,6 +884,23 @@ func (h *Hub) runLoop() {
 
 func (h *Hub) sweepExpiredLocked(now time.Time) bool {
 	changed := false
+	// 清理超过防刷分窗口的旧交手记录, 避免 map 无限增长
+	if len(h.encounters) > 0 {
+		cutoff := now.UnixMilli() - antiBoostWindowMs
+		for k, list := range h.encounters {
+			kept := list[:0]
+			for _, ts := range list {
+				if ts > cutoff {
+					kept = append(kept, ts)
+				}
+			}
+			if len(kept) == 0 {
+				delete(h.encounters, k)
+			} else {
+				h.encounters[k] = kept
+			}
+		}
+	}
 	for _, m := range h.matches {
 		if m.state == "finished" {
 			endTime := m.updatedAt

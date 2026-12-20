@@ -23,7 +23,8 @@ const (
 	curveMaxElapsed  int64 = 12 * 60 * 60 * 1000
 	downEventGapMs   int64 = 10_000
 	petEventGapMs    int64 = 15_000
-	petEventThresh         = 25
+	// 石化事件: 额外体力条占满 (100%) 才触发
+	petEventThresh = 100
 )
 
 var matchIDPattern = regexp.MustCompile(`^m_[0-9a-f]{12}$`)

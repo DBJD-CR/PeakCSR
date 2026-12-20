@@ -52,7 +52,9 @@ type PushPayload struct {
 	Phase           string           `json:"phase"`
 	Format          int              `json:"format"`
 	Ascent          int              `json:"ascent"`
+	Route           int              `json:"route,omitempty"`
 	Playstyle       int              `json:"playstyle"`
+	Games           *int             `json:"games,omitempty"`
 	Rated           *bool            `json:"rated,omitempty"`
 	StartedAtMs     int64            `json:"startedAtMs,omitempty"`
 	Progress        float64          `json:"progress"`
@@ -135,6 +137,7 @@ type PlayerView struct {
 	Name          string           `json:"name"`
 	Country       string           `json:"country,omitempty"`
 	Elo           int              `json:"elo"`
+	TotalGames    int              `json:"totalGames"`
 	Tier          *TierView        `json:"tier,omitempty"`
 	Streak        int              `json:"streak,omitempty"`
 	Progress      float64          `json:"progress"`
@@ -157,8 +160,10 @@ type MatchView struct {
 	State      string       `json:"state"`
 	Format     int          `json:"format"`
 	Ascent     int          `json:"ascent"`
+	Route      int          `json:"route,omitempty"`
 	Playstyle  int          `json:"playstyle"`
 	Rated      bool         `json:"rated"`
+	AntiBoost  float64      `json:"antiBoostWeight"`
 	StartedAt  int64        `json:"startedAt,omitempty"`
 	EndedAt    int64        `json:"endedAt,omitempty"`
 	EndReason  string       `json:"endReason,omitempty"`
@@ -242,7 +247,12 @@ func ValidateAndSanitizePush(p *PushPayload) error {
 
 	p.Format = clampInt(p.Format, 0, 2)
 	p.Ascent = clampInt(p.Ascent, -1, 8)
+	p.Route = clampInt(p.Route, 0, 16)
 	p.Playstyle = clampInt(p.Playstyle, 0, 2)
+	if p.Games != nil {
+		g := clampInt(*p.Games, 0, 99999)
+		p.Games = &g
+	}
 	p.Progress = clampProgress(p.Progress)
 	p.Biome = sanitizeBiome(p.Biome)
 	p.Deaths = clampInt(p.Deaths, 0, 99)
