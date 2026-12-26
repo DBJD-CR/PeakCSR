@@ -2,12 +2,14 @@
 //
 // 支持类别: allpeak / ascent / bpt / sprint / segment
 // 玩法维度: playstyle 0 标准 / 1 纯体术
-// 视图: view=best (time_ms) / view=avg (total_ms / finishes)
+// 视图: view=best (time_ms) / view=avg (total_ms / finishes, 需样本 >= MIN_AVG_FINISHES); BPT 固定按最佳处理, 忽略 view
 // 冲刺与赛段额外返回 overview(10 个主群系的榜首), 供客户端 5x2 小表格展示
 import { jsonResp, parseMaybeInt } from "../lib/http.js";
 
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 50;
+// 平均视图最少样本数: 避免单次成绩霸榜, 主榜与概览榜首共用同一门槛
+const MIN_AVG_FINISHES = 10;
 // 冲刺/赛段顶部 5x2 小表格覆盖 10 个可采集群系
 // 客户端按 PcsrBiomes.TrackableBiomes() 顺序渲染 (排除顶峰), 这里返回全部榜首
 const OVERVIEW_SUBKEY_MIN = 0;
@@ -31,14 +33,6 @@ function normalizeView(raw) {
     : "best";
 }
 
-// 取两个候选路径里更小的正数; 都为 0 返回 0 (缺候选)
-function minPositive(a, b) {
-  if (a > 0 && b > 0) return Math.min(a, b);
-  if (a > 0) return a;
-  if (b > 0) return b;
-  return 0;
-}
-
 function normalizeEntry(row, rank) {
   return {
     rank,
@@ -52,6 +46,8 @@ function normalizeEntry(row, rank) {
     finishes: row.finishes || 0,
     total_ms: row.total_ms || 0,
     achieved_at: row.achieved_at || 0,
+    route: Array.isArray(row.route) ? row.route : [],
+    segments: Array.isArray(row.segments) ? row.segments : [],
   };
 }
 
@@ -62,7 +58,7 @@ async function fetchOverview(env, category, playstyle, view) {
   const orderExpr = avg
     ? "(pp.total_ms * 1.0 / pp.finishes) ASC, pp.finishes DESC, pp.steam_id ASC"
     : "pp.time_ms ASC, pp.achieved_at ASC, pp.steam_id ASC";
-  const validWhere = avg ? "pp.finishes > 0 AND pp.total_ms > 0" : "pp.time_ms > 0";
+  const validWhere = avg ? `pp.finishes >= ${MIN_AVG_FINISHES} AND pp.total_ms > 0` : "pp.time_ms > 0";
 
   const sql = `
     SELECT * FROM (
@@ -100,7 +96,7 @@ async function fetchOverview(env, category, playstyle, view) {
 async function handleRegularBoard(url, env, category, subKey, playstyle, view, limit, offset) {
   const avg = view === "avg";
   const valueExpr = avg ? "CAST(pp.total_ms / pp.finishes AS INTEGER) AS value_ms" : "pp.time_ms AS value_ms";
-  const validWhere = avg ? "pp.finishes > 0 AND pp.total_ms > 0" : "pp.time_ms > 0";
+  const validWhere = avg ? `pp.finishes >= ${MIN_AVG_FINISHES} AND pp.total_ms > 0` : "pp.time_ms > 0";
   const orderExpr = avg
     ? "(pp.total_ms * 1.0 / pp.finishes) ASC, pp.finishes DESC, pp.steam_id ASC"
     : "pp.time_ms ASC, pp.achieved_at ASC, pp.steam_id ASC";
@@ -148,9 +144,55 @@ async function handleRegularBoard(url, env, category, subKey, playstyle, view, l
   );
 }
 
+// BPT 四层互斥候选: 海岸 | 雨林/森蕈 | 雪山/方山 | (火山+熔炉)/(雾沼+城塞)
+const BPT_LAYERS = [
+  [[0]],
+  [[1], [2]],
+  [[3], [4]],
+  [
+    [5, 6],
+    [7, 8],
+  ],
+];
+
+// 逐层挑选总用时最小的完整候选路径, 返回选中的群系与对应赛段 PB
+function pickBptRoute(seg) {
+  const route = [];
+  const segments = [];
+  let total = 0;
+  for (const layer of BPT_LAYERS) {
+    let bestPath = null;
+    let bestMs = 0;
+    for (const path of layer) {
+      let sum = 0;
+      let complete = true;
+      for (const biome of path) {
+        const ms = seg[biome] || 0;
+        if (ms <= 0) {
+          complete = false;
+          break;
+        }
+        sum += ms;
+      }
+      if (!complete) continue;
+      if (bestPath === null || sum < bestMs) {
+        bestPath = path;
+        bestMs = sum;
+      }
+    }
+    if (!bestPath) return null;
+    total += bestMs;
+    for (const biome of bestPath) {
+      route.push(biome);
+      segments.push({ biome, ms: seg[biome] });
+    }
+  }
+  return { total, route, segments };
+}
+
 // BPT: 由 4 层互斥赛段 PB 组合, 任一层缺数据即不入榜
-async function handleBptBoard(env, playstyle, view, limit, offset) {
-  const avg = view === "avg";
+// BPT 语义固定为最佳组合: 忽略 view 参数, 不接受平均视图
+async function handleBptBoard(env, playstyle, limit, offset) {
   const res = await env.DB.prepare(
     `SELECT pp.steam_id, pp.sub_key, pp.time_ms, pp.total_ms, pp.finishes,
             COALESCE(p.player_name, '') AS player_name,
@@ -168,12 +210,7 @@ async function handleBptBoard(env, playstyle, view, limit, offset) {
   const players = new Map();
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
-    let value = 0;
-    if (avg) {
-      if (r.finishes > 0 && r.total_ms > 0) value = Math.floor(r.total_ms / r.finishes);
-    } else if (r.time_ms > 0) {
-      value = r.time_ms;
-    }
+    const value = r.time_ms > 0 ? r.time_ms : 0;
     if (value <= 0) continue;
 
     const sid = r.steam_id;
@@ -195,14 +232,8 @@ async function handleBptBoard(env, playstyle, view, limit, offset) {
 
   const ranked = [];
   for (const p of players.values()) {
-    const seg = p.seg;
-    const shore = seg[0] || 0;
-    const mid1 = minPositive(seg[1] || 0, seg[2] || 0);
-    const mid2 = minPositive(seg[3] || 0, seg[4] || 0);
-    const endA = seg[5] > 0 && seg[6] > 0 ? seg[5] + seg[6] : 0;
-    const endB = seg[7] > 0 && seg[8] > 0 ? seg[7] + seg[8] : 0;
-    const end = minPositive(endA, endB);
-    if (shore <= 0 || mid1 <= 0 || mid2 <= 0 || end <= 0) continue;
+    const best = pickBptRoute(p.seg);
+    if (!best) continue;
     ranked.push({
       steam_id: p.steam_id,
       player_name: p.player_name,
@@ -210,10 +241,12 @@ async function handleBptBoard(env, playstyle, view, limit, offset) {
       country: p.country,
       elo: p.elo,
       sub_key: 0,
-      value_ms: shore + mid1 + mid2 + end,
+      value_ms: best.total,
       finishes: 0,
       total_ms: 0,
       achieved_at: 0,
+      route: best.route,
+      segments: best.segments,
     });
   }
 
@@ -251,7 +284,7 @@ export async function handlePbBoard(url, env) {
   const offset = clampInt(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
 
   if (kind === "bpt") {
-    return await handleBptBoard(env, playstyle, view, limit, offset);
+    return await handleBptBoard(env, playstyle, limit, offset);
   }
 
   let category = 0;
