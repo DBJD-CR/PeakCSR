@@ -22,6 +22,9 @@ namespace PeakCSR
         public string AntiBoostNote;
         // 断线 / 无法确认结果时置位: 不改变 ELO, 也不计入胜负
         public bool Void;
+        // 本局结算前后的连胜快照 (正数连胜 / 负数连败 / 0), 供赛后连胜高光使用
+        public int OldStreak;
+        public int NewStreak;
     }
 
     // 赛后战报中的单个赛段对比行
@@ -49,6 +52,11 @@ namespace PeakCSR
         public float OppFraction;
         // 本局路线终点段 (单群系迷你跑通常只有这一段)
         public bool IsFinal;
+        // 非篝火事件段 (如天底入口过渡/完赛终点), 曲线绘制不应画成篝火
+        public bool MyNoCampfire;
+        public bool OppNoCampfire;
+        // 天底入口累计毫秒 (若有, 天底单段净用时直接用它相减而不依赖前一可见行)
+        public long NadirEntryMs;
     }
 
     // PCSR 专属赛后战报数据快照 (原 MatchController.CsrPostMatchData, 零行为变化)
@@ -64,6 +72,8 @@ namespace PeakCSR
         // 非计分局永远不会上报云端, 也不会出现"待云端核验", 战报需要区分
         public bool IsRatedMatch = true;
         public string Reason = "";
+        // 结算时的原始详细描述 (未做码翻译, 供补充上下文)
+        public string LocalDetail = "";
         public string OpponentName = "";
         public int OpponentElo = 1000;
         public string InviteCode = "";
@@ -82,6 +92,9 @@ namespace PeakCSR
         public int OldElo;
         public int NewElo;
         public int TotalDelta;
+        // 本局结算前后的连胜快照 (赛后连胜高光上报用)
+        public int OldStreak;
+        public int NewStreak;
         // 云端权威结算回来后的最终值: 与本地预估不一致时用它重绘战报
         public int AuthNewElo;
         public bool CloudSettled;
@@ -102,11 +115,25 @@ namespace PeakCSR
         // 强制天底局: 双方是否进入过天底 (ELO 进度补偿维度)
         public bool SelfEnteredNadir;
         public bool OppEnteredNadir;
+        public long NadirEntryMs;
+        public long OppNadirEntryMs;
         public double ModeMultiplier = 1.0;
         public bool IsPlacement;
         public string OldTier = "";
         public string NewTier = "";
         public string AntiBoostNote = "";
+        // 本地算出的防刷分权重 (1=正常, 0.5=减半, 0=不计分) 与完赛/作废原因代码
+        public double AntiBoostWeight = 1.0;
+        public string EndReason = "";
+        // 稳定作废原因码 (如 peak_tie / disconnect / boost_fast_ring), 区别于本地化的 Reason 显示文案
+        public string VoidCode = "";
+        // 云端结算核验方式 (如 dual_client_consensus / client_void:xxx), 云端回填后写入
+        public string VerifyMethod = "";
+        // 本局 RANKED 完整性摘要 + 软观察漏洞特征 (本地采集, 归档与云端上报共用)
+        public MatchIntegritySummary Integrity;
+        public string[] SoftExploitKinds = new string[0];
+        // 云端详情补回的我方/对手完整性记录 (含对手端上报的异常标记)
+        public readonly List<CloudIntegrityEntry> CloudIntegrity = new List<CloudIntegrityEntry>();
         public long MyTotalMs;
         public long OppTotalMs;
         public readonly List<CsrSplitRow> Splits = new List<CsrSplitRow>();
