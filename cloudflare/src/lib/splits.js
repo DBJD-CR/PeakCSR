@@ -54,6 +54,9 @@ export function sanitizeSplitsJson(raw, { fromPeer = false } = {}) {
       est: it.est === true || it.est === 1,
       reached: it.reached !== false,
     };
+    if (it.nc === true || it.nc === 1 || key === "NADIR") entry.nc = true;
+    const ne = parseInt(it.ne, 10) || 0;
+    if (key === "NADIR" && ne > 0 && ne < cumMs) entry.ne = ne;
     if (fromPeer || it.peer === true) entry.peer = true;
     out.push(entry);
   }
@@ -116,9 +119,9 @@ export function parseCurveArray(raw) {
   }
 }
 
-// 剔除孤立回退毛刺: 骤降后短时间内恢复到原高位, 多为网络快照瞬时为 0 的脏采样
-// 只处理起点不是持续下降段的骤降, 缓慢下坡/持续回落原样保留
-function dropIsolatedDips(pts, minDip = 100, maxRunMs = 30_000) {
+// 剔除孤立回退毛刺: 骤降后极短时间内恢复到原高位, 多为网络快照瞬时为 0 的脏采样
+// 只处理起点不是持续下降段的骤降, 缓慢下坡/摔落后的真实回落原样保留
+function dropIsolatedDips(pts, minDip = 100, maxRunMs = 5_000) {
   if (!Array.isArray(pts) || pts.length < 3) return pts;
   const out = [pts[0]];
   let i = 1;
@@ -349,7 +352,8 @@ export function sanitizeBiomeCode(raw) {
   return s;
 }
 
-// 段名 -> 群系槽位号 (0 海岸 / 1 雨林|森蕈 / 2 雪山|方山 / 3 火山|雾沼|熔炉|城塞)
+// 段名 -> 群系槽位号 (0 海岸 / 1 雨林|森蕈 / 2 雪山|方山 / 3 火山|雾沼 / 4 熔炉|城塞)
+// 4 位路线码只取前 4 槽位 (第 4 槽位为 V 或 G, 与客户端 PcsrBiomes.SignatureFromKeys 一致)
 const BIOME_SLOT = {
   SHORE: 0,
   TROPICS: 1,
@@ -358,8 +362,8 @@ const BIOME_SLOT = {
   MESA: 2,
   CALDERA: 3,
   GLOOM: 3,
-  "THE KILN": 3,
-  "THE CITADEL": 3,
+  "THE KILN": 4,
+  "THE CITADEL": 4,
 };
 const SLOT_SIG = {
   SHORE: "S",
@@ -392,7 +396,7 @@ export function deriveBiomeCodeFromSplits(rawSplits) {
 }
 
 // 精确结束原因白名单清洗
-const VALID_END_REASONS = new Set(["summit", "loser_died", "loser_forfeit", "loser_left"]);
+const VALID_END_REASONS = new Set(["summit", "loser_died", "loser_forfeit", "loser_timeout", "loser_left", "loser_dc"]);
 
 export function sanitizeEndReason(raw) {
   const s = String(raw || "")
@@ -424,7 +428,21 @@ export function sanitizeSegmentWeightsJson(raw) {
       return "";
     }
   }
-  if (!Array.isArray(arr) || arr.length === 0 || arr.length > 8) return "";
+  if (!Array.isArray(arr) || arr.length < 2 || arr.length > 9) return "";
+  // 新直线轴格式: 以 0 开头的累计千分比边界数组 [0, ..., 1000], 严格递增
+  if (Number(arr[0]) === 0) {
+    const out = [];
+    let prev = -1;
+    for (let i = 0; i < arr.length; i++) {
+      const n = Math.round(Number(arr[i]));
+      if (!Number.isFinite(n) || n <= prev || n > 1000) return "";
+      prev = n;
+      out.push(n);
+    }
+    if (out[out.length - 1] !== 1000) return "";
+    return JSON.stringify(out);
+  }
+  // 旧格式: 各段代价权值 (全正整数)
   const out = [];
   for (let i = 0; i < arr.length; i++) {
     const n = Math.round(Number(arr[i]));
@@ -439,12 +457,16 @@ export function sanitizeSegmentWeightsJson(raw) {
 }
 
 export function parseSegmentWeights(raw) {
-  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw)) {
+    if (!raw.length) return null;
+    return raw.every((n) => typeof n === "number" && Number.isFinite(n) && (n > 0 || (n === 0 && raw[0] === 0)));
+  }
   if (!raw || typeof raw !== "string" || raw.length <= 2) return null;
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length === 0) return null;
-    return parsed.every((n) => typeof n === "number" && Number.isFinite(n) && n > 0) ? parsed : null;
+    if (!Array.isArray(parsed) || parsed.length < 2) return null;
+    const ok = parsed.every((n) => typeof n === "number" && Number.isFinite(n) && (n > 0 || (n === 0 && parsed[0] === 0)));
+    return ok ? parsed : null;
   } catch {
     return null;
   }
