@@ -41,8 +41,11 @@ export async function settleEloOnDb(
   const winPlayer = await getOrCreate(db, winnerId, winnerName, winnerSeedElo);
   const losePlayer = await getOrCreate(db, loserId, loserName, loserSeedElo);
 
+  // 窗口右端固定为本局开赛时刻 T_start (extraMeta.matchStartAt), 缺省回退结算时刻 now
+  const matchStartAt = Number(extraMeta && extraMeta.matchStartAt) > 0 ? Number(extraMeta.matchStartAt) : now;
+
   // ===== Anti-Boost (与客户端 EvaluateAntiBoostFactor 完全一致) =====
-  const weights = await evaluateAntiBoostWeight(db, winnerId, loserId, winPlayer.elo, losePlayer.elo);
+  const weights = await evaluateAntiBoostWeight(db, winnerId, loserId, winPlayer.elo, losePlayer.elo, matchStartAt);
   const outcome = calculateSettlementOutcome(
     winPlayer,
     losePlayer,
@@ -89,8 +92,8 @@ export async function settleEloOnDb(
         win_streak_before, lose_streak_before, win_best_streak_before,
         level_index, ascent, format, playstyle, route, duration_ms, winner_progress, loser_progress,
         winner_entered_nadir, loser_entered_nadir,
-        verify_method, is_void, settled_at, seed_type, biome_code, end_reason, segment_weights)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+        verify_method, is_void, settled_at, match_start_at, seed_type, biome_code, end_reason, segment_weights)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         key,
@@ -119,6 +122,7 @@ export async function settleEloOnDb(
         loserEnteredNadir ? 1 : 0,
         verifyMethod,
         now,
+        matchStartAt,
         seedType,
         biomeCode,
         endReason,
@@ -246,7 +250,7 @@ export async function recordVoidSettlement(
       level_index, ascent, format, playstyle, route, duration_ms, winner_progress, loser_progress,
       winner_entered_nadir, loser_entered_nadir,
       verify_method, is_void, settled_at, seed_type, biome_code, end_reason, segment_weights)
-     VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, '', ?)`,
+     VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'void', ?)`,
     )
     .bind(
       key,
