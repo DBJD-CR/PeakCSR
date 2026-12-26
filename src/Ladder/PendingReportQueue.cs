@@ -31,6 +31,8 @@ namespace PeakCSR
             public string EndReason = "";
             public int[] SegmentWeights;
             public long DurationMs;
+            public long MatchStartAtUnixMs;
+            public long MatchElapsedMs;
             public float MyProgress;
             public float OppProgress;
             // 强制天底局: 双方是否进入过天底 (ELO 进度补偿维度)
@@ -137,6 +139,8 @@ namespace PeakCSR
                     EndReason = r.EndReason ?? "",
                     SegmentWeights = r.SegmentWeights,
                     DurationMs = r.DurationMs,
+                    MatchStartAtUnixMs = r.MatchStartAtUnixMs,
+                    MatchElapsedMs = r.MatchElapsedMs,
                     MyProgress = r.MyProgress,
                     OppProgress = r.OppProgress,
                     SelfEnteredNadir = r.SelfEnteredNadir,
@@ -191,6 +195,8 @@ namespace PeakCSR
                     EndReason = e.EndReason ?? "",
                     SegmentWeights = e.SegmentWeights,
                     DurationMs = e.DurationMs,
+                    MatchStartAtUnixMs = e.MatchStartAtUnixMs,
+                    MatchElapsedMs = e.MatchElapsedMs,
                     MyProgress = e.MyProgress,
                     OppProgress = e.OppProgress,
                     SelfEnteredNadir = e.SelfEnteredNadir,
@@ -258,6 +264,14 @@ namespace PeakCSR
                     {
                         e.SegmentWeights = request.SegmentWeights;
                     }
+                    if (e.MatchStartAtUnixMs <= 0L && request.MatchStartAtUnixMs > 0L)
+                    {
+                        e.MatchStartAtUnixMs = request.MatchStartAtUnixMs;
+                    }
+                    if (e.MatchElapsedMs <= 0L && request.MatchElapsedMs > 0L)
+                    {
+                        e.MatchElapsedMs = request.MatchElapsedMs;
+                    }
                     SavePendingReports();
                     return;
                 }
@@ -280,6 +294,8 @@ namespace PeakCSR
                 EndReason = request.EndReason ?? "",
                 SegmentWeights = request.SegmentWeights,
                 DurationMs = request.DurationMs,
+                MatchStartAtUnixMs = request.MatchStartAtUnixMs,
+                MatchElapsedMs = request.MatchElapsedMs,
                 MyProgress = request.MyProgress01,
                 OppProgress = request.OppProgress01,
                 SelfEnteredNadir = request.SelfEnteredNadir,
@@ -386,6 +402,8 @@ namespace PeakCSR
                         Format = e.Format,
                         Route = e.Route,
                         DurationMs = e.DurationMs,
+                        MatchStartAtUnixMs = e.MatchStartAtUnixMs,
+                        MatchElapsedMs = e.MatchElapsedMs,
                         MyProgress01 = e.MyProgress,
                         OppProgress01 = e.OppProgress,
                         IsVoid = e.IsVoid,

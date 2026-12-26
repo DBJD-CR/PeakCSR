@@ -36,6 +36,8 @@ namespace PeakCSR
             public string EndReason = "";
             public int[] SegmentWeights;
             public long DurationMs;
+            public long MatchStartAtUnixMs;
+            public long MatchElapsedMs;
             public float MyProgress;
             public float OppProgress;
             public bool SelfEnteredNadir;
