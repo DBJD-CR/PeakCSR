@@ -54,6 +54,8 @@ type PushPayload struct {
 	Ascent          int              `json:"ascent"`
 	Route           int              `json:"route,omitempty"`
 	Playstyle       int              `json:"playstyle"`
+	// 本局开局宝石类型 (0 黄 / 1 蓝 / 2 红 / 3 绿), 未知时不报
+	SeedType        *int             `json:"seedType,omitempty"`
 	Games           *int             `json:"games,omitempty"`
 	Rated           *bool            `json:"rated,omitempty"`
 	StartedAtMs     int64            `json:"startedAtMs,omitempty"`
@@ -63,6 +65,8 @@ type PushPayload struct {
 	Stamina         *StaminaPayload  `json:"stamina,omitempty"`
 	Inv             *InvPayload      `json:"inv,omitempty"`
 	Splits          []SplitPoint     `json:"splits,omitempty"`
+	SegmentWeights  []int            `json:"segmentWeights,omitempty"`
+	NadirEntryMs    int64            `json:"nadirEntryMs,omitempty"`
 	AffStats        *AffStatsPayload `json:"affStats,omitempty"`
 	Down            bool             `json:"down,omitempty"`
 	Deaths          int              `json:"deaths,omitempty"`
@@ -88,8 +92,9 @@ type OpponentHint struct {
 	Nadir    bool         `json:"nadir,omitempty"`
 	Down     bool         `json:"down,omitempty"`
 	Deaths   int          `json:"deaths,omitempty"`
-	PeakMs   int64        `json:"peakMs,omitempty"`
-	Splits   []SplitPoint `json:"splits,omitempty"`
+	PeakMs       int64        `json:"peakMs,omitempty"`
+	Splits       []SplitPoint `json:"splits,omitempty"`
+	NadirEntryMs int64        `json:"nadirEntryMs,omitempty"`
 }
 
 type StaminaPayload struct {
@@ -106,9 +111,10 @@ type AffStatsPayload struct {
 }
 
 type ItemSlot struct {
-	ID   *int   `json:"id,omitempty"`
-	Key  string `json:"k"`
-	Uses int    `json:"u,omitempty"`
+	ID      *int   `json:"id,omitempty"`
+	Key     string `json:"k"`
+	Uses    int    `json:"u,omitempty"`
+	Percent *int   `json:"p,omitempty"`
 }
 
 type InvPayload struct {
@@ -123,6 +129,8 @@ type SplitPoint struct {
 	Key       string `json:"k"`
 	ElapsedMs int64  `json:"ms"`
 	Estimated bool   `json:"est,omitempty"`
+	NoCampfire bool  `json:"nc,omitempty"`
+	NadirEntryMs int64 `json:"ne,omitempty"`
 }
 
 // TierView 与前端 game.js 的 tierInfo 口径一致。
@@ -146,6 +154,7 @@ type PlayerView struct {
 	Stamina       *StaminaPayload  `json:"stamina,omitempty"`
 	Inv           *InvPayload      `json:"inv,omitempty"`
 	Splits        []SplitPoint     `json:"splits,omitempty"`
+	NadirEntryMs  int64            `json:"nadirEntryMs,omitempty"`
 	AffStats      *AffStatsPayload `json:"affStats,omitempty"`
 	Down          bool             `json:"down,omitempty"`
 	Deaths        int              `json:"deaths,omitempty"`
@@ -162,6 +171,9 @@ type MatchView struct {
 	Ascent     int          `json:"ascent"`
 	Route      int          `json:"route,omitempty"`
 	Playstyle  int          `json:"playstyle"`
+	// 开局宝石类型: 客户端尚未预测出来时不下发
+	SeedType   *int         `json:"seedType,omitempty"`
+	SegmentWeights []int      `json:"segmentWeights,omitempty"`
 	Rated      bool         `json:"rated"`
 	AntiBoost  float64      `json:"antiBoostWeight"`
 	StartedAt  int64        `json:"startedAt,omitempty"`
@@ -249,6 +261,12 @@ func ValidateAndSanitizePush(p *PushPayload) error {
 	p.Ascent = clampInt(p.Ascent, -1, 8)
 	p.Route = clampInt(p.Route, 0, 16)
 	p.Playstyle = clampInt(p.Playstyle, 0, 2)
+	if p.SeedType != nil {
+		st := *p.SeedType
+		if st < 0 || st > 3 {
+			p.SeedType = nil
+		}
+	}
 	if p.Games != nil {
 		g := clampInt(*p.Games, 0, 99999)
 		p.Games = &g
@@ -269,6 +287,10 @@ func ValidateAndSanitizePush(p *PushPayload) error {
 	p.Stamina = sanitizeStamina(p.Stamina)
 	p.Inv = sanitizeInv(p.Inv)
 	p.Splits = sanitizeSplits(p.Splits)
+	if p.NadirEntryMs < 0 || p.NadirEntryMs > 12*60*60*1000 {
+		p.NadirEntryMs = 0
+	}
+	p.SegmentWeights = sanitizeSegmentWeights(p.SegmentWeights)
 	p.AffStats = sanitizeAffStats(p.AffStats)
 
 	if p.OppHint != nil {
@@ -287,9 +309,31 @@ func ValidateAndSanitizePush(p *PushPayload) error {
 				p.OppHint.PeakMs = 0
 			}
 			p.OppHint.Splits = sanitizeSplits(p.OppHint.Splits)
+			if p.OppHint.NadirEntryMs < 0 || p.OppHint.NadirEntryMs > 12*60*60*1000 {
+				p.OppHint.NadirEntryMs = 0
+			}
 		}
 	}
 	return nil
+}
+
+func sanitizeSegmentWeights(raw []int) []int {
+	if len(raw) < 2 || len(raw) > 9 || raw[0] != 0 {
+		return nil
+	}
+	out := make([]int, len(raw))
+	prev := -1
+	for i, n := range raw {
+		if n <= prev || n > 1000 {
+			return nil
+		}
+		prev = n
+		out[i] = n
+	}
+	if out[len(out)-1] != 1000 {
+		return nil
+	}
+	return out
 }
 
 func clampInt(v, minV, maxV int) int {
@@ -472,10 +516,16 @@ func sanitizeItemSlot(slot *ItemSlot) *ItemSlot {
 	if uses < 0 || uses > 999 {
 		uses = 0
 	}
+	var pct *int
+	if slot.Percent != nil && *slot.Percent >= 0 && *slot.Percent <= 100 {
+		v := *slot.Percent
+		pct = &v
+	}
 	return &ItemSlot{
-		ID:   id,
-		Key:  key,
-		Uses: uses,
+		ID:      id,
+		Key:     key,
+		Uses:    uses,
+		Percent: pct,
 	}
 }
 
@@ -498,10 +548,16 @@ func sanitizeSplits(raw []SplitPoint) []SplitPoint {
 			continue
 		}
 		seen[k] = struct{}{}
+		ne := raw[i].NadirEntryMs
+		if k != "NADIR" || ne <= 0 || ne >= raw[i].ElapsedMs {
+			ne = 0
+		}
 		out = append(out, SplitPoint{
-			Key:       k,
-			ElapsedMs: raw[i].ElapsedMs,
-			Estimated: raw[i].Estimated,
+			Key:          k,
+			ElapsedMs:    raw[i].ElapsedMs,
+			Estimated:    raw[i].Estimated,
+			NoCampfire:   raw[i].NoCampfire || k == "NADIR",
+			NadirEntryMs: ne,
 		})
 	}
 	if len(out) == 0 {
@@ -532,6 +588,10 @@ func cloneItemSlot(slot *ItemSlot) *ItemSlot {
 	if slot.ID != nil {
 		v := *slot.ID
 		cp.ID = &v
+	}
+	if slot.Percent != nil {
+		v := *slot.Percent
+		cp.Percent = &v
 	}
 	return &cp
 }
