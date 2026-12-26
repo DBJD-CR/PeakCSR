@@ -335,9 +335,10 @@ namespace PeakCSR
                     {
                         ushort t = ticks[i];
                         if (t == 0) continue;
-                        // NoObservation 只代表"当帧读不到角色"(加载/死亡/切场景),
-                        // 本身没有任何作弊含义, 不能计入可疑 tick
-                        if ((t & ~NoObservationMask) == 0) continue;
+                        // 只把具体的物理/时钟异常位计入可疑 tick:
+                        // 0x01(NoObservation)、StatusFrozen、GroundedNoGround 等日常状态位不算,
+                        // 否则会出现"可疑占比 100% 但所有异常项均为 0"的误报。
+                        if ((t & SuspiciousTickMask) == 0) continue;
                         summary.FlaggedTicks++;
                         CountFlag(t, IntegrityFlag.Teleport, ref summary.TeleportTicks);
                         CountFlag(t, IntegrityFlag.Flight, ref summary.FlightTicks);
@@ -354,6 +355,7 @@ namespace PeakCSR
                 }
 
                 // 事件计数: 只关心几类强信号, 其余不细分
+                List<string> consoleSamples = null;
                 if (r.events != null)
                 {
                     for (int i = 0; i < r.events.Count; i++)
@@ -366,10 +368,22 @@ namespace PeakCSR
                             case "warp": summary.WarpEvents++; break;
                             case "warpRpc": summary.WarpRpcEvents++; break;
                             case "itemSpawn": summary.ItemSpawnEvents++; break;
-                            case "console": summary.ConsoleEvents++; break;
+                            case "console":
+                                summary.ConsoleEvents++;
+                                if (!string.IsNullOrEmpty(e.detail) && (consoleSamples == null || consoleSamples.Count < 8))
+                                {
+                                    if (consoleSamples == null) consoleSamples = new List<string>();
+                                    string d = e.detail.Length > 120 ? e.detail.Substring(0, 120) : e.detail;
+                                    if (!consoleSamples.Contains(d)) consoleSamples.Add(d);
+                                }
+                                break;
                             case "revive": summary.ReviveEvents++; break;
                         }
                     }
+                }
+                if (consoleSamples != null && consoleSamples.Count > 0)
+                {
+                    summary.ConsoleSamples = consoleSamples.ToArray();
                 }
 
                 summary.Evaluate(format);
@@ -384,7 +398,9 @@ namespace PeakCSR
         }
 
         // RANKED IntegrityFlags 的位值 (与 RankedPeak.Tracking.IntegrityFlags 一一对应)
-        private const ushort NoObservationMask = 0x1000;
+        // StaminaNoDrain | StaminaOverMax | SpeedModNoCause | SpeedImpossible | Teleport |
+        // Flight | KinematicNoCause | TimeScale | ClockMismatch = 0x0EF6
+        private const ushort SuspiciousTickMask = 0x0EF6;
 
         private enum IntegrityFlag
         {
@@ -420,15 +436,21 @@ namespace PeakCSR
 
         public void FetchLobbies(Action<List<RaceLobbyEntry>, int> onDone, Action<string> onError)
         {
-            RaceService.Instance.FetchLobbies(onDone, onError);
+            using (RankedRelay.PushRoute(true))
+            {
+                RaceService.Instance.FetchLobbies(onDone, onError);
+            }
         }
 
-        // PCSR 自己发起的房间动作: 让补丁层能识别来源
+        // PCSR 自己发起的房间动作: 让补丁层能识别来源, 并强制路由到 VPS
         private static void RunInternal(Action action)
         {
             PcsrInternalAction.Begin();
-            try { action(); }
-            finally { PcsrInternalAction.End(); }
+            using (RankedRelay.PushRoute(true))
+            {
+                try { action(); }
+                finally { PcsrInternalAction.End(); }
+            }
         }
 
         // 建房专用: 顺带屏蔽 bannedIds 上报
@@ -436,11 +458,14 @@ namespace PeakCSR
         {
             PcsrInternalAction.Begin();
             RankedBanUploadShield.Begin();
-            try { action(); }
-            finally
+            using (RankedRelay.PushRoute(true))
             {
-                RankedBanUploadShield.End();
-                PcsrInternalAction.End();
+                try { action(); }
+                finally
+                {
+                    RankedBanUploadShield.End();
+                    PcsrInternalAction.End();
+                }
             }
         }
 
