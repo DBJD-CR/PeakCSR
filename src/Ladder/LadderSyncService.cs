@@ -37,8 +37,13 @@ namespace PeakCSR
         private const float PendingConvergeAgeSeconds = 600f;
 
         // 历史/榜单缓存过期阈值: 超过这个时间即使没结算事件也会重新拉一次
-        private const float HistoryStaleSeconds = 60f;
+        private const float HistoryStaleSeconds = 120f;
         private const float LeaderboardStaleSeconds = 60f;
+        // 历史分页: 初始 60 条, 滚到底一次再追 60 条, 单会话上限 300 条防无限刷读
+        private const int MaxHistoryItemsInMemory = 300;
+        private float _nextHistoryPageAt = -1f;
+        public bool HasMoreHistory { get { return _history.Count >= CloudLadderClient.HistoryPageSize && _history.Count < MaxHistoryItemsInMemory; } }
+        public bool HistoryPageLoading { get; private set; }
         // PB 拉取的重试间隔
         private static readonly float[] PbsFetchRetrySeconds = { 1.5f, 4f };
         // 同一玩家的 PB 拉取在途去重
@@ -223,6 +228,20 @@ namespace PeakCSR
         // 供 MatchCoordinator 排队前置判断: 返回非空字符串表示应当拦截并展示该提示
         public string BlockReasonForQueue() { return VersionCheck.BlockReasonForQueue(); }
 
+        // 手动点击发起匹配时排队前即时校验封禁: 节流 15 秒, 失败不阻断 (后台 300s 轮询兜底), 返回是否真的发起了检查
+        private float _lastPreQueueBanCheckAt = -999f;
+        public bool TryPreQueueBanCheck()
+        {
+            if (!IsCloudConfigured()) return false;
+            float now = Time.realtimeSinceStartup;
+            if (now - _lastPreQueueBanCheckAt < 15f) return false;
+            _lastPreQueueBanCheckAt = now;
+            string steamId = SafeSteamId();
+            if (string.IsNullOrEmpty(steamId)) return false;
+            StartCoroutine(FetchBanRoutine(steamId));
+            return true;
+        }
+
         public string MinSupported { get { return VersionCheck.MinSupported; } }
 
         // ===== 待补传队列 (委托 PendingReportQueue) =====
@@ -242,18 +261,91 @@ namespace PeakCSR
 
         private void TickPendingPbPush()
         {
-            if (!IsCloudConfigured()) return;
             PersonalBestService pb = PersonalBestService.Instance;
-            if (pb == null || !pb.HasPendingUpload) return;
+            if (pb == null) return;
+            // 顺带驱动 PB 台账在 Steam 就绪/换号时绑定到正确账号
+            pb.EnsureLoadedForCurrentPlayer();
+            LocalReportArchive archive = LocalReportArchive.Instance;
+            if (archive != null) archive.EnsureLoaded();
+
+            if (!IsCloudConfigured()) return;
+            if (!pb.HasPendingUpload) return;
             if (Time.realtimeSinceStartup - _lastPendingPbPushAt < PendingPbRetrySeconds) return;
             _lastPendingPbPushAt = Time.realtimeSinceStartup;
             SyncPendingPbs();
+        }
+
+        // ===== 行为惩罚与封禁状态 =====
+        private float _nextBanCheckAt;
+        private const float BanPollSeconds = 300f;
+
+        private void TickBanStatus()
+        {
+            if (!IsCloudConfigured()) return;
+            if (Time.realtimeSinceStartup < _nextBanCheckAt) return;
+            _nextBanCheckAt = Time.realtimeSinceStartup + BanPollSeconds;
+            string steamId = SafeSteamId();
+            if (string.IsNullOrEmpty(steamId)) return;
+            StartCoroutine(FetchBanRoutine(steamId));
+        }
+
+        private IEnumerator FetchBanRoutine(string steamId)
+        {
+            yield return _client.FetchBanStatus(steamId, delegate (CloudLadderClient.BanStatus s)
+            {
+                if (s == null) return;
+                bool wasBanned = CloudBanGuard.IsActive;
+                CloudBanGuard.Set(s.Banned, s.UntilAtMs, s.Reason);
+                if (s.Banned && !wasBanned)
+                {
+                    LobbyHighlightService.ReportPenalty(2, s.UntilAtMs, "", "");
+                }
+                BehaviorPenaltyService svc = BehaviorPenaltyService.Instance;
+                if (svc != null && s.HasBehavior)
+                {
+                    svc.MergeCloudState(s.Marked, s.CooldownUntilMs, s.CooldownStage, s.StrikesInCycle, s.Warnings);
+                }
+            });
+        }
+
+        // 上报行为事件 (含标记/冷却状态), 异步且失败不影响游戏
+        public void PushBehaviorEvent(string steamId, string kind, string matchKey, float gap,
+            float opponentProgress, BehaviorPenaltyService state)
+        {
+            if (!IsCloudConfigured() || string.IsNullOrEmpty(steamId)) return;
+            var payload = new BehaviorEventRequest
+            {
+                ReporterSteamId = steamId,
+                SteamId = steamId,
+                Kind = kind ?? "",
+                MatchKey = matchKey ?? "",
+                Gap = gap,
+                OpponentProgress = opponentProgress,
+                Marked = state != null && state.Marked,
+                CooldownStage = state != null ? state.CooldownStage : 0,
+                StrikesInCycle = state != null ? state.StrikesInCycle : 0,
+                Warnings = state != null ? state.Warnings : 0,
+                CooldownUntilMs = state != null ? state.CooldownUntilMs : 0
+            };
+            StartCoroutine(PushBehaviorRoutine(payload));
+        }
+
+        private IEnumerator PushBehaviorRoutine(BehaviorEventRequest req)
+        {
+            yield return _client.PushBehaviorEvent(req, delegate (bool ok, string err)
+            {
+                if (!ok && !string.IsNullOrEmpty(err))
+                {
+                    PcsrLog.LogInfo("[PeakCSR] 行为事件上报失败 (可忽略): " + err);
+                }
+            });
         }
 
         private void Update()
         {
             // 请求闸门泄漏兜底: 必须在加载状态看门狗之前跑, 否则后续请求全卡在排队
             try { CloudLadderClient.TickRequestSlotWatchdog(); } catch { }
+            TickBanStatus();
             // 快照因结算失效后的补偿重拉
             TickMyProfileResync();
             // 加载状态兜底: 回调丢失时不至于永久卡在 Loading
@@ -481,6 +573,8 @@ namespace PeakCSR
         // 把本地新刷新的 PB 推到云端 (打完后由面板刷新路径驱动)
         public void SyncPendingPbs()
         {
+            PersonalBestService pb = PersonalBestService.Instance;
+            if (pb != null) pb.EnsureLoadedForCurrentPlayer();
             if (!IsCloudConfigured()) return;
             // 挂起等 Steam 就绪后由 Update 补推
             if (string.IsNullOrEmpty(SafeSteamId()))
@@ -489,8 +583,7 @@ namespace PeakCSR
                 return;
             }
             _pbAwaitSteam = false;
-            PersonalBestService pb = PersonalBestService.Instance;
-            if (pb == null) return;
+            if (pb == null || !pb.IsBoundToCurrentPlayer) return;
             List<PersonalBest> pending = pb.DrainPendingUpload();
             if (pending == null || pending.Count == 0) return;
             StartCoroutine(PushPbsRoutine(pending));
@@ -561,11 +654,21 @@ namespace PeakCSR
                 if (hit.Found && hit.Data != null)
                 {
                     // 归档里的 ELO 是本地乐观结算的结论, 与云端权威结算可能不同
-                    // 分段只有归档有, ELO 只有云端权威, 这里各取所长
                     ApplyCloudEloVerdict(hit.Data, entry);
-                    // 旧归档的群系标签可能受地图轮换影响, 以分段段名为准
+                    // 本地命中也先合并历史行里的作废码/完赛原因/宝石, 异步再去拉云端异常摘要
+                    PostMatchReportBuilder.MergeCloudMeta(hit.Data, entry, null);
                     PostMatchReportBuilder.ApplyRouteSignatureFromSplits(hit.Data);
-                    if (onDone != null) onDone(hit.Data, "local");
+                    // 本地归档缺失异常记录时异步补拉云端 (对手上报的异常只有云端有); 已有则不额外发请求
+                    bool needCloudExtras = IsCloudConfigured() && !string.IsNullOrEmpty(entry.MatchKey)
+                        && (hit.Data.CloudIntegrity.Count == 0 || hit.Data.Integrity == null);
+                    if (needCloudExtras)
+                    {
+                        StartCoroutine(FetchAndMergeCloudExtras(hit.Data, entry, onDone));
+                    }
+                    else if (onDone != null)
+                    {
+                        onDone(hit.Data, "local");
+                    }
                     return;
                 }
             }
@@ -592,12 +695,36 @@ namespace PeakCSR
         }
 
         // 结算应答落地后的战报校正
-        private void ApplySettledVerdictToPostMatch(int authElo)
+        private void ApplySettledVerdictToPostMatch(int authElo, bool forceVoid = false, string verifyMethod = "", string antiBoostBlock = "")
         {
             CsrPostMatchData data = PostMatchSnapshotStore.Last;
             if (data == null) return;
             if (authElo <= 0) return;
 
+            if (!string.IsNullOrEmpty(verifyMethod)) data.VerifyMethod = verifyMethod;
+            if (forceVoid && !data.IsVoid)
+            {
+                // 本地判胜/判负但云端改判作废 (防刷环/变速/核验未通过/对手申报作废): 必须写明原因!
+                data.IsVoid = true;
+                string reasonCode = !string.IsNullOrEmpty(antiBoostBlock)
+                    ? antiBoostBlock : ReportReasonText.ExtractVoidCode(verifyMethod);
+                data.VoidCode = reasonCode;
+                data.AntiBoostNote = reasonCode == "boost_fast_ring" || reasonCode == "boost_volume_cap"
+                    ? ReportReasonText.DescribeVoidReason(reasonCode) : data.AntiBoostNote;
+                data.TotalDelta = 0;
+            }
+            if (data.IsVoid)
+            {
+                string code = ReportReasonText.ExtractVoidCode(verifyMethod);
+                if (!string.IsNullOrEmpty(code) && code != "client_void"
+                    && (string.IsNullOrEmpty(data.VoidCode) || data.VoidCode == "client_void"))
+                {
+                    data.VoidCode = code;
+                }
+                data.Reason = ReportReasonText.ResolveVoidLine(data);
+                data.NewElo = authElo;
+                data.TotalDelta = 0;
+            }
             // 作废局: 分数不动, 但仍要落"已核验"标记, 回看时才分得清作废与未核验
             if (data.IsVoid)
             {
@@ -638,35 +765,65 @@ namespace PeakCSR
                     + " (" + (data.TotalDelta >= 0 ? "+" : "") + data.TotalDelta + ")");
             }
             EventBus.PublishPostMatchRepaint();
+            // 云端权威结论也同步回本地归档, 否则退出重看时又退回本地乐观原因
+            try
+            {
+                LocalReportArchive arch = LocalReportArchive.Instance;
+                if (arch != null) arch.Append(data);
+            }
+            catch { }
+        }
+
+        private IEnumerator FetchAndMergeCloudExtras(CsrPostMatchData data, CsrHistoryEntry entry, Action<CsrPostMatchData, string> onDone)
+        {
+            if (_reportDetailInFlight.Contains(entry.MatchKey))
+            {
+                if (onDone != null) onDone(data, "local");
+                yield break;
+            }
+            _reportDetailInFlight.Add(entry.MatchKey);
+            bool delivered = false;
+            CloudLadderClient.ReportDetailPayload detail = null;
+            try
+            {
+                yield return _client.FetchReportDetail(entry.MatchKey, delegate (CloudLadderClient.ReportDetailPayload d) { detail = d; });
+                PostMatchReportBuilder.MergeCloudMeta(data, entry, detail);
+                if (onDone != null) { delivered = true; onDone(data, "local"); }
+            }
+            finally
+            {
+                _reportDetailInFlight.Remove(entry.MatchKey);
+                if (!delivered && onDone != null) onDone(data, "local");
+            }
         }
 
         private IEnumerator FetchReportDetailRoutine(CsrHistoryEntry entry, Action<CsrPostMatchData, string> onDone)
         {
             _reportDetailInFlight.Add(entry.MatchKey);
+            bool delivered = false;
             try
             {
-                List<CloudSplitDto> mine = null;
-                List<CloudSplitDto> theirs = null;
-                yield return _client.FetchReportDetail(entry.MatchKey, delegate (List<CloudSplitDto> m, List<CloudSplitDto> o)
-                {
-                    mine = m;
-                    theirs = o;
-                });
+                CloudLadderClient.ReportDetailPayload detail = null;
+                yield return _client.FetchReportDetail(entry.MatchKey, delegate (CloudLadderClient.ReportDetailPayload d) { detail = d; });
 
                 CsrPostMatchData data = BuildReportFromHistory(entry);
+                List<CloudSplitDto> mine = detail != null ? detail.Mine : null;
+                List<CloudSplitDto> theirs = detail != null ? detail.Theirs : null;
+                PostMatchReportBuilder.MergeCloudMeta(data, entry, detail);
+                ApplyCloudEloVerdict(data, entry);
                 if (mine != null && mine.Count > 0)
                 {
                     ApplyCloudSplits(data, mine, theirs);
-                    ApplyCloudEloVerdict(data, entry);
                     PcsrLog.LogInfo("[PeakCSR] 战报分段已从云端取回 (" + mine.Count + " 段)。");
-                    if (onDone != null) onDone(data, "cloud");
+                    if (onDone != null) { delivered = true; onDone(data, "cloud"); }
                     yield break;
                 }
-                if (onDone != null) onDone(data, "history");
+                if (onDone != null) { delivered = true; onDone(data, "history"); }
             }
             finally
             {
                 _reportDetailInFlight.Remove(entry.MatchKey);
+                if (!delivered && onDone != null) onDone(BuildReportFromHistory(entry), "history");
             }
         }
 
@@ -1283,6 +1440,55 @@ namespace PeakCSR
             }
         }
 
+        // 滚到底时追加拉取更早的一页历史, 按 MatchKey 去重合并进现有列表
+        public bool TryFetchMoreHistory()
+        {
+            if (!IsCloudConfigured() || _history.Loading || HistoryPageLoading) return false;
+            if (!HasMoreHistory) return false;
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextHistoryPageAt) return false;
+            _nextHistoryPageAt = now + 2f;
+            StartCoroutine(FetchMoreHistoryRoutine());
+            return true;
+        }
+
+        private IEnumerator FetchMoreHistoryRoutine()
+        {
+            string steamId = SafeSteamId();
+            if (string.IsNullOrEmpty(steamId)) yield break;
+            IReadOnlyList<CsrHistoryEntry> cur = _history.Items;
+            if (cur == null || cur.Count == 0) yield break;
+            long beforeMs = cur[cur.Count - 1].SettledAtMs;
+            if (beforeMs <= 0L) yield break;
+
+            HistoryPageLoading = true;
+            List<CsrHistoryEntry> more = null;
+            try
+            {
+                yield return _client.FetchHistoryPage(steamId, beforeMs, delegate (List<CsrHistoryEntry> list) { more = list; });
+            }
+            finally
+            {
+                HistoryPageLoading = false;
+            }
+            if (more == null || more.Count == 0) yield break;
+
+            List<CsrHistoryEntry> merged = new List<CsrHistoryEntry>(cur);
+            HashSet<string> seen = new HashSet<string>();
+            for (int i = 0; i < merged.Count; i++)
+            {
+                if (merged[i] != null && !string.IsNullOrEmpty(merged[i].MatchKey)) seen.Add(merged[i].MatchKey);
+            }
+            for (int i = 0; i < more.Count && merged.Count < MaxHistoryItemsInMemory; i++)
+            {
+                CsrHistoryEntry e = more[i];
+                if (e == null) continue;
+                if (!string.IsNullOrEmpty(e.MatchKey) && !seen.Add(e.MatchKey)) continue;
+                merged.Add(e);
+            }
+            if (merged.Count > cur.Count) _history.ApplyLoaded(merged);
+        }
+
         private IEnumerator PushProfileRoutine(ProfilePushRequest request)
         {
             bool ok = false;
@@ -1361,13 +1567,14 @@ namespace PeakCSR
                     }
                     if (r.IsVoid)
                     {
-                        _cloudStatus = new CloudStatusView { Kind = CloudStatusKind.Voided, Elo = r.AuthElo };
+                        _cloudStatus = new CloudStatusView { Kind = CloudStatusKind.Voided, Elo = r.AuthElo, Detail = r.VerifyMethod };
+                        ApplySettledVerdictToPostMatch(r.AuthElo, true, r.VerifyMethod, r.AntiBoostBlock);
                     }
                     else
                     {
                         _cloudStatus = new CloudStatusView { Kind = CloudStatusKind.Settled, Elo = r.AuthElo, Detail = r.VerifyMethod };
                         // 云端权威分与本地乐观结算不一致时校正战报展示
-                        ApplySettledVerdictToPostMatch(r.AuthElo);
+                        ApplySettledVerdictToPostMatch(r.AuthElo, false, r.VerifyMethod, "");
                     }
                     // 这一局已经由云端收尾, 后续新局可以重新获得补偿重拉额度
                     ResetMyProfileResyncBudget();
