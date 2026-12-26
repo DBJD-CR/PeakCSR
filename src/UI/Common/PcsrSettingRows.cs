@@ -541,6 +541,40 @@ namespace PeakCSR
             _y += 40f + RowGap;
         }
 
+        // 多列动作按钮网格: 按行列号直接定位, 避免行游标推进错误导致叠行
+        public void ActionButtonGrid(string[] labels, Action[] onClicks, int columns = 3, float rowHeight = 44f)
+        {
+            if (labels == null || labels.Length == 0 || onClicks == null) return;
+            int cols = Math.Max(1, columns);
+            const float colGap = 16f;
+            const float rowGap = 12f;
+            float totalW = _width - SidePad * 2f;
+            float btnW = Mathf.Floor((totalW - colGap * (cols - 1)) / cols);
+            float baseY = _y;
+
+            for (int i = 0; i < labels.Length; i++)
+            {
+                int row = i / cols;
+                int col = i % cols;
+                float x = SidePad + col * (btnW + colGap);
+                float top = baseY + row * (rowHeight + rowGap);
+                Button btn = PeakWindowStyle.CreatePill(_host, "FlowGridBtn" + Mathf.RoundToInt(baseY) + "_" + i,
+                    labels[i] ?? "", x, top, btnW, rowHeight, 15f);
+                TextMeshProUGUI label = btn.GetComponentInChildren<TextMeshProUGUI>();
+                if (label != null)
+                {
+                    label.overflowMode = TextOverflowModes.Overflow;
+                    label.textWrappingMode = TextWrappingModes.NoWrap;
+                    label.margin = new Vector4(8f, 0f, 8f, 0f);
+                }
+                Action cb = i < onClicks.Length ? onClicks[i] : null;
+                if (cb != null) btn.onClick.AddListener(new UnityAction(delegate { cb(); }));
+            }
+
+            int rows = (labels.Length + cols - 1) / cols;
+            _y = baseY + rows * rowHeight + (rows - 1) * rowGap + RowGap;
+        }
+
         // 键位显示名: 未绑定给明确文案, 其余直接用 KeyCode 枚举名
         public static string DescribeKey(KeyCode key)
         {
