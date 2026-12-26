@@ -18,7 +18,9 @@ export async function handleReportDetail(url, env) {
     `SELECT m.match_key, s.winner_splits, s.loser_splits, s.updated_at,
             c.winner_curve, c.loser_curve, c.winner_events, c.loser_events,
             c.winner_aff_stats, c.loser_aff_stats,
-            m.winner_steam_id, m.loser_steam_id
+            m.winner_steam_id, m.loser_steam_id,
+            m.verify_method, m.end_reason, m.is_void, m.seed_type,
+            m.winner_delta, m.loser_delta
      FROM settled_matches m
      LEFT JOIN match_splits s ON s.match_key = m.match_key
      LEFT JOIN match_curves c ON c.match_key = m.match_key
@@ -58,10 +60,40 @@ export async function handleReportDetail(url, env) {
   const myAffRaw = iAmWinner ? row.winner_aff_stats : row.loser_aff_stats;
   const oppAffRaw = iAmWinner ? row.loser_aff_stats : row.winner_aff_stats;
 
+  // 双方完整性摘要 (各自上报; 只给参与者看, 不在公开接口暴露)
+  const { results: integrityRows } = await env.DB.prepare(
+    `SELECT submitter_steam_id, exploit_kinds, reason, suspicious, blocking, clock_ratio, flagged_ticks, total_ticks, console_samples
+     FROM match_integrity WHERE match_key = ? ORDER BY created_at ASC`,
+  )
+    .bind(matchKey)
+    .all();
+
+  const integrity = (integrityRows || []).map(function (r) {
+    return {
+      submitterSteamId: String(r.submitter_steam_id || ""),
+      exploitKinds: String(r.exploit_kinds || ""),
+      consoleSamples: String(r.console_samples || ""),
+      reason: String(r.reason || ""),
+      suspicious: !!r.suspicious,
+      blocking: !!r.blocking,
+      clockRatio: Number(r.clock_ratio) || 1,
+      flaggedTicks: Number(r.flagged_ticks) || 0,
+      totalTicks: Number(r.total_ticks) || 0,
+    };
+  });
+
   return jsonResp(
     {
       ok: true,
       found: !!(myRaw && String(myRaw).length > 2),
+      meta: {
+        verifyMethod: row.verify_method || "",
+        endReason: row.end_reason || "",
+        isVoid: !!row.is_void,
+        seedType: row.seed_type === undefined || row.seed_type === null ? -1 : Number(row.seed_type),
+        myDelta: iAmWinner ? row.winner_delta : row.loser_delta,
+      },
+      integrity,
       // 双方都返回, 回看页可以并列对比
       mySplits: safeParse(myRaw),
       oppSplits: safeParse(oppRaw),
