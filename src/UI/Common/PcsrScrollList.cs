@@ -198,6 +198,13 @@ namespace PeakCSR
         // 当前滚动偏移量 (像素), 供使用方同步虚拟起点
         public float ScrollOffset { get { return _scrollY; } }
 
+        // 是否已滚动到距底部不足 rowBuffer 行的位置 (用于历史战绩触底自动翻页)
+        public bool IsNearBottom(int rowBuffer)
+        {
+            if (MaxScroll <= 0f) return _dataCount > 0;
+            return _scrollY >= MaxScroll - Mathf.Max(0, rowBuffer) * Stride;
+        }
+
         // 每行的步进 (行高 + 间距)
         public float RowStride { get { return _rowHeight + _rowGap; } }
 
