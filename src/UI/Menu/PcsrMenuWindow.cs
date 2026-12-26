@@ -1,16 +1,17 @@
+using System.Reflection;
 using PeakCSR.Practice;
 using RankedPeak.Ui.Native;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.UI;
+using Zorro.ControllerSupport;
 
 namespace PeakCSR
 {
-    // 排位中心主窗口骨架: 窗口外框、标题栏与打开/关闭生命周期 (< 250 行)
-    // 内部 5 大业务分区由 RulesetPanel / MatchStatusPanel / LiveQueuePanel /
-    // MatchHistoryPanel / LeaderboardPanel 承担; 语言切换原地刷新不销毁 UI 树
-    public class PcsrMenuWindow : MonoBehaviour
+    // 排位中心主窗口骨架: 窗口外框、标题栏与打开/关闭生命周期
+    // 继承 MenuWindow 以压入游戏原生 INavigationContainer 导航栈, 防止主菜单抢输入框焦点
+    public class PcsrMenuWindow : MenuWindow, Zorro.ControllerSupport.INavigationContainer
     {
         private const float RefreshInterval = 0.2f;
 
@@ -35,11 +36,16 @@ namespace PeakCSR
         private static PcsrMenuWindow _instance;
         public static PcsrMenuWindow Instance { get { return _instance; } }
 
+        private static readonly MethodInfo BaseOpenMethod = typeof(MenuWindow)
+            .GetMethod("Open", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly MethodInfo BaseCloseMethod = typeof(MenuWindow)
+            .GetMethod("Close", BindingFlags.Instance | BindingFlags.NonPublic);
+
         private RectTransform _root;
         private PeakWindowStyle.WindowParts _window;
         private RectTransform _body;
         private bool _built;
-        private bool _open;
+        private bool _modalRegistered;
         private float _nextRefresh;
 
         // 5 大子面板 (练习入口内嵌在 RulesetPanel 的按钮行, 状态复用 MatchStatusPanel)
@@ -52,20 +58,119 @@ namespace PeakCSR
         // 标题栏上的语言切换按钮
         private TMPro.TextMeshProUGUI _langBtnLabel;
         private Button _langBtn;
+        // 收件箱按钮与未读红点
+        private Button _inboxBtn;
+        private GameObject _inboxRedDot;
+        private RectTransform _inboxDotInner;
+        private TextMeshProUGUI _inboxDotLabel;
+        private int _lastUnread = -1;
+        private string _lastUnreadText = "";
 
-        public bool IsOpen { get { return _open; } }
+        public bool IsOpen { get { return isOpen; } }
+
+        // panel 必须是窗口根节点 _root, 绝不能是宿主 PeakCSR_Runtime.gameObject (否则会被基类关窗逻辑整体禁用)
+        public override GameObject panel => _root != null ? _root.gameObject : null;
+        public override bool openOnStart => false;
+        public override bool selectOnOpen => false;
+
+        // 基类以 final virtual 方式实现接口方法, 派生类在基列表重新声明 INavigationContainer 并显式实现以覆盖接口分派
+        int Zorro.ControllerSupport.INavigationContainer.GetContainerPriority() { return 50; }
+
+        GameObject Zorro.ControllerSupport.INavigationContainer.GetDefaultSelection() { return null; }
+
+        bool Zorro.ControllerSupport.INavigationContainer.IsValidSelection(GameObject selection)
+        {
+            return selection != null && _root != null && selection.transform.IsChildOf(_root);
+        }
 
         private void Awake()
         {
             _instance = this;
             EventBus.OnMatchStateChanged += OnMatchStateChanged;
             CsrLoc.OnLanguageChanged += OnLanguageChanged;
+            NotificationCenter.OnChanged += OnNotificationCenterChanged;
         }
 
         private void OnDestroy()
         {
+            ReleaseModalGuard();
             EventBus.OnMatchStateChanged -= OnMatchStateChanged;
             CsrLoc.OnLanguageChanged -= OnLanguageChanged;
+            NotificationCenter.OnChanged -= OnNotificationCenterChanged;
+        }
+
+        private void ReleaseModalGuard()
+        {
+            if (!_modalRegistered) return;
+            _modalRegistered = false;
+            ModalGuard.Closed();
+        }
+
+        protected override void OnOpen()
+        {
+            if (!_modalRegistered)
+            {
+                _modalRegistered = true;
+                ModalGuard.Opened();
+            }
+            CloudPresenceService presence = CloudPresenceService.Instance;
+            if (presence != null) presence.SetPanelOpen(true);
+            UnlockCursorForWindow();
+        }
+
+        protected override void OnClose()
+        {
+            ReleaseModalGuard();
+            CloudPresenceService presence = CloudPresenceService.Instance;
+            if (presence != null) presence.SetPanelOpen(false);
+            RestoreCursorAfterClose();
+        }
+
+        private static System.Reflection.PropertyInfo _windowShowingCursorProp;
+
+        // F10 打开面板时立即呼出自由光标, 并提前写好 GUIManager 状态位供本体 CursorHandler 采用
+        private static void UnlockCursorForWindow()
+        {
+            try
+            {
+                GUIManager gui = GUIManager.instance;
+                if (gui != null)
+                {
+                    if (_windowShowingCursorProp == null)
+                    {
+                        _windowShowingCursorProp = typeof(GUIManager).GetProperty("windowShowingCursor",
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    }
+                    if (_windowShowingCursorProp != null) _windowShowingCursorProp.SetValue(gui, true, null);
+                }
+                if (Cursor.lockState != CursorLockMode.None || !Cursor.visible)
+                {
+                    Cursor.lockState = CursorLockMode.None;
+                    Cursor.visible = true;
+                }
+            }
+            catch { }
+        }
+
+        private static void RestoreCursorAfterClose()
+        {
+            try
+            {
+                // 还有其它菜单/弹窗开着或处于主菜单时交给游戏原生 CursorHandler 决定
+                if (HandbookView.IsAnyOpen || PeakCsrPrompt.IsOpen || InboxView.IsAnyOpen) return;
+                if (GUIManager.InPauseMenu || MenuWindow.AllActiveWindows.Count > 0) return;
+                string scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+                if (LiveChatChannelController.IsMainMenuSceneName(scene)) return;
+
+                Cursor.lockState = CursorLockMode.Locked;
+                Cursor.visible = false;
+            }
+            catch { }
+        }
+
+        private void OnNotificationCenterChanged()
+        {
+            RefreshInboxBadge();
         }
 
         // 进入跑图阶段时自动收起, 但每局只收一次
@@ -88,7 +193,7 @@ namespace PeakCSR
                 _autoClosedForThisMatch = false;
                 return;
             }
-            if (!_open) return;
+            if (!isOpen) return;
             if (_autoClosedForThisMatch) return;
             _autoClosedForThisMatch = true;
             Close();
@@ -107,7 +212,7 @@ namespace PeakCSR
             {
                 _langBtnLabel.text = CsrLoc.Current == CsrLanguage.ZhCn ? "中文 / EN" : "EN / 中文";
             }
-            if (_open) RefreshAll();
+            if (isOpen) RefreshAll();
         }
 
         public static void ShowWindow()
@@ -129,8 +234,13 @@ namespace PeakCSR
                 ShowWindow();
                 return;
             }
-            if (_instance._open) _instance.Close();
+            if (_instance.isOpen) _instance.Close();
             else _instance.Open();
+        }
+
+        protected override void Start()
+        {
+            // 不调用 base.Start(): 基类默认 openOnStart 会立即弹出窗口, 这里保持惰性构建
         }
 
         public void Open()
@@ -138,11 +248,7 @@ namespace PeakCSR
             UiKit.EnsureEventSystem();
             NativeUiFactory.GetCanvas();
 
-            // 面板打开切到高频心跳
-            CloudPresenceService presence = CloudPresenceService.Instance;
-            if (presence != null) presence.SetPanelOpen(true);
-
-            bool wasOpen = _open;
+            bool wasOpen = isOpen;
 
             if (_built && _root == null)
             {
@@ -151,9 +257,10 @@ namespace PeakCSR
             if (!_built) BuildUi();
             if (_root == null) return;
 
+            // 走 MenuWindow.Open 注册进游戏 INavigationContainer 栈
+            BaseOpenMethod.Invoke(this, null);
             _root.gameObject.SetActive(true);
             _root.SetAsLastSibling();
-            _open = true;
             PcsrSfxUi.Opened(wasOpen);
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
@@ -162,33 +269,41 @@ namespace PeakCSR
 
         public void Close()
         {
-            bool wasOpen = _open;
-            if (_root != null) _root.gameObject.SetActive(false);
-            _open = false;
-            PcsrSfxUi.Closed(wasOpen);
-            // 面板关闭降频: 只保留"不让别人看到我消失"的最低上报频率
-            CloudPresenceService presence = CloudPresenceService.Instance;
-            if (presence != null) presence.SetPanelOpen(false);
+            bool wasOpen = isOpen;
+            if (BaseCloseMethod != null) BaseCloseMethod.Invoke(this, null);
+            else if (_root != null) _root.gameObject.SetActive(false);
+            if (wasOpen) PcsrSfxUi.Closed(true);
         }
 
         public void Toggle()
         {
-            if (_open) Close();
+            if (isOpen) Close();
             else Open();
         }
 
-        private void Update()
+        protected override void Update()
         {
-            if (!_open) return;
-            // 手册叠在本窗口之上时, Esc 只关手册
-            if (!HandbookView.IsAnyOpen && Input.GetKeyDown(KeyCode.Escape))
+            // 基类 Update 每帧将本窗口 PushActive 到 NavigationContainerHandler
+            base.Update();
+
+            if (!isOpen) return;
+            // 手册/详情弹窗叠在本窗口之上时, Esc 只关上层弹窗; 输入框消费 Esc 只收起光标不关窗
+            if (!HandbookView.IsAnyOpen && !PeakCsrPrompt.IsOpen && !InboxView.IsAnyOpen && Input.GetKeyDown(KeyCode.Escape))
             {
+                if (Time.frameCount <= PcsrInputFocusGuard.LastInputEscapeFrame + 1) return;
+                ChatInputEscapeCapture.SuppressNextEscape();
                 Close();
                 return;
             }
             if (Time.unscaledTime < _nextRefresh) return;
             _nextRefresh = Time.unscaledTime + RefreshInterval;
             RefreshDynamic();
+        }
+
+        private void LateUpdate()
+        {
+            // GUIManager.LateUpdate 会重算 windowShowingCursor, 这里在其后再次确保窗口期间光标不会被观战控制抢锁
+            if (isOpen) UnlockCursorForWindow();
         }
 
         // =========================================================
@@ -250,6 +365,16 @@ namespace PeakCSR
             profile.onClick.AddListener(new UnityAction(OnMyProfileClicked));
             LocalizedTextBinder.BindPill(profile, "win.btn.profile");
 
+            // 收件箱按钮: 放在语言切换按钮旁边, 带未读红点
+            Button inbox = PeakWindowStyle.CreatePill(
+                _window.TitleBar, "BtnInbox", CsrLoc.T("win.btn.inbox"),
+                250f + 110f + 8f, 20f, 128f, 42f, 18f);
+            UiKit.TintOnBar(inbox);
+            inbox.onClick.AddListener(new UnityAction(OnInboxClicked));
+            LocalizedTextBinder.BindPill(inbox, "win.btn.inbox");
+            _inboxBtn = inbox;
+            BuildInboxRedDot(inbox);
+
             // 语言切换 Pill: 紧挨左侧品牌标题
             Button lang = PeakWindowStyle.CreatePill(
                 _window.TitleBar, "BtnLang", "中文 / EN", 250f, 20f, 110f, 42f, 19f);
@@ -257,6 +382,73 @@ namespace PeakCSR
             lang.onClick.AddListener(new UnityAction(OnLangClicked));
             _langBtn = lang;
             _langBtnLabel = lang.GetComponentInChildren<TMPro.TextMeshProUGUI>(true);
+        }
+
+        private void BuildInboxRedDot(Button host)
+        {
+            if (host == null) return;
+            Image dot = PeakWindowStyle.CreateSurface(
+                (RectTransform)host.transform, "InboxRedDot", new Color(0.92f, 0.2f, 0.18f, 1f), 11);
+            RectTransform rt = (RectTransform)dot.transform;
+            rt.anchorMin = new Vector2(1f, 1f);
+            rt.anchorMax = new Vector2(1f, 1f);
+            rt.pivot = new Vector2(0.5f, 0.5f);
+            rt.anchoredPosition = new Vector2(-2f, 2f);
+            rt.sizeDelta = new Vector2(22f, 22f);
+            dot.raycastTarget = false;
+            _inboxDotInner = rt;
+
+            TextMeshProUGUI label = UiKit.CreateText(
+                rt, "Count", "", 13f, Color.white, 0f, 0f, 22f, 22f);
+            label.alignment = TextAlignmentOptions.Center;
+            label.fontStyle = TMPro.FontStyles.Normal;
+            label.characterSpacing = 0f;
+            label.textWrappingMode = TextWrappingModes.NoWrap;
+            label.overflowMode = TextOverflowModes.Overflow;
+            RectTransform lrt = (RectTransform)label.transform;
+            lrt.anchorMin = Vector2.zero;
+            lrt.anchorMax = Vector2.one;
+            lrt.offsetMin = Vector2.zero;
+            lrt.offsetMax = Vector2.zero;
+            _inboxDotLabel = label;
+
+            _inboxRedDot = dot.gameObject;
+            _lastUnreadText = "";
+            _inboxRedDot.SetActive(false);
+        }
+
+        private void OnInboxClicked()
+        {
+            if (!ClickGuard.Allow("menu.inbox", 1f)) return;
+            InboxView.ShowWindow();
+        }
+
+        private void RefreshInboxBadge()
+        {
+            if (_inboxRedDot == null)
+            {
+                // 通知事件先于面板构建到达时, 在面板建好后兜底补建一次
+                if (_inboxBtn != null) BuildInboxRedDot(_inboxBtn);
+                else return;
+            }
+
+            int unread = NotificationCenter.Instance != null ? NotificationCenter.Instance.UnreadCount : 0;
+            bool show = unread > 0;
+            _lastUnread = unread;
+
+            // 显隐状态每次按真实值校准, 不能用缓存提前 return 导致初始 false 卡死
+            if (_inboxRedDot.activeSelf != show) _inboxRedDot.SetActive(show);
+            if (!show) return;
+
+            string text = unread > 99 ? "99+" : unread.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (text != _lastUnreadText)
+            {
+                _lastUnreadText = text;
+                if (_inboxDotLabel != null) _inboxDotLabel.text = text;
+                float sizeW = unread < 10 ? 22f : (unread < 100 ? 28f : 36f);
+                ((RectTransform)_inboxRedDot.transform).sizeDelta = new Vector2(sizeW, 22f);
+                if (_inboxDotInner != null) _inboxDotInner.sizeDelta = new Vector2(sizeW, 22f);
+            }
         }
 
         private void OnLangClicked()
@@ -304,6 +496,7 @@ namespace PeakCSR
 
         public void RefreshDynamic()
         {
+            RefreshInboxBadge();
             MatchCoordinator mc = MatchCoordinator.Instance;
             // 练习开关的显隐随"计分/练习"模式与练习态变化, 走高频刷新即时反映
             if (_rulesPanel != null) _rulesPanel.RefreshPracticeButton();
