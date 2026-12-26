@@ -149,6 +149,27 @@ namespace PeakCSR
             if (!session.CanInitiateVote) return;
             if (session.VoteLeaveArmed || session.AnyVoteActive) return;
 
+            // 开局短时间内频繁发起换图/平局投票: 计入行为检测
+            try
+            {
+                long elapsed = session.WallClockElapsedMs();
+                if (elapsed > 0L && elapsed < (long)(BehaviorRules.EarlyEndSeconds * 1000f))
+                {
+                    BehaviorPenaltyService svc = BehaviorPenaltyService.Instance;
+                    if (svc != null)
+                    {
+                        BehaviorEventKind ev = kind == PairVoteKind.Draw
+                            ? BehaviorEventKind.EarlyVoteDraw
+                            : BehaviorEventKind.EarlyVoteReroll;
+                        svc.ReportEvent(ev, session.InviteCode + "|" + session.Seed);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 投票行为检测失败 (不影响投票): " + ex.Message);
+            }
+
             if (kind == PairVoteKind.Reroll)
             {
                 System.Random rng = new System.Random(Guid.NewGuid().GetHashCode());
@@ -301,7 +322,8 @@ namespace PeakCSR
                 : MatchSession.RematchLeaveDelaySeconds);
 
             // 作废结算: 幂等, 已出结论时内部直接返回
-            _owner.Settlement.ConcludeVoid(session, CsrLoc.T(profile.VoidReasonKey));
+            _owner.Settlement.ConcludeVoid(session, CsrLoc.T(profile.VoidReasonKey),
+                profile.Kind == PairVoteKind.Reroll ? "reroll_vote" : "draw_vote");
             session.Notify();
         }
 
