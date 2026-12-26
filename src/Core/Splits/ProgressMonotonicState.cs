@@ -6,8 +6,8 @@ namespace PeakCSR
     //   几何归一只由 ProgressProjection 负责 —— 索引取自玩家真实 Center.z,
     //   所以点灯/切段的离散跳变已经在源头消失了, 这里不需要也不允许再做平滑。
     //   本类只做两件事:
-    //     1) 单调不减: 兜住偶发回退 (采样交错/传送瞬间), 且这个值会同步给对手
-    //     2) 只有确认登顶才允许置 1.0
+    //     1) 削抖跟随: 吸收 0.2% 以内的采样噪声, 真实回落如实反映
+    //     2) 只有确认登顶才允许置 1.0 (峰值由独立的观测峰值记录)
     public static class ProgressMonotonicState
     {
         // 警告输出汇点: 由 Boot 层注入 (Core 不反向依赖 Plugin), 未注入时静默
@@ -51,7 +51,8 @@ namespace PeakCSR
         // 契约是"观测到的峰值": 完赛强制出来的 1.0 不算观测值, 只有真采样到才算
         public static float PeakReported { get { return _hasObserved ? _observedPeak : 0f; } }
 
-        // 对外展示/上报用的进度 (确认完赛后为 1.0)
+        // 对外展示/上报用的当前进度 (会跟随真实回落; 确认完赛后为 1.0)
+        // 需要本局最高进度时用 PeakReported, 不要用这个
         public static float ReportedProgress { get { return _hasLast ? _lastReported : 0f; } }
 
         // value:    已经过几何修正的进度 (ProgressProjection 或 RANKED 兜底值)
@@ -119,7 +120,7 @@ namespace PeakCSR
                 return 1f;
             }
 
-            // 天底切换: 一次性放行回落, 用真实值重设基准, 之后继续单调
+            // 天底切换: 一次性放行回落, 用真实值重设基准, 之后回到削抖跟随
             if (_allowOneRollback)
             {
                 _allowOneRollback = false;
@@ -127,9 +128,11 @@ namespace PeakCSR
                 return value;
             }
 
-            // 单调不减: 只接受上升, 任何回落都保持上一次上报值
-            // 天底切换的合法回落已在上方由 _allowOneRollback 放行
+            // 削抖跟随: 只吸收 0.2% 以内的偶发抖动, 真实回落 (绕路/摔落) 必须跟着实时值走。
+            // 单调峰值语义由 _observedPeak / PeakReported 独立承担, 不受这里回落影响。
+            const float Tolerance = 0.002f;
             if (value > _lastReported) _lastReported = value;
+            else if (value < _lastReported - Tolerance) _lastReported = value;
             return _lastReported;
         }
 
