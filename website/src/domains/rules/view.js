@@ -5,7 +5,7 @@ import { gradePill } from "../../core/grade.js";
 export function rulesPage() {
   const formatRows = [0, 1, 2].map((key) => {
     const info = formatInfo(key);
-    const mult = key === 0 ? "1.00x（菜鸟新人 0.75x）" : key === 1 ? "随天阶 1.06x ~ 1.75x" : "0.22x × 天阶倍率；火山/雾沼再 × 1.80x";
+    const mult = key === 0 ? "1.00x（菜鸟新人 0.75x）" : key === 1 ? "随天阶 1.06x ~ 1.75x" : "按路线倍率再乘天阶倍率";
     return `<tr><td><strong>${esc(info.full)}</strong></td><td>${esc(info.note)}</td><td class="mono">${mult}</td></tr>`;
   }).join("");
 
@@ -59,7 +59,7 @@ export function rulesPage() {
           <li><strong>单群系冲刺天阶映射</strong>：天阶 4 按天阶 3 倍率（1.18x）、天阶 8 按天阶 7 倍率（1.60x）计算，其他赛制不受影响。</li>
           <li><strong>进度补偿</strong>：胜者领先幅度越大奖励越高；败者爬得越多扣得越少（高分 1650+ 取消完成度减免）。</li>
           <li><strong>获胜保底</strong>：胜者存在最低加分明细，不随赛制倍率缩放。</li>
-          <li><strong>防刷分</strong>：分差超过 650 权重减半；30 分钟内同对手超过 3 局记 0 ELO；重复匹配同对手权重衰减。</li>
+          <li><strong>防刷分</strong>：分差超过 650 权重减半；以本局开赛时刻往前 20 分钟内已结算对局计，第 3 局权重减半、第 4 局起记 0 ELO。</li>
           <li><strong>定级赛</strong>：前 10 场为定级期，初始种子分由原版 RANKED 软折算（850 ~ 1500）。</li>
           <li><strong>作废局</strong>：双方均不加分、不计胜负，例如双方几乎同时登顶（差 ≤ 16ms）或连接中断。</li>
         </ul>
@@ -89,6 +89,7 @@ export function rulesPage() {
     <div class="rules-body">
       <ul class="rule-list">
         <li><strong>全山标准 PB</strong>：全山标准局的最快完赛用时，并记录平均用时与完赛次数。</li>
+        <li><strong>平均速通榜门槛</strong>：全服速通榜的平均视图（含群系榜首概览）需至少 <strong>10</strong> 次有效样本才可上榜；最佳视图与 BPT 不受此限制。</li>
         <li><strong>天阶 PB</strong>：天阶 7 与天阶 8 的全山登顶用时。</li>
         <li><strong>单群系冲刺 PB</strong>：10 个可采集群系各自的冲刺最快用时。</li>
         <li><strong>赛段 PB</strong>：每个群系赛段的单段用时，用于 BPT 推算与战后战报对比。</li>
@@ -110,7 +111,7 @@ export function rulesPage() {
         <ul class="rule-list">
           <li>排位局禁止复活，阵亡、投降或未登顶退图即判负（DNF）。</li>
           <li>开赛 15 秒后支持 30 秒双人投票换图 / 平局，通过即本局作废不计分。</li>
-          <li>结算前全程盲打遮蔽，参赛视角强制隐藏对手幽灵、道具与额外体力条。</li>
+          <li>结算前全程盲打遮蔽，参赛视角强制隐藏对手 3D 幽灵与物品栏。</li>
           <li>双方客户端签名共识 + 原版 RankedPeak 后端交叉验证 + 完整性摘要校验。</li>
           <li>自定义规则房间、未授权模组与异常完整性（如强制胜利 / 传送）将被拦截并作废。</li>
         </ul>
@@ -119,7 +120,7 @@ export function rulesPage() {
         <h3>PCSR 昵称与展示名</h3>
         <ul class="rule-list">
           <li>展示名口径为 <strong>PCSR 昵称 &gt; Steam 名 &gt; 匿名攀登者</strong>，所有榜单、战报与资料卡统一使用。</li>
-          <li>PCSR 昵称 2–16 个字符，支持字母、数字、空格与 <span class="mono">_ - . ·</span>，全服唯一，24 小时可改一次。</li>
+          <li>PCSR 昵称 2–16 个字符，支持字母、数字、空格与 <span class="mono">_ - . ·</span>，全服唯一，每 31 天（一个月）可改一次。</li>
           <li>留空即沿用 Steam 昵称；昵称与个人档案可在游戏内「玩家档案 → 偏好设置」中修改。</li>
           <li>网站、游戏内面板、战报与聊天系统消息均以同一套 PCSR 昵称口径展示。</li>
         </ul>
