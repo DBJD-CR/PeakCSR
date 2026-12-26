@@ -22,18 +22,19 @@ export function hero(stats, leader, presence = null) {
   const highest = leader ? integer(leader.elo) : 0;
   const leaderTier = leader ? tierInfo(leader.tier).name : "尚未定段";
   const online = presence ? integer(presence.online) : 0;
+  const lobby = presence ? integer(presence.lobby) : 0;
   const waiting = presence ? integer(presence.waiting) : 0;
   const active = presence ? integer(presence.active) : 0;
   const spectating = presence ? integer(presence.spectating) : 0;
   const liveBadges = presence
-    ? `<span class="live-badge"><span class="dot dot-wait" aria-hidden="true"></span>匹配 <strong>${waiting}</strong></span><span class="live-badge"><span class="dot dot-active" aria-hidden="true"></span>激战 <strong>${active}</strong></span><span class="live-badge"><span class="dot dot-spectate" aria-hidden="true"></span>观战 <strong>${spectating}</strong></span>`
+    ? `<span class="live-badge"><span class="dot dot-lobby" aria-hidden="true"></span>大厅 <strong>${lobby}</strong></span><span class="live-badge"><span class="dot dot-wait" aria-hidden="true"></span>匹配 <strong>${waiting}</strong></span><span class="live-badge"><span class="dot dot-active" aria-hidden="true"></span>激战 <strong>${active}</strong></span><span class="live-badge"><span class="dot dot-spectate" aria-hidden="true"></span>观战 <strong>${spectating}</strong></span>`
     : "<span>等待在线数据</span>";
   return `<section class="hero enter" aria-labelledby="hero-title">
     <div class="hero-band"><span class="hero-kicker">PEAK · PCSR 1V1 LIVE RANKED</span><span class="hero-edition">BASECAMP / LIVE</span></div>
     <div class="hero-body">
       ${landscape()}
       <div class="hero-copy">
-        <h1 class="hero-title" id="hero-title" translate="no">Peak<span>CSR</span></h1>
+        <h1 class="hero-title" id="hero-title" translate="no"><span class="brand-accent">P</span>eak<span>CSR</span></h1>
         <h2 class="hero-tagline">冲线，直到山顶。</h2>
         <p class="hero-description">PEAK 1v1 实时排位天梯。每一次胜负都刻进山路，每一位攀登者都有自己的高度。</p>
         <div class="hero-actions">
@@ -45,7 +46,7 @@ export function hero(stats, leader, presence = null) {
     <div class="perforation" aria-hidden="true"></div>
     <div class="hero-metrics" aria-label="PCSR 天梯核心数据">
       <div class="hero-metric"><span class="hero-metric-label">当前最高 ELO</span><strong class="hero-metric-value">${highest}</strong><span class="hero-metric-name">${esc(name)} · ${esc(leaderTier)}</span></div>
-      <div class="hero-metric"><span class="hero-metric-label">此刻实时在线</span><strong class="hero-metric-value">${online}</strong><span class="hero-metric-name">${online > 0 ? `激战 ${active} · 匹配 ${waiting} · 观战 ${spectating}` : "大本营暂静，等你开局"}</span></div>
+      <div class="hero-metric"><span class="hero-metric-label">此刻实时在线</span><strong class="hero-metric-value">${online}</strong><span class="hero-metric-name">${online > 0 ? `大厅 ${lobby} · 激战 ${active} · 匹配 ${waiting} · 观战 ${spectating}` : "大本营暂静，等你开局"}</span></div>
       <div class="hero-metric"><span class="hero-metric-label">24 小时对局</span><strong class="hero-metric-value">${integer(stats.matchesLast24h)}</strong><span class="hero-metric-name">场新战报 · 累计 ${integer(stats.totalMatches)} 场</span></div>
     </div>
   </section>
