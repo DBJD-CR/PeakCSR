@@ -94,7 +94,7 @@ export function matchCard(match, { highlighted = false } = {}) {
     : `<span class="mcard-reason">${esc(resolveEndReason(match))}</span>`;
 
   return `<article class="mcard${highlighted ? " is-highlight" : ""}" data-match-key="${esc(key)}">
-    <div class="mcard-main" role="button" tabindex="0" aria-expanded="false">
+    <div class="mcard-main">
       <div class="mcard-side is-win">
         <a class="mcard-name" href="#/player/${encodeURIComponent(match.winnerSteamId)}">${esc(wName)}</a>
         <div class="mcard-elo mono">${wEloHtml}</div>
@@ -109,7 +109,7 @@ export function matchCard(match, { highlighted = false } = {}) {
           ${outcomeHtml}
           ${renderMatchTimeHtml(match.settledAt)}
         </div>
-        <span class="mcard-chevron" aria-hidden="true">${icon("chevron")}</span>
+        <button type="button" class="mcard-chevron" aria-expanded="false" aria-label="展开对局详情">${icon("chevron")}</button>
       </div>
     </div>
     <div class="mcard-drawer" aria-hidden="true" inert><div class="mcard-drawer-clip"></div></div>
@@ -127,16 +127,16 @@ export function matchFeed(matches, { highlightKey = "" } = {}) {
 export function matchesSummaryStrip(matches) {
   const list = Array.isArray(matches) ? matches : [];
   if (!list.length) return "";
-  // 最快冲线与平均完赛用时默认按「标准玩法 + 全山标准」口径统计
-  const standard = list.filter((m) => Number(m.format) === 0 && Number(m.playstyle || 0) === 0);
-  const timed = standard.filter((m) => Number(m.durationMs) > 0);
-  const fastest = timed.reduce((best, m) => (!best || Number(m.durationMs) < Number(best.durationMs) ? m : best), null);
-  const avgMs = timed.length ? Math.round(timed.reduce((sum, m) => sum + Number(m.durationMs), 0) / timed.length) : 0;
+  // 最快冲线按「标准玩法 + 全山标准」口径; 平均完赛用时统计除单群系冲刺外的全部赛制与玩法完赛
+  const standard = list.filter((m) => Number(m.format) === 0 && Number(m.playstyle || 0) === 0 && Number(m.durationMs) > 0);
+  const nonSprintTimed = list.filter((m) => Number(m.format) !== 2 && Number(m.durationMs) > 0 && !m.isVoid);
+  const fastest = standard.reduce((best, m) => (!best || Number(m.durationMs) < Number(best.durationMs) ? m : best), null);
+  const avgMs = nonSprintTimed.length ? Math.round(nonSprintTimed.reduce((sum, m) => sum + Number(m.durationMs), 0) / nonSprintTimed.length) : 0;
   const pureCount = list.filter((m) => Number(m.playstyle) === 1).length;
   const hardcoreCount = list.filter((m) => Number(m.format) === 1).length;
   return `<div class="matches-kpis">
     <div class="matches-kpi"><span>最快冲线</span><strong class="matches-kpi-clock">${fastest ? renderClockHtml(fastest.durationMs) : "—"}</strong><small>${fastest ? `${esc(fastest.winnerName)} · 全山标准` : "暂无计时"}</small></div>
-    <div class="matches-kpi"><span>平均完赛用时</span><strong class="matches-kpi-clock">${avgMs > 0 ? renderClockHtml(avgMs) : "—"}</strong><small>${timed.length} 场全山标准完赛</small></div>
+    <div class="matches-kpi" data-tip="平均完赛用时" data-tip-sub="统计全山标准与高难天阶的完赛用时（含所有玩法），不含单群系冲刺"><span>平均完赛用时</span><strong class="matches-kpi-clock">${avgMs > 0 ? renderClockHtml(avgMs) : "—"}</strong><small>${nonSprintTimed.length} 场完赛 · 不含单群系冲刺</small></div>
     <div class="matches-kpi"><span>高难天阶</span><strong>${hardcoreCount}</strong><small>占比 ${Math.round((hardcoreCount / list.length) * 100)}%</small></div>
     <div class="matches-kpi"><span>纯体术</span><strong>${pureCount}</strong><small>占比 ${Math.round((pureCount / list.length) * 100)}%</small></div>
   </div>`;
