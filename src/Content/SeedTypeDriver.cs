@@ -31,6 +31,9 @@ namespace PeakCSR
         public static string PracticeSummary { get; private set; } = "";
         public static string PracticeGemName { get; private set; } = "";
 
+        // 供倒计时覆盖层读取的最近一次排位预测宝石类型 (-1 = 尚未预测)
+        public static int LastSeedType { get; private set; } = SeedTypePredictor.Unknown;
+
         private void Update()
         {
             bool practiceHandled = TryPractice();
@@ -148,6 +151,7 @@ namespace PeakCSR
                 _gaveUp = false;
                 _sessionStart = Time.unscaledTime;
                 _nextTry = 0f;
+                LastSeedType = SeedTypePredictor.Unknown;
             }
             if (_announced || _gaveUp) return;
 
@@ -174,6 +178,7 @@ namespace PeakCSR
             }
 
             _announced = true;
+            LastSeedType = seedType;
             try
             {
                 PcsrLog.LogInfo("[PeakCSR] 宝石分布预测: " + summary + " | " + diag);
@@ -202,6 +207,7 @@ namespace PeakCSR
             _gaveUp = false;
             _sessionStart = 0f;
             _nextTry = 0f;
+            LastSeedType = SeedTypePredictor.Unknown;
         }
 
         private void ResetPractice()
