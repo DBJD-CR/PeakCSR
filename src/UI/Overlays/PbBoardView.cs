@@ -30,6 +30,8 @@ namespace PeakCSR
         private const float GridTotalH = GridCellH * GridRows + GridGapY;
         private const float TableTopBase = GridTopY;
         private const float TableTopWithGrid = GridTopY + GridTotalH + 14f;
+        private const float BptRuleTop = TableTopBase - 2f;
+        private const float BptRuleH = 26f;
 
         // 列表列坐标 (相对内容区左边缘)
         private const float ColRankX = 0f;
@@ -42,6 +44,9 @@ namespace PeakCSR
         private const float ColAuxW = 160f;
         private const float ColFinX = 770f;
         private const float ColFinW = 140f;
+        private const float ColRouteX = 600f;
+        private const float ColRouteW = 622f;
+        private const string RouteInkHex = "233444";
 
         private const float FlagGap = 6f;
         private const float NameInset = FlagSprites.IconWidth + FlagGap;
@@ -85,6 +90,11 @@ namespace PeakCSR
             "win.pbb.col.achieved", "win.pbb.col.finishes"
         };
         private TextMeshProUGUI _headerTimeCell;
+        private TextMeshProUGUI _headerAuxCell;
+        private TextMeshProUGUI _headerFinCell;
+        private TextMeshProUGUI _headerRouteCell;
+        private GameObject _bptRuleGo;
+        private TextMeshProUGUI _bptRuleLabel;
 
         private readonly List<RowWidgets> _rows = new List<RowWidgets>();
         private readonly List<PbBoardEntry> _entries = new List<PbBoardEntry>();
@@ -110,6 +120,7 @@ namespace PeakCSR
             public TextMeshProUGUI Time;
             public TextMeshProUGUI Aux;
             public TextMeshProUGUI Finishes;
+            public TextMeshProUGUI Route;
         }
 
         public static void ShowWindow()
@@ -143,6 +154,7 @@ namespace PeakCSR
             RefreshControlText();
             RefreshGridLabels();
             FillGridData();
+            RefreshTableTop();
             Refresh();
         }
 
@@ -324,8 +336,19 @@ namespace PeakCSR
             MakeHeaderCell(body, "HeadRank", ColRankX, ColRankW, "win.pbb.col.rank");
             MakeHeaderCell(body, "HeadPlayer", ColNameX, ColNameW, "win.pbb.col.player");
             _headerTimeCell = MakeHeaderCell(body, "HeadTime", ColTimeX, ColTimeW, "win.pbb.col.time_best");
-            MakeHeaderCell(body, "HeadAux", ColAuxX, ColAuxW, "win.pbb.col.achieved");
-            MakeHeaderCell(body, "HeadFin", ColFinX, ColFinW, "win.pbb.col.finishes");
+            _headerAuxCell = MakeHeaderCell(body, "HeadAux", ColAuxX, ColAuxW, "win.pbb.col.achieved");
+            _headerFinCell = MakeHeaderCell(body, "HeadFin", ColFinX, ColFinW, "win.pbb.col.finishes");
+            _headerRouteCell = MakeHeaderCell(body, "HeadRoute", ColRouteX, ColRouteW, "win.pbb.col.route");
+
+            Image ruleBg = PeakWindowStyle.CreateSurface(body, "BptRuleBar", PeakWindowStyle.BoxFill, 8);
+            NativeUiFactory.Place((RectTransform)ruleBg.transform, 26f, BptRuleTop, inner, BptRuleH);
+            ruleBg.raycastTarget = false;
+            _bptRuleGo = ruleBg.gameObject;
+            _bptRuleLabel = UiKit.CreateText(ruleBg.transform as RectTransform, "RuleText", "", 15f,
+                PeakWindowStyle.TextPrimary, 10f, 1f, inner - 20f, BptRuleH - 2f);
+            _bptRuleLabel.textWrappingMode = TextWrappingModes.NoWrap;
+            _bptRuleLabel.overflowMode = TextOverflowModes.Ellipsis;
+            _bptRuleGo.SetActive(false);
 
             float listTop = headY + 30f;
             float listH = h - titleH - listTop - 30f;
@@ -340,7 +363,6 @@ namespace PeakCSR
 
             _lblEmpty = UiKit.CreateText(body, "PbBoardEmpty", CsrLoc.T("win.pbb.empty"),
                 20f, PeakWindowStyle.TextMuted, 26f, listTop + 14f, inner, 30f);
-            LocalizedTextBinder.Bind(_lblEmpty, "win.pbb.empty");
         }
 
         private TextMeshProUGUI MakeHeaderCell(RectTransform body, string name, float relX, float relW, string locKey)
@@ -412,6 +434,7 @@ namespace PeakCSR
                 rw.Time = MakeCell(rowRt, "Time", ColTimeX, ColTimeW, 20f);
                 rw.Aux = MakeCell(rowRt, "Aux", ColAuxX, ColAuxW, 17f);
                 rw.Finishes = MakeCell(rowRt, "Fin", ColFinX, ColFinW, 17f);
+                rw.Route = MakeCell(rowRt, "Route", ColRouteX, ColRouteW, 16f);
                 _rows.Add(rw);
             }
         }
@@ -434,9 +457,17 @@ namespace PeakCSR
 
         // ===== 交互 =====
 
+        private bool IsBptKind()
+        {
+            return _kind == BoardKind.Bpt;
+        }
+
         private void OnKindClicked(int index)
         {
-            _kind = (BoardKind)index;
+            BoardKind nextKind = (BoardKind)index;
+            // BPT 只有最佳视图语义: 切到 BPT 时强制回到最佳
+            if (nextKind == BoardKind.Bpt && _averages) _averages = false;
+            _kind = nextKind;
             RefreshControlText();
             RefreshGridVisibility();
             RefreshHeaderText();
@@ -452,6 +483,7 @@ namespace PeakCSR
 
         private void OnViewClicked(bool average)
         {
+            if (IsBptKind()) return;
             if (_averages == average) return;
             _averages = average;
             RefreshControlText();
@@ -530,7 +562,7 @@ namespace PeakCSR
             string kind = CurrentKindWire();
             int subKey = CurrentSubKey();
             int playstyle = (int)_playstyle;
-            bool avg = _averages;
+            bool avg = _averages && !IsBptKind();
             Refresh();
             svc.FetchPbBoard(kind, subKey, playstyle, avg, delegate (PbBoardResult res)
             {
@@ -589,11 +621,15 @@ namespace PeakCSR
                     else
                     {
                         string clock = CloudLadderClient.FormatRefreshClock(_refreshedAtMs);
-                        _lblMeta.text = CsrLoc.T("win.pbb.updated", _entries.Count, clock);
+                        bool isAvg = _averages && !IsBptKind();
+                        _lblMeta.text = CsrLoc.T("win.pbb.updated", _entries.Count, clock)
+                            + (isAvg ? CsrLoc.T("win.pbb.avg_min_samples") : "");
                     }
                 }
                 if (_lblEmpty != null)
                 {
+                    bool isAvg = _averages && !IsBptKind();
+                    _lblEmpty.text = CsrLoc.T(isAvg ? "win.pbb.empty_avg" : "win.pbb.empty");
                     _lblEmpty.gameObject.SetActive(!_loading && string.IsNullOrEmpty(_error) && _entries.Count == 0);
                 }
                 if (_list == null) return;
@@ -607,6 +643,7 @@ namespace PeakCSR
             string mySteamId = "";
             try { mySteamId = SteamIdentity.GetSteamId64(); } catch { }
             int first = _list != null ? _list.VisibleStartIndex : 0;
+            bool isBpt = IsBptKind();
 
             for (int i = 0; i < _rows.Count; i++)
             {
@@ -621,6 +658,10 @@ namespace PeakCSR
                     if (rw.Stripe.enabled != striped) rw.Stripe.enabled = striped;
                 }
 
+                UiKit.SetActive(rw.Route, isBpt && has);
+                UiKit.SetActive(rw.Aux, !isBpt && has);
+                UiKit.SetActive(rw.Finishes, !isBpt && has);
+
                 if (!has)
                 {
                     if (rw.Rank != null) rw.Rank.text = "";
@@ -628,6 +669,7 @@ namespace PeakCSR
                     if (rw.Time != null) rw.Time.text = "";
                     if (rw.Aux != null) rw.Aux.text = "";
                     if (rw.Finishes != null) rw.Finishes.text = "";
+                    if (rw.Route != null) rw.Route.text = "";
                     if (rw.Flag != null) rw.Flag.enabled = false;
                     SetNameInset(rw, false);
                     continue;
@@ -655,6 +697,13 @@ namespace PeakCSR
 
                 string timeText = e.ValueMs > 0 ? CsrFormat.FormatClockMs(e.ValueMs) : "--:--.---";
                 if (rw.Time != null) rw.Time.text = PcsrColors.WrapNum(PcsrColors.Positive, timeText);
+
+                // BPT 是赛段 PB 拼合的理论值, 右侧改展示最优群系组合
+                if (isBpt)
+                {
+                    if (rw.Route != null) rw.Route.text = FormatBptRoute(e);
+                    continue;
+                }
 
                 if (_averages)
                 {
@@ -699,15 +748,20 @@ namespace PeakCSR
                 PeakWindowStyle.SetPillText(_btnPlayPure, CsrLoc.T("win.pbb.playstyle.purebody"));
                 PeakWindowStyle.SetPillSelected(_btnPlayPure, _playstyle == PcsrPlaystyle.PureBody);
             }
+            bool isBpt = IsBptKind();
             if (_btnViewBest != null)
             {
+                UiKit.SetActive(_btnViewBest, true);
+                _btnViewBest.interactable = !isBpt;
                 PeakWindowStyle.SetPillText(_btnViewBest, CsrLoc.T("win.pbb.view.best"));
                 PeakWindowStyle.SetPillSelected(_btnViewBest, !_averages);
             }
             if (_btnViewAvg != null)
             {
+                UiKit.SetActive(_btnViewAvg, true);
+                _btnViewAvg.interactable = !isBpt;
                 PeakWindowStyle.SetPillText(_btnViewAvg, CsrLoc.T("win.pbb.view.avg"));
-                PeakWindowStyle.SetPillSelected(_btnViewAvg, _averages);
+                PeakWindowStyle.SetPillSelected(_btnViewAvg, _averages && !isBpt);
             }
         }
 
@@ -724,9 +778,67 @@ namespace PeakCSR
                 for (int i = 0; i < _gridEntries.Length; i++) _gridEntries[i] = null;
                 FillGridData();
             }
-            // 表格区域跟随网格显隐伸缩
-            float top = show ? TableTopWithGrid : TableTopBase;
+            RefreshTableTop();
+        }
+
+        private void RefreshTableTop()
+        {
+            bool isBpt = IsBptKind();
+            if (_bptRuleGo != null && _bptRuleGo.activeSelf != isBpt) _bptRuleGo.SetActive(isBpt);
+            if (isBpt && _bptRuleLabel != null) _bptRuleLabel.text = BuildBptRuleText();
+            float top = HasGrid() ? TableTopWithGrid : (isBpt ? BptRuleTop + BptRuleH + 8f : TableTopBase);
             ApplyTableTop(top);
+        }
+
+        private static string ColoredBiomeTag(int biome)
+        {
+            bool zh = CsrLoc.Current == CsrLanguage.ZhCn;
+            string swatch = "<color=#" + PcsrBiomes.HexOf(biome) + ">●</color>";
+            return swatch + PcsrColors.Wrap(RouteInkHex, PcsrBiomes.Label(biome, zh));
+        }
+
+        private static string BuildBptRuleText()
+        {
+            return PcsrColors.Wrap(PcsrColors.Muted, CsrLoc.T("win.pbb.rule_label"))
+                + ColoredBiomeTag(0)
+                + "  →  " + ColoredBiomeTag(1) + "/" + ColoredBiomeTag(2)
+                + "  →  " + ColoredBiomeTag(3) + "/" + ColoredBiomeTag(4)
+                + "  →  (" + ColoredBiomeTag(5) + "+" + ColoredBiomeTag(6) + ")"
+                + CsrLoc.T("win.pbb.rule_or") + "(" + ColoredBiomeTag(7) + "+" + ColoredBiomeTag(8) + ")";
+        }
+
+        private static string FormatBptRoute(PbBoardEntry e)
+        {
+            if (e == null || e.Segments.Count == 0)
+                return PcsrColors.Wrap(PcsrColors.Muted, CsrLoc.T("win.pbb.route_pending"));
+
+            // 按 4 个互斥层分组: 1 / 1 / 1 / 2 段, 组内 + 相连, 组间 → 相连
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            int cursor = 0;
+            int[] groupSizes = { 1, 1, 1, 2 };
+            for (int g = 0; g < groupSizes.Length && cursor < e.Segments.Count; g++)
+            {
+                int end = cursor + groupSizes[g];
+                if (end > e.Segments.Count) end = e.Segments.Count;
+                if (g > 0) sb.Append(" <color=#5A6270>→</color> ");
+                for (int i = cursor; i < end; i++)
+                {
+                    if (i > cursor) sb.Append(" <color=#5A6270>+</color> ");
+                    PbBoardRouteItem seg = e.Segments[i];
+                    sb.Append(ColoredBiomeTag(seg.Biome)).Append(' ')
+                        .Append(PcsrColors.WrapNum(PcsrColors.Muted, FormatShortSplitMs(seg.Ms)));
+                }
+                cursor = end;
+            }
+            return sb.ToString();
+        }
+
+        private static string FormatShortSplitMs(long ms)
+        {
+            long tenths = ms > 0 ? ms / 100 : 0;
+            long minutes = tenths / 600;
+            long seconds = (tenths % 600) / 10;
+            return minutes + ":" + seconds.ToString("00") + "." + (tenths % 10);
         }
 
         private void ApplyTableTop(float top)
@@ -762,10 +874,15 @@ namespace PeakCSR
             {
                 if (_headerCells[i] != null) _headerCells[i].text = CsrLoc.T(_headerKeys[i]);
             }
+            bool isBpt = IsBptKind();
             if (_headerTimeCell != null)
             {
-                _headerTimeCell.text = CsrLoc.T(_averages ? "win.pbb.col.time_avg" : "win.pbb.col.time_best");
+                string key = isBpt ? "win.pbb.col.time_bpt" : (_averages ? "win.pbb.col.time_avg" : "win.pbb.col.time_best");
+                _headerTimeCell.text = CsrLoc.T(key);
             }
+            if (_headerAuxCell != null) UiKit.SetActive(_headerAuxCell, !isBpt);
+            if (_headerFinCell != null) UiKit.SetActive(_headerFinCell, !isBpt);
+            if (_headerRouteCell != null) UiKit.SetActive(_headerRouteCell, isBpt);
         }
 
         private void RefreshGridLabels()
