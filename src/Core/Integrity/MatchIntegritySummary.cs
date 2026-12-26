@@ -50,6 +50,10 @@ namespace PeakCSR
         // 软证据: 只标记不阻断, 因为远端同步与版本差异都能造出同样的现象
         public string[] ForeignItemSamples = new string[0];
 
+        // 控制台指令样本 (形如 "Character.InfiniteStamina via Foo.Bar", 最多 8 条)
+        // 软证据: 仅用于定位触发了哪个控制台方法, 不改变可疑判定口径
+        public string[] ConsoleSamples = new string[0];
+
         // 关键事件计数 (来自 IntegrityReport.events)
         public int ForceWinEvents;
         public int WarpEvents;
@@ -146,7 +150,10 @@ namespace PeakCSR
             // 时钟异常只标记不阻断
             Mark(ClockMismatchTicks > 0 || Math.Abs(ClockRatio - 1.0) > 0.02, "clock_mismatch");
 
-            if (TotalTicks > 0 && (double)FlaggedTicks / TotalTicks > FlaggedRatioThreshold)
+            bool concreteFlag = TeleportTicks > 0 || FlightTicks > 0 || KinematicTicks > 0
+                || SpeedImpossibleTicks > 0 || StaminaNoDrainTicks > 0 || StaminaOverMaxTicks > 0
+                || TimeScaleTicks > 0 || ClockMismatchTicks > 0;
+            if (concreteFlag && TotalTicks > 0 && (double)FlaggedTicks / TotalTicks > FlaggedRatioThreshold)
             {
                 Mark(true, "flagged_ratio");
             }
