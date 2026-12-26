@@ -18,12 +18,23 @@ const (
 	rankedCountdownDelay    = 10 * time.Second
 	rankedLoadingForceStart = 45 * time.Second
 	rankedLobbyIdleTTL      = 10 * time.Minute
-	rankedInviteAlphabet    = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-	rankedInviteLen         = 6
+	// 选手超过 2 分钟无任何 HTTP/WS 活跃且没有在线 WS 连接, 视为已离线离场并回收
+	rankedRunnerStaleTTL = 2 * time.Minute
+	// 任何房间硬存活上限 4 小时, 杜绝永久残留
+	rankedRoomMaxAge = 4 * time.Hour
+	// 计分房 running 只剩不足 2 名选手时的自动收房宽限
+	rankedSoloRunningGrace = 60 * time.Second
+	// removed 墓碑仅用于区分"重进"与"首次加入", 不应无限累积在内存中
+	rankedRemovedTombTTL = 10 * time.Minute
+	rankedInviteAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	rankedInviteLen      = 6
+	// 结算核验归档保留时长: 房间关闭后仍可供 Cloudflare 回查房态
+	rankedArchiveTTL = 30 * time.Minute
 )
 
 var (
 	errRoomNotFound    = errors.New("race not found")
+	errPcsrRoomOnly    = errors.New("pcsr magic autoEndMs required")
 	errRaceNotJoinable = errors.New("race not joinable")
 	errRaceFull        = errors.New("race full")
 	errOnlyHost        = errors.New("only host can perform this action")
@@ -34,6 +45,7 @@ var (
 	errSpectatorsOff   = errors.New("spectating not allowed")
 	errAlreadyRacing   = errors.New("you are racing in it")
 	errRaceOver        = errors.New("race is over")
+	errNeedOpponent    = errors.New("need at least two players to start")
 )
 
 // rankedError 携带 RANKED 客户端可识别的错误码 (run.err.*) 与附加字段。
@@ -64,6 +76,7 @@ type rankedParticipant struct {
 	steamID      string
 	name         string
 	state        string
+	finishReason string
 	role         string
 	removed      bool
 	rank         *int
@@ -80,6 +93,7 @@ type rankedParticipant struct {
 	pack         []int
 	slot         int
 	lastSeen     time.Time
+	removedAt    time.Time
 	// 最近一次收到该参与者的各字段原始字节: 用于中途加入的观战者立即补发完整帧
 	lastFields [14][]byte
 }
@@ -105,6 +119,7 @@ func (p *rankedParticipant) toJSON() rankedParticipantJSON {
 		SteamID:       p.steamID,
 		PlayerName:    p.name,
 		State:         p.state,
+		FinishReason:  p.finishReason,
 		Role:          p.role,
 		Removed:       p.removed,
 		Rank:          copyIntPtr(p.rank),
@@ -268,6 +283,55 @@ func (r *rankedRoom) runnerList() []*rankedParticipant {
 	return out
 }
 
+func (r *rankedRoom) markRemovedLocked(p *rankedParticipant, now time.Time) {
+	if p == nil || p.removed {
+		return
+	}
+	p.removed = true
+	p.removedAt = now
+	p.lastFields = [14][]byte{}
+	delete(r.looks, p.slot)
+	delete(r.placed, p.slot)
+	if c := r.conns[p.steamID]; c != nil {
+		delete(r.conns, p.steamID)
+		// 给 writeLoop 留一点时间把已入队的 kicked 帧发出去再断连
+		go func(conn *rankedConn) {
+			time.Sleep(300 * time.Millisecond)
+			conn.close()
+		}(c)
+	}
+}
+
+// pruneTombstonesLocked 清理过期的离房墓碑 (只进不出会撑大内存和参与人数上限)
+func (r *rankedRoom) pruneTombstonesLocked(now time.Time) {
+	if len(r.order) == len(r.participants) {
+		// 快速路径: 多数房间没有墓碑
+		hasRemoved := false
+		for _, p := range r.participants {
+			if p != nil && p.removed {
+				hasRemoved = true
+				break
+			}
+		}
+		if !hasRemoved {
+			return
+		}
+	}
+	kept := make([]string, 0, len(r.order))
+	for _, sid := range r.order {
+		p := r.participants[sid]
+		if p == nil {
+			continue
+		}
+		if p.removed && (p.removedAt.IsZero() || now.Sub(p.removedAt) >= rankedRemovedTombTTL) {
+			delete(r.participants, sid)
+			continue
+		}
+		kept = append(kept, sid)
+	}
+	r.order = kept
+}
+
 func (r *rankedRoom) spectatorCount() int {
 	n := 0
 	for _, p := range r.participants {
@@ -324,6 +388,10 @@ func (r *rankedRoom) addBanLocked(steamID string) {
 }
 
 func (r *rankedRoom) snapshotLocked(now time.Time, requester string) rankedSnapshot {
+	return r.buildSnapshotLocked(now, requester, false)
+}
+
+func (r *rankedRoom) buildSnapshotLocked(now time.Time, requester string, includeRemoved bool) rankedSnapshot {
 	race := rankedRaceJSON{
 		InviteCode:        r.code,
 		HostSteamID:       r.hostSteamID,
@@ -350,10 +418,11 @@ func (r *rankedRoom) snapshotLocked(now time.Time, requester string) rankedSnaps
 	if r.voiceRegion != "" {
 		race.VoiceRegion = r.voiceRegion
 	}
-	parts := make([]rankedParticipantJSON, 0, len(r.order))
+	// 只下发当前在房成员: RANKED 原版 HUD / RunnerCount 不过滤 removed
+	parts := make([]rankedParticipantJSON, 0, len(r.participants))
 	for _, sid := range r.order {
 		p := r.participants[sid]
-		if p == nil {
+		if p == nil || (p.removed && !includeRemoved) {
 			continue
 		}
 		parts = append(parts, p.toJSON())
@@ -468,14 +537,30 @@ func (r *rankedRoom) broadcastChatLocked(b []byte, fromSpectator bool) {
 	}
 }
 
-// broadcastSysLocked 下发 RANKED 原生系统播报 (chat.sys.join / chat.sys.leave)。
-// 客户端解析 {"t":"sys","name":...,"k":"join"|"leave"} 生成聊天行。
-func (r *rankedRoom) broadcastSysLocked(name, kind, skipSteamID string) {
+// displayNameFor 取系统播报展示名: 优先档案缓存里的 PCSR 昵称, 回退房间里上报的 Steam 名
+func (h *RankedHub) displayNameFor(steamID, fallback string, now time.Time) string {
+	if h.profiles != nil {
+		if prof := h.profiles.Lookup(steamID, now); prof != nil && prof.Name != "" {
+			return prof.Name
+		}
+	}
+	return fallback
+}
+
+// broadcastSysLocked 下发 RANKED 原生系统播报 (join / leave / spectate)。
+// role 非空时附带 "role" 字段 (例如观战者离开: k="leave", role="spectator"):
+//   - 原版客户端只认 k=="leave", 会显示为普通离场, 绝不会因未知 k 误显示成"加入了";
+//   - PCSR 客户端识别 role=="spectator" 渲染成"离开了观战席", 与加入观战席文案对称。
+func (r *rankedRoom) broadcastSysLocked(name, kind, skipSteamID string, role ...string) {
 	display := sanitizeDisplayName(name)
 	if display == "" {
 		display = "?"
 	}
-	b, err := json.Marshal(map[string]any{"t": "sys", "name": display, "k": kind})
+	payload := map[string]any{"t": "sys", "name": display, "k": kind}
+	if len(role) > 0 && role[0] != "" {
+		payload["role"] = role[0]
+	}
+	b, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
@@ -487,10 +572,23 @@ func (r *rankedRoom) broadcastSysLocked(name, kind, skipSteamID string) {
 	}
 }
 
+func sysLeaveKindAndRole(p *rankedParticipant) (string, string) {
+	if p != nil && p.role == "spectator" {
+		return "leave", "spectator"
+	}
+	return "leave", ""
+}
+
 // RankedHub 维护 RANKED 兼容的房间状态机与实时 WebSocket 连接。
+type rankedHubArchive struct {
+	snap       rankedSnapshot
+	archivedAt time.Time
+}
+
 type RankedHub struct {
 	mu       sync.Mutex
 	rooms    map[string]*rankedRoom
+	archived map[string]*rankedHubArchive
 	profiles *ProfileCache
 	nowFn    func() time.Time
 	stop     chan struct{}
@@ -507,10 +605,11 @@ func (h *RankedHub) SetProfileCache(cache *ProfileCache) {
 
 func NewRankedHub() *RankedHub {
 	h := &RankedHub{
-		rooms: make(map[string]*rankedRoom, 32),
-		nowFn: time.Now,
-		stop:  make(chan struct{}),
-		done:  make(chan struct{}),
+		rooms:    make(map[string]*rankedRoom, 32),
+		archived: make(map[string]*rankedHubArchive, 64),
+		nowFn:    time.Now,
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	go h.runLoop()
 	return h
@@ -549,6 +648,11 @@ func (h *RankedHub) runLoop() {
 			for _, r := range h.rooms {
 				h.advanceRoomLocked(r, now)
 			}
+			for code, a := range h.archived {
+				if a == nil || now.Sub(a.archivedAt) >= rankedArchiveTTL {
+					delete(h.archived, code)
+				}
+			}
 			h.mu.Unlock()
 		}
 	}
@@ -567,6 +671,9 @@ func (h *RankedHub) removeRoomLocked(r *rankedRoom) {
 	if r == nil || r.closed {
 		return
 	}
+	// 归档含墓碑快照: 客户端在离房后 404 属正常流程, 但结算核验仍可在 30 分钟内回查对手是否离场
+	archiveSnap := r.buildSnapshotLocked(h.nowFn(), "", true)
+	h.archived[r.code] = &rankedHubArchive{snap: archiveSnap, archivedAt: h.nowFn()}
 	r.closed = true
 	if h.rooms[r.code] == r {
 		delete(h.rooms, r.code)
@@ -598,6 +705,7 @@ func (h *RankedHub) finishRoomLocked(r *rankedRoom, now time.Time) {
 	for _, p := range r.runnerList() {
 		if p.state != "finished" && p.state != "dnf" {
 			p.state = "dnf"
+			p.finishReason = "timeout"
 		}
 	}
 	r.updatedAt = now
@@ -608,8 +716,13 @@ func (h *RankedHub) advanceRoomLocked(r *rankedRoom, now time.Time) {
 	if r == nil || r.closed {
 		return
 	}
+	if now.Sub(r.createdAt) > rankedRoomMaxAge {
+		h.removeRoomLocked(r)
+		return
+	}
 	switch r.status {
 	case "lobby":
+		r.pruneTombstonesLocked(now)
 		if len(r.runnerList()) == 0 {
 			h.removeRoomLocked(r)
 			return
@@ -619,6 +732,15 @@ func (h *RankedHub) advanceRoomLocked(r *rankedRoom, now time.Time) {
 			return
 		}
 	case "loading":
+		// 长时间卡在 loading 且无活跃连接时回收, 防止断线客户端把房永久挂在列表
+		if len(r.conns) == 0 && now.Sub(r.updatedAt) > rankedSoloRunningGrace {
+			h.removeRoomLocked(r)
+			return
+		}
+		h.reapStaleRunnersLocked(r, now)
+		if r.closed {
+			return
+		}
 		runners := r.runnerList()
 		ready := len(runners) > 0
 		for _, p := range runners {
@@ -648,9 +770,23 @@ func (h *RankedHub) advanceRoomLocked(r *rankedRoom, now time.Time) {
 		r.updatedAt = now
 		h.broadcastStateLocked(r, now)
 	case "running":
+		h.reapStaleRunnersLocked(r, now)
+		if r.closed {
+			return
+		}
 		if r.endAt != nil && now.UnixMilli() >= *r.endAt {
 			h.finishRoomLocked(r, now)
 			return
+		}
+		// 计分排位房 normal running 必须满 2 人; 有人离场/掉线导致只剩 <=1 人时开启 60s 收房宽限,
+		// 宽限到期自动 finished 并从大厅列表清理, 不再永久挂着 1 人残局。
+		if _, ratedMagic := parsePcsrMagic(r.autoEndMs); ratedMagic && len(r.runnerList()) < 2 {
+			if r.endAt == nil {
+				t := now.Add(rankedSoloRunningGrace).UnixMilli()
+				r.endAt = &t
+				r.updatedAt = now
+				h.broadcastStateLocked(r, now)
+			}
 		}
 		if r.allRunnersDone() {
 			if r.doneAt.IsZero() {
@@ -671,6 +807,33 @@ func (h *RankedHub) advanceRoomLocked(r *rankedRoom, now time.Time) {
 	if (r.status == "loading" || r.status == "countdown" || r.status == "running") &&
 		len(r.runnerList()) == 0 && len(r.conns) == 0 {
 		h.removeRoomLocked(r)
+	}
+}
+
+// reapStaleRunnersLocked 清理 running/loading 房间里早已无任何连接的死亡心跳选手记录
+func (h *RankedHub) reapStaleRunnersLocked(r *rankedRoom, now time.Time) {
+	if r == nil || r.closed {
+		return
+	}
+	stale := make([]string, 0)
+	for _, p := range r.runnerList() {
+		if p == nil || p.role != "player" {
+			continue
+		}
+		if p.state == "finished" || p.state == "dnf" {
+			continue
+		}
+		if now.Sub(p.lastSeen) > rankedRunnerStaleTTL {
+			if _, hasConn := r.conns[p.steamID]; !hasConn {
+				stale = append(stale, p.steamID)
+			}
+		}
+	}
+	for _, sid := range stale {
+		h.detachFromRoomLocked(r, sid, now)
+		if r.closed {
+			return
+		}
 	}
 }
 
@@ -730,34 +893,56 @@ func (h *RankedHub) newCodeLocked() (string, error) {
 	return "", errors.New("failed to allocate invite code")
 }
 
-func (h *RankedHub) leaveOtherLobbiesLocked(steamID string, now time.Time) {
+// detachFromRoomLocked 把一名活跃成员从房间中移除, 附带完整清理与广播 (与 Leave 语义一致)
+func (h *RankedHub) detachFromRoomLocked(r *rankedRoom, steamID string, now time.Time) {
+	if r == nil || r.closed {
+		return
+	}
+	p := r.participants[steamID]
+	if p == nil || p.removed {
+		return
+	}
+	isHost := steamID == r.hostSteamID
+	r.markRemovedLocked(p, now)
+	r.updatedAt = now
+	leaveName := h.displayNameFor(p.steamID, p.name, now)
+
+	sysKind, sysRole := sysLeaveKindAndRole(p)
+	if len(r.runnerList()) == 0 && p.role != "spectator" {
+		// 最后一名选手离开: 先向剩余观战连接播报 leave 再收房 (纯观战者离开不触发收房)
+		r.broadcastSysLocked(leaveName, sysKind, steamID, sysRole)
+		h.removeRoomLocked(r)
+		return
+	}
+	r.broadcastSysLocked(leaveName, sysKind, steamID, sysRole)
+	h.broadcastGoneLocked(r, p.slot)
+	if isHost && r.status == "lobby" {
+		// 大厅阶段房主离开: 通知剩余玩家房间已收尾以便重新排队
+		h.finishRoomLocked(r, now)
+		return
+	}
+	h.broadcastStateLocked(r, now)
+}
+
+// leaveOtherRoomsLocked 清理该玩家在其他未结束房间里的所有身份 (参赛选手或观战者)
+// excludeCode 非空时跳过该房间 (Join/Spectate 的目标房)
+func (h *RankedHub) leaveOtherRoomsLocked(steamID, excludeCode string, now time.Time) {
 	codes := make([]string, 0)
 	for code, r := range h.rooms {
-		if r == nil || r.closed || r.status != "lobby" {
+		if r == nil || r.closed || r.status == "finished" {
 			continue
 		}
-		p := r.participants[steamID]
-		if p != nil && !p.removed {
-			codes = append(codes, code)
-		}
-	}
-	for _, code := range codes {
-		r := h.rooms[code]
-		if r == nil {
+		if excludeCode != "" && code == excludeCode {
 			continue
 		}
 		p := r.participants[steamID]
 		if p == nil || p.removed {
 			continue
 		}
-		p.removed = true
-		r.updatedAt = now
-		if len(r.runnerList()) == 0 {
-			h.removeRoomLocked(r)
-			continue
-		}
-		r.broadcastSysLocked(p.name, "leave", steamID)
-		h.broadcastStateLocked(r, now)
+		codes = append(codes, code)
+	}
+	for _, code := range codes {
+		h.detachFromRoomLocked(h.rooms[code], steamID, now)
 	}
 }
 
@@ -765,6 +950,9 @@ func (h *RankedHub) leaveOtherLobbiesLocked(steamID string, now time.Time) {
 func (h *RankedHub) CreateRoom(req *rankedRequest, now time.Time) (string, []byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !isPcsrMagic(req.AutoEndMs) {
+		return "", nil, newRankedError(errPcsrRoomOnly, "pcsr_room_only", nil)
+	}
 	steamID := strings.TrimSpace(req.SteamID)
 	if steamID == "" {
 		steamID = strings.TrimSpace(req.HostSteamID)
@@ -780,12 +968,12 @@ func (h *RankedHub) CreateRoom(req *rankedRequest, now time.Time) (string, []byt
 			return "", nil, errors.New("server busy")
 		}
 	}
-	h.leaveOtherLobbiesLocked(steamID, now)
-	code, err := h.newCodeLocked()
+	h.leaveOtherRoomsLocked(steamID, "", now)
+	token, err := randomHex(16)
 	if err != nil {
 		return "", nil, err
 	}
-	token, err := randomHex(16)
+	code, err := h.newCodeLocked()
 	if err != nil {
 		return "", nil, err
 	}
@@ -857,7 +1045,7 @@ func (h *RankedHub) CreateRoom(req *rankedRequest, now time.Time) (string, []byt
 // LobbiesJSON 返回当前公开房间列表 (与 RaceService.ParseLobbies 字段对齐)。
 // lobby 状态的房间供玩家加入; loading/countdown/running 且允许观战的房间也返回,
 // 让 RANKED 原生大厅浏览器把按钮显示为「观战」。finished 等收尾态不列出。
-func (h *RankedHub) LobbiesJSON(queryMapSetHash string, now time.Time) []byte {
+func (h *RankedHub) LobbiesJSON(queryMapSetHash, queryGameVersion string, now time.Time) []byte {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	entries := make([]rankedLobbyEntry, 0, len(h.rooms))
@@ -877,8 +1065,18 @@ func (h *RankedHub) LobbiesJSON(queryMapSetHash string, now time.Time) []byte {
 		if len(runners) == 0 {
 			continue
 		}
+		// 计分魔数房在非大厅态只剩 <=1 名选手时属于残局(无法再加入也无法计分), 不再向大厅暴露「观战」入口
+		if r.status != "lobby" && len(runners) < 2 {
+			if _, ratedMagic := parsePcsrMagic(r.autoEndMs); ratedMagic {
+				continue
+			}
+		}
 		compatible := true
 		if r.mapSetHash != "" && queryMapSetHash != "" && !strings.EqualFold(r.mapSetHash, queryMapSetHash) {
+			compatible = false
+		}
+		// 仅当查询方携带 gameVersion 时做比对: 不传该参数的旧客户端保持原有行为
+		if r.gameVersion != "" && queryGameVersion != "" && !strings.EqualFold(r.gameVersion, queryGameVersion) {
 			compatible = false
 		}
 		item := rankedLobbyEntry{
@@ -917,10 +1115,8 @@ func (h *RankedHub) LobbiesJSON(queryMapSetHash string, now time.Time) []byte {
 				item.HostName = name
 			}
 		}
-		if item.HostName == "" {
-			if host := r.participants[r.hostSteamID]; host != nil {
-				item.HostName = host.name
-			}
+		if item.HostName == "" && len(runners) > 0 {
+			item.HostName = runners[0].name
 		}
 		if r.voiceRegion != "" {
 			item.VoiceRegion = r.voiceRegion
@@ -951,6 +1147,38 @@ func (h *RankedHub) SnapshotJSON(code, requester string, now time.Time) ([]byte,
 	return b, true
 }
 
+// VerifySnapshotJSON 供 Cloudflare 结算交叉核验回查: 返回含墓碑的完整快照 (优先查在途房, 再查归档)。
+func (h *RankedHub) VerifySnapshotJSON(code string, now time.Time) ([]byte, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if r, ok := h.rooms[code]; ok && r != nil && !r.closed {
+		snap := r.buildSnapshotLocked(now, "", true)
+		for i := range snap.Participants {
+			p := snap.Participants[i]
+			if p.Role == "player" && (p.State == "running" || p.State == "loading" || p.State == "race_ready") {
+				if src, ok := r.participants[p.SteamID]; ok && now.Sub(src.lastSeen) > 45*time.Second {
+					snap.Participants[i].LiveStale = true
+				}
+			}
+		}
+		b, err := json.Marshal(snap)
+		if err == nil {
+			return b, true
+		}
+	}
+	if a, ok := h.archived[code]; ok && a != nil && now.Sub(a.archivedAt) < rankedArchiveTTL {
+		snap := a.snap
+		snap.ServerNow = now.UnixMilli()
+		snap.HostToken = ""
+		b, err := json.Marshal(snap)
+		if err == nil {
+			return b, true
+		}
+	}
+	return nil, false
+}
+
 func (h *RankedHub) lookupRoomLocked(code string) *rankedRoom {
 	r, ok := h.rooms[strings.ToUpper(strings.TrimSpace(code))]
 	if !ok || r == nil || r.closed {
@@ -971,6 +1199,11 @@ func (h *RankedHub) Join(code string, req *rankedRequest, now time.Time) ([]byte
 		return nil, newRankedError(errRoomNotFound, "race_not_found", nil)
 	}
 	if existing := r.participants[steamID]; existing != nil && !existing.removed {
+		if existing.role != "player" {
+			return nil, newRankedError(errAlreadyRacing, "already_racing", nil)
+		}
+		// 已在目标房参赛: 仍需把其它房间的残留身份清干净
+		h.leaveOtherRoomsLocked(steamID, r.code, now)
 		return r.marshalSnapshotLocked(now, steamID)
 	}
 	if r.status != "lobby" {
@@ -994,6 +1227,8 @@ func (h *RankedHub) Join(code string, req *rankedRequest, now time.Time) ([]byte
 	if len(r.runnerList()) >= r.maxPlayers {
 		return nil, newRankedError(errRaceFull, "race_full", nil)
 	}
+	// 校验全部通过: 先退出该玩家仍挂着的其他未结束房间, 防止同一 SteamID 同时出现在多个房间
+	h.leaveOtherRoomsLocked(steamID, r.code, now)
 	p := &rankedParticipant{
 		steamID:  steamID,
 		name:     sanitizeDisplayName(req.PlayerName),
@@ -1005,7 +1240,7 @@ func (h *RankedHub) Join(code string, req *rankedRequest, now time.Time) ([]byte
 	r.nextSlot++
 	r.putParticipantLocked(p)
 	r.updatedAt = now
-	r.broadcastSysLocked(p.name, "join", steamID)
+	r.broadcastSysLocked(h.displayNameFor(p.steamID, p.name, now), "join", steamID)
 	h.broadcastJoinedLocked(r)
 	h.broadcastStateLocked(r, now)
 	return r.marshalSnapshotLocked(now, steamID)
@@ -1027,6 +1262,7 @@ func (h *RankedHub) Spectate(code string, req *rankedRequest, now time.Time) ([]
 		if existing.role != "spectator" {
 			return nil, newRankedError(errAlreadyRacing, "already_racing", nil)
 		}
+		h.leaveOtherRoomsLocked(steamID, r.code, now)
 		return r.marshalSnapshotLocked(now, steamID)
 	}
 	if r.status == "finished" {
@@ -1035,6 +1271,19 @@ func (h *RankedHub) Spectate(code string, req *rankedRequest, now time.Time) ([]
 	if !r.spectatorsAllowed {
 		return nil, newRankedError(errSpectatorsOff, "spectators_off", nil)
 	}
+	if r.isBanned(steamID) {
+		return nil, newRankedError(errBanned, "banned", nil)
+	}
+	if req.GameVersion != "" && r.gameVersion != "" && !strings.EqualFold(req.GameVersion, r.gameVersion) {
+		return nil, newRankedError(errVersionMismatch, "version_mismatch", map[string]any{
+			"raceGameVersion": r.gameVersion,
+			"yourGameVersion": req.GameVersion,
+		})
+	}
+	if req.MapSetHash != "" && r.mapSetHash != "" && !strings.EqualFold(req.MapSetHash, r.mapSetHash) {
+		return nil, errMapSetMismatch
+	}
+	h.leaveOtherRoomsLocked(steamID, r.code, now)
 	p := &rankedParticipant{
 		steamID:  steamID,
 		name:     sanitizeDisplayName(req.PlayerName),
@@ -1046,7 +1295,8 @@ func (h *RankedHub) Spectate(code string, req *rankedRequest, now time.Time) ([]
 	r.nextSlot++
 	r.putParticipantLocked(p)
 	r.updatedAt = now
-	r.broadcastSysLocked(p.name, "join", steamID)
+	// 观战者加入用独立 kind, 避免客户端把 join 渲染成"xxx 加入了竞速"
+	r.broadcastSysLocked(h.displayNameFor(p.steamID, p.name, now), "spectate", steamID)
 	h.broadcastJoinedLocked(r)
 	h.broadcastStateLocked(r, now)
 	return r.marshalSnapshotLocked(now, steamID)
@@ -1060,36 +1310,7 @@ func (h *RankedHub) Leave(code, steamID string, now time.Time) {
 		return
 	}
 	steamID = strings.TrimSpace(steamID)
-	p := r.participants[steamID]
-	if p == nil || p.removed {
-		return
-	}
-	p.removed = true
-	r.updatedAt = now
-	isHost := steamID == r.hostSteamID
-	if len(r.runnerList()) == 0 && !isHost {
-		h.removeRoomLocked(r)
-		return
-	}
-	c := r.conns[steamID]
-	delete(r.conns, steamID)
-	delete(r.looks, p.slot)
-	delete(r.placed, p.slot)
-	if c != nil {
-		go c.close()
-	}
-	r.broadcastSysLocked(p.name, "leave", steamID)
-	h.broadcastGoneLocked(r, p.slot)
-	if isHost && r.status == "lobby" {
-		// 大厅阶段房主离开: 通知剩余玩家房间已收尾以便重新排队
-		if len(r.runnerList()) == 0 {
-			h.removeRoomLocked(r)
-			return
-		}
-		h.finishRoomLocked(r, now)
-		return
-	}
-	h.broadcastStateLocked(r, now)
+	h.detachFromRoomLocked(r, steamID, now)
 }
 
 func (h *RankedHub) Start(code, steamID string, now time.Time) ([]byte, error) {
@@ -1103,6 +1324,10 @@ func (h *RankedHub) Start(code, steamID string, now time.Time) ([]byte, error) {
 		return nil, errOnlyHost
 	}
 	if r.status == "lobby" {
+		// 仅限制 PCSR 排位魔数房必须满 2 名活跃选手才能开赛, 不影响原版自建 1 人测试房
+		if rated, ok := parsePcsrMagic(r.autoEndMs); ok && rated && len(r.runnerList()) < 2 {
+			return nil, newRankedError(errNeedOpponent, "need_opponent", nil)
+		}
 		r.status = "loading"
 		r.loadingSince = now
 		for _, p := range r.runnerList() {
@@ -1154,23 +1379,47 @@ func (h *RankedHub) Finish(code string, req *rankedRequest, now time.Time) ([]by
 	switch result {
 	case "completed":
 		p.state = "finished"
+		p.finishReason = "completed"
 		if req.TotalMs > 0 {
 			ms := req.TotalMs
 			p.totalMs = &ms
 		}
-		if p.rank == nil {
-			rank := 1
-			for _, other := range r.runnerList() {
-				if other != p && other.rank != nil {
-					rank++
-				}
+		// 完赛名次按 totalMs 升序重算 (同毫秒按完成先后稳定排序), 避免 HTTP 到达先后导致误判
+		finishedRunners := make([]*rankedParticipant, 0, len(r.runnerList()))
+		for _, rp := range r.runnerList() {
+			if rp.state == "finished" {
+				finishedRunners = append(finishedRunners, rp)
 			}
-			p.rank = &rank
 		}
-	case "died", "aborted":
+		sort.SliceStable(finishedRunners, func(i, j int) bool {
+			ti, tj := int64(1<<62-1), int64(1<<62-1)
+			if finishedRunners[i].totalMs != nil {
+				ti = *finishedRunners[i].totalMs
+			}
+			if finishedRunners[j].totalMs != nil {
+				tj = *finishedRunners[j].totalMs
+			}
+			return ti < tj
+		})
+		for idx, rp := range finishedRunners {
+			rank := idx + 1
+			rp.rank = &rank
+		}
+	case "died":
 		p.state = "dnf"
+		p.finishReason = "died"
+		// died 是客户端死亡判负的权威结果: 确保 deaths >= 1, 以便结算核验与收房超时 dnf 区分
+		if req.Deaths > p.deaths {
+			p.deaths = req.Deaths
+		}
+		if p.deaths == 0 {
+			p.deaths = 1
+		}
+	case "aborted":
+		p.state = "dnf"
+		p.finishReason = "aborted"
 	}
-	if result != "completed" && req.Deaths > p.deaths {
+	if result != "completed" && result != "died" && result != "aborted" && req.Deaths > p.deaths {
 		p.deaths = req.Deaths
 	}
 	r.updatedAt = now
@@ -1278,8 +1527,8 @@ func (h *RankedHub) UpdateConfig(code, steamID string, raw map[string]json.RawMe
 		}
 		if v, ok := raw["autoEndMs"]; ok {
 			var n int
-			if json.Unmarshal(v, &n) == nil {
-				r.autoEndMs = clampInt(n, 0, 600000)
+			if json.Unmarshal(v, &n) == nil && isPcsrMagic(n) {
+				r.autoEndMs = n
 			}
 		}
 		if v, ok := raw["voiceRegion"]; ok {
@@ -1322,16 +1571,18 @@ func (h *RankedHub) Kick(code, hostSteamID, targetSteamID string, ban bool, now 
 		return nil, errOnlyHost
 	}
 	targetSteamID = strings.TrimSpace(targetSteamID)
+	if targetSteamID == r.hostSteamID {
+		return nil, newRankedError(errOnlyHost, "cannot_kick_host", nil)
+	}
 	target := r.participants[targetSteamID]
 	if target == nil || target.removed {
 		return r.marshalSnapshotLocked(now, hostSteamID)
 	}
-	target.removed = true
+	isLastRunner := !target.removed && target.role != "spectator" && len(r.runnerList()) <= 1
 	if ban {
 		r.addBanLocked(targetSteamID)
 	}
-	r.updatedAt = now
-	r.broadcastSysLocked(target.name, "leave", targetSteamID)
+	leaveName := h.displayNameFor(target.steamID, target.name, now)
 	if c := r.conns[targetSteamID]; c != nil {
 		kind := "kick"
 		if ban {
@@ -1340,16 +1591,27 @@ func (h *RankedHub) Kick(code, hostSteamID, targetSteamID string, ban bool, now 
 		if b, err := json.Marshal(map[string]any{"t": "kicked", "kind": kind}); err == nil {
 			c.trySendText(b)
 		}
-		go c.close()
-	} else {
-		h.broadcastGoneLocked(r, target.slot)
 	}
-	h.broadcastStateLocked(r, now)
-	if len(r.runnerList()) == 0 {
+	r.markRemovedLocked(target, now)
+	r.updatedAt = now
+	sysKind, sysRole := sysLeaveKindAndRole(target)
+	if isLastRunner || (len(r.runnerList()) == 0 && target.role != "spectator") {
+		r.broadcastSysLocked(leaveName, sysKind, targetSteamID, sysRole)
 		b, err := r.marshalSnapshotLocked(now, hostSteamID)
-		h.removeRoomLocked(r)
+		// 延迟收房关闭, 让 target 先把 kicked 文本帧写出去
+		code := r.code
+		time.AfterFunc(500*time.Millisecond, func() {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if cur := h.rooms[code]; cur == r {
+				h.removeRoomLocked(r)
+			}
+		})
 		return b, err
 	}
+	r.broadcastSysLocked(leaveName, sysKind, targetSteamID, sysRole)
+	h.broadcastGoneLocked(r, target.slot)
+	h.broadcastStateLocked(r, now)
 	return r.marshalSnapshotLocked(now, hostSteamID)
 }
 
@@ -1496,11 +1758,17 @@ func (h *RankedHub) HandleText(c *rankedConn, payload []byte) {
 		if text == "" {
 			return
 		}
-		if b, err := json.Marshal(map[string]any{
+		fromSpec := r.connIsSpectatorLocked(c)
+		payload := map[string]any{
 			"t": "chat", "id": c.steamID, "name": c.name, "m": text,
-		}); err == nil {
+		}
+		if fromSpec {
+			// 观战发言附带身份标记, 客户端渲染 [观战] 标签与柔和配色 (旧客户端忽略未知字段)
+			payload["sp"] = true
+		}
+		if b, err := json.Marshal(payload); err == nil {
 			// 观战者发言只发给观战者, 选手不可见; 选手发言发给全部 (含观战者)
-			r.broadcastChatLocked(b, r.connIsSpectatorLocked(c))
+			r.broadcastChatLocked(b, fromSpec)
 		}
 	case "look":
 		d := sanitizeShortText(env.D, 512)
