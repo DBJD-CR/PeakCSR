@@ -9,9 +9,14 @@ export async function handleHistory(url, env) {
   // 历史上限放宽到 500: 战绩回看与平均用时统计都需要长历史
   // 单行只有十几列窄字段, 500 行响应仍在几十 KB 量级, D1 行读取额度可接受
   const limit = Math.min(500, Math.max(1, parseInt(url.searchParams.get("limit") || "100", 10)));
+  const beforeMsRaw = parseInt(url.searchParams.get("beforeMs") || "0", 10);
+  const beforeMs = Number.isFinite(beforeMsRaw) && beforeMsRaw > 0 ? beforeMsRaw : 0;
 
   // 拆分 winner / loser 两路分别走 idx_settled_winner / idx_settled_loser 索引有序裁剪,
   // 避免 OR + ORDER BY 退化为临时表全排序; LEFT JOIN 双方档案取昵称/Steam 名
+  // beforeMs 游标分页: 只取 settled_at < beforeMs 的更早战绩, 供客户端滚到底按需加载
+  const whereExtra = beforeMs > 0 ? " AND settled_at < ?" : "";
+  const subBinds = beforeMs > 0 ? [steamId, beforeMs, limit, steamId, beforeMs, limit] : [steamId, limit, steamId, limit];
   const { results } = await env.DB.prepare(
     `SELECT s.match_key, s.invite_code, s.seed, s.winner_steam_id, s.loser_steam_id,
             s.winner_delta, s.loser_delta, s.win_elo_before, s.win_elo_after,
@@ -25,7 +30,11 @@ export async function handleHistory(url, env) {
                 THEN COALESCE(json_extract(sp.winner_splits, '$[' || (json_array_length(sp.winner_splits) - 1) || '].cumMs'), 0)
               ELSE s.duration_ms
             END AS duration_ms,
-            s.winner_progress, s.loser_progress,
+            CASE
+              WHEN s.is_void = 0 AND (s.duration_ms > 0 OR (s.winner_progress >= 0.999 AND s.end_reason = 'summit')) THEN 1.0
+              ELSE s.winner_progress
+            END AS winner_progress,
+            s.loser_progress,
             s.winner_entered_nadir, s.loser_entered_nadir,
             s.verify_method, s.is_void, s.settled_at,
             sp.winner_splits, sp.loser_splits,
@@ -33,19 +42,19 @@ export async function handleHistory(url, env) {
             lp.nickname AS loser_nickname, lp.player_name AS loser_name
      FROM (
        SELECT * FROM (
-         SELECT * FROM settled_matches WHERE winner_steam_id = ? ORDER BY settled_at DESC LIMIT ?
+         SELECT * FROM settled_matches WHERE winner_steam_id = ?${whereExtra} ORDER BY settled_at DESC LIMIT ?
        )
        UNION ALL
        SELECT * FROM (
-         SELECT * FROM settled_matches WHERE loser_steam_id = ? ORDER BY settled_at DESC LIMIT ?
+         SELECT * FROM settled_matches WHERE loser_steam_id = ?${whereExtra} ORDER BY settled_at DESC LIMIT ?
        )
      ) s
-     LEFT JOIN players wp ON wp.steam_id = s.winner_steam_id
-     LEFT JOIN players lp ON lp.steam_id = s.loser_steam_id
-     LEFT JOIN match_splits sp ON sp.match_key = s.match_key
-     ORDER BY s.settled_at DESC LIMIT ?`,
+      LEFT JOIN players wp ON wp.steam_id = s.winner_steam_id
+      LEFT JOIN players lp ON lp.steam_id = s.loser_steam_id
+      LEFT JOIN match_splits sp ON sp.match_key = s.match_key
+      ORDER BY s.settled_at DESC LIMIT ?`,
   )
-    .bind(steamId, limit, steamId, limit, limit)
+    .bind(...subBinds, limit)
     .all();
 
   const history = (results || []).map(function (r) {
@@ -85,7 +94,9 @@ export async function handleHistory(url, env) {
       oppProgress: isWinner ? r.loser_progress : r.winner_progress,
       myEnteredNadir: !!(isWinner ? r.winner_entered_nadir : r.loser_entered_nadir),
       oppEnteredNadir: !!(isWinner ? r.loser_entered_nadir : r.winner_entered_nadir),
-      verifyMethod: r.verify_method,
+      verifyMethod: r.verify_method || "",
+      // 作废码单独抽出, 模组无需解析 client_void: 前缀即可直接翻译
+      voidReason: r.is_void ? extractVoidReason(r.verify_method || "") : "",
       settledAt: r.settled_at,
     };
   });
@@ -116,4 +127,10 @@ export async function handleHistory(url, env) {
   }
 
   return jsonResp({ ok: true, history }, 200);
+}
+
+function extractVoidReason(verifyMethod) {
+  const v = String(verifyMethod || "");
+  if (v.startsWith("client_void:")) return v.slice("client_void:".length);
+  return v;
 }
