@@ -69,6 +69,7 @@ type playerSlot struct {
 	stamina         *StaminaPayload
 	inv             *InvPayload
 	splits          []SplitPoint
+	nadirEntryMs    int64
 	down            bool
 	deaths          int
 	peakMs          int64
@@ -94,39 +95,48 @@ type playerSlot struct {
 }
 
 type liveMatch struct {
-	id          string
-	roomCode    string
-	state       string
-	format      int
-	ascent      int
-	route       int
-	playstyle   int
-	rated       bool
-	antiBoost   float64
-	startedAt   int64
-	endedAt     int64
-	endReason   string
-	winnerID    string
-	createdAt   time.Time
-	updatedAt   time.Time
-	players     map[string]*playerSlot
-	playerOrder []string
-	spectators  map[string]time.Time
-	published   bool
+	id        string
+	roomCode  string
+	state     string
+	format    int
+	ascent    int
+	route     int
+	playstyle int
+	// 开局宝石类型: nil 表示尚未从任一参赛者上报中得知
+	seedType       *int
+	segmentWeights []int
+	rated          bool
+	// 是否已计入近期交手台账 (仅正常结算非作废的计分局)
+	recordedEncounter bool
+	// 交手台账登记所用的结算时间戳 (ms), 供结束原因事后改判 void 时回滚
+	encounterAtMs int64
+	startedAt     int64
+	endedAt       int64
+	endReason     string
+	winnerID      string
+	createdAt     time.Time
+	updatedAt     time.Time
+	players       map[string]*playerSlot
+	playerOrder   []string
+	spectators    map[string]time.Time
+	published     bool
 }
 
 // Hub 维护所有公开实时对局的内存状态，并向 SSE 订阅者做低延迟增量广播。
 type Hub struct {
 	cfg      HubConfig
 	profiles *ProfileCache
+	traffic  *TrafficGuard
 	nowFn    func() time.Time
 
-	mu           sync.RWMutex
-	matches      map[string]*liveMatch // key: roomCode
-	roomByID     map[string]string     // matchID -> roomCode
-	encounters   map[string][]int64    // "sidA|sidB" -> 近 30 分钟交手时间戳(ms)
-	dirtyUpsert  map[string]struct{}   // matchID
-	dirtyRemove  map[string]struct{}   // matchID
+	mu       sync.RWMutex
+	matches  map[string]*liveMatch // key: roomCode
+	roomByID map[string]string     // matchID -> roomCode
+	// "sidA|sidB" -> matchID -> 已正常结算(非作废)的结算时间戳(ms)
+	// 只对 finished 且 endReason != "void" 的计分局记账, 与云端 settled_matches WHERE is_void = 0 同口径
+	encounters   map[string]map[string]int64
+	dirtyUpsert  map[string]struct{} // matchID
+	dirtyRemove  map[string]struct{} // matchID
 	subs         map[uint64]*Subscriber
 	ipConns      map[string]int
 	nextSubID    uint64
@@ -171,7 +181,7 @@ func NewHub(cfg HubConfig, profiles *ProfileCache) *Hub {
 		nowFn:        time.Now,
 		matches:      make(map[string]*liveMatch, 32),
 		roomByID:     make(map[string]string, 32),
-		encounters:   make(map[string][]int64, 64),
+		encounters:   make(map[string]map[string]int64, 64),
 		dirtyUpsert:  make(map[string]struct{}, 16),
 		dirtyRemove:  make(map[string]struct{}, 8),
 		subs:         make(map[uint64]*Subscriber, 64),
@@ -188,6 +198,12 @@ func NewHub(cfg HubConfig, profiles *ProfileCache) *Hub {
 func (h *Hub) SetProfileCache(cache *ProfileCache) {
 	h.mu.Lock()
 	h.profiles = cache
+	h.mu.Unlock()
+}
+
+func (h *Hub) SetTrafficGuard(g *TrafficGuard) {
+	h.mu.Lock()
+	h.traffic = g
 	h.mu.Unlock()
 }
 
@@ -245,7 +261,11 @@ func (h *Hub) Subscribe(ip string) (*Subscriber, []byte, bool) {
 		h.mu.Unlock()
 		return nil, nil, false
 	}
-	if len(h.subs) >= h.cfg.MaxConns {
+	maxConns := h.cfg.MaxConns
+	if h.traffic != nil {
+		maxConns = h.traffic.MaxAllowedSSEConns(maxConns)
+	}
+	if len(h.subs) >= maxConns {
 		h.mu.Unlock()
 		return nil, nil, false
 	}
@@ -396,7 +416,6 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 			route:      p.Route,
 			playstyle:  p.Playstyle,
 			rated:      rated,
-			antiBoost:  1.0,
 			createdAt:  now,
 			updatedAt:  now,
 			players:    make(map[string]*playerSlot, 2),
@@ -418,6 +437,10 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 	m.ascent = p.Ascent
 	m.route = p.Route
 	m.playstyle = p.Playstyle
+	if p.SeedType != nil {
+		v := *p.SeedType
+		m.seedType = &v
+	}
 	if p.Rated != nil {
 		m.rated = *p.Rated
 	}
@@ -448,6 +471,12 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 		self.biome = p.Biome
 	}
 	self.nadir = self.nadir || p.Nadir
+	if p.NadirEntryMs > 0 && self.nadirEntryMs == 0 {
+		self.nadirEntryMs = p.NadirEntryMs
+	}
+	if len(p.SegmentWeights) > 0 {
+		m.segmentWeights = append([]int(nil), p.SegmentWeights...)
+	}
 	prevSelfDeaths := self.deaths
 	prevSelfDown := self.down
 	prevSelfPet := self.lastPetPct
@@ -503,6 +532,9 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 					opp.biome = p.OppHint.Biome
 				}
 				opp.nadir = opp.nadir || p.OppHint.Nadir
+				if p.OppHint.NadirEntryMs > 0 && opp.nadirEntryMs == 0 {
+					opp.nadirEntryMs = p.OppHint.NadirEntryMs
+				}
 				opp.down = p.OppHint.Down
 				if p.OppHint.Deaths > opp.deaths {
 					opp.deaths = p.OppHint.Deaths
@@ -533,7 +565,7 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 	if p.Winner != "" && m.winnerID == "" {
 		m.winnerID = p.Winner
 	}
-	if p.EndReason != "" && m.endReason == "" {
+	if p.EndReason != "" && m.endReason != p.EndReason && (m.endReason == "" || p.EndReason == "void") {
 		m.endReason = p.EndReason
 	}
 	if m.state == "finished" && m.endedAt == 0 {
@@ -541,6 +573,12 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 		// 作废对局（endReason == "void"）显式无胜者，绝不通过登顶时间反推胜者
 		if m.winnerID == "" && m.endReason != "void" {
 			m.winnerID = inferWinner(m.players)
+		}
+		// 终局时双方 ELO/连胜可能已变化: 主动刷新一次档案缓存, 让观众端尽快拿到结算后的权威数据
+		if h.profiles != nil {
+			for _, sid := range m.playerOrder {
+				h.profiles.RefreshAsync(sid)
+			}
 		}
 	}
 
@@ -560,9 +598,7 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 
 	// 只有识别到 2 名参赛者（完整 1v1）时才对外公开，避免单人未配对空房出现在列表里
 	if len(m.playerOrder) >= 2 {
-		if !m.published {
-			m.antiBoost = h.recordEncounterLocked(m, now)
-		}
+		h.syncEncounterLedgerLocked(m, nowMs)
 		m.published = true
 		delete(h.dirtyRemove, m.id)
 		h.dirtyUpsert[m.id] = struct{}{}
@@ -617,6 +653,7 @@ func isPlayerOnline(slot *playerSlot, now time.Time, ttl time.Duration) bool {
 }
 
 func (h *Hub) removeMatchLocked(m *liveMatch) {
+	// 台账条目按 matchID 独立键控, 卡片滞留期结束后保留有效结算记录直到滚出窗口, 不在移除卡片时删交手记录
 	delete(h.matches, m.roomCode)
 	delete(h.roomByID, m.id)
 	delete(h.dirtyUpsert, m.id)
@@ -635,6 +672,8 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 	}
 
 	players := make([]PlayerView, 0, len(m.playerOrder))
+	// 终局后刷新成功的档案才代表结算后的权威值 (LoadedAt 晚于对局结束时刻)
+	endMs := m.endedAt
 	for _, sid := range m.playerOrder {
 		slot := m.players[sid]
 		if slot == nil {
@@ -646,6 +685,10 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 		}
 		name := slot.fallbackName
 		elo := slot.fallbackElo
+		// 参赛者本人实时上报的 ELO 是对局当前最新值: 结算后客户端会立刻带上新 ELO 推送终局包,
+		// 而云端档案缓存有 8 分钟 TTL, 无条件用缓存覆盖会把已更新的 ELO 盖回旧值 (出现一边新一边旧)
+		profFreshAfterEnd := prof != nil && !prof.Failed && endMs > 0 && prof.LoadedAt.UnixMilli() >= endMs
+		liveElo := slot.authoritative && slot.fallbackElo > 0 && !profFreshAfterEnd
 		country := ""
 		streak := 0
 		totalGames := 0
@@ -654,7 +697,7 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 			if prof.Name != "" {
 				name = prof.Name
 			}
-			if prof.Elo > 0 {
+			if !liveElo && prof.Elo > 0 {
 				elo = prof.Elo
 			}
 			country = prof.Country
@@ -671,7 +714,8 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 		if elo <= 0 {
 			elo = 1000
 		}
-		if tier == nil {
+		// ELO 取自选手实时上报时, 段位也要按这份最新 ELO 重算, 不能沿用缓存里旧 ELO 对应的段位
+		if tier == nil || liveElo {
 			tier = ComputeTier(elo)
 		}
 
@@ -691,6 +735,7 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 			Stamina:       cloneStamina(slot.stamina),
 			Inv:           cloneInv(slot.inv),
 			Splits:        cloneSplits(slot.splits),
+			NadirEntryMs:  slot.nadirEntryMs,
 			AffStats:      cloneAffStats(slot.affStats),
 			Down:          slot.down,
 			Deaths:        slot.deaths,
@@ -700,41 +745,107 @@ func (h *Hub) buildMatchViewLocked(m *liveMatch, now time.Time) MatchView {
 		})
 	}
 
-	antiBoost := m.antiBoost
-	if antiBoost <= 0 {
-		antiBoost = 1.0
-	}
+	// 实时按当前有效交手台账与双方最新 ELO 计算, 权重 0 表示本局不结算 ELO, 不能强掰回 1.0
+	antiBoost := h.computeAntiBoostLocked(m)
 	return MatchView{
-		ID:         m.id,
-		State:      m.state,
-		Format:     m.format,
-		Ascent:     m.ascent,
-		Route:      m.route,
-		Playstyle:  m.playstyle,
-		Rated:      m.rated,
-		AntiBoost:  antiBoost,
-		StartedAt:  m.startedAt,
-		EndedAt:    m.endedAt,
-		EndReason:  m.endReason,
-		WinnerID:   m.winnerID,
-		Spectators: activeSpectators,
-		UpdatedAt:  m.updatedAt.UnixMilli(),
-		Players:    players,
+		ID:             m.id,
+		State:          m.state,
+		Format:         m.format,
+		Ascent:         m.ascent,
+		Route:          m.route,
+		Playstyle:      m.playstyle,
+		SeedType:       copyIntPtr(m.seedType),
+		SegmentWeights: append([]int(nil), m.segmentWeights...),
+		Rated:          m.rated,
+		AntiBoost:      antiBoost,
+		StartedAt:      m.startedAt,
+		EndedAt:        m.endedAt,
+		EndReason:      m.endReason,
+		WinnerID:       m.winnerID,
+		Spectators:     activeSpectators,
+		UpdatedAt:      m.updatedAt.UnixMilli(),
+		Players:        players,
 	}
 }
 
 // 与 shared/rating-rules.json antiBoost 保持一致
 const (
-	antiBoostGapThreshold              = 650
-	antiBoostGapWeight                 = 0.5
-	antiBoostWindowMs            int64  = 30 * 60 * 1000
-	antiBoostMaxRecentSameOpponent     = 3
-	antiBoostRepeatWeight              = 0.5
+	antiBoostGapThreshold                       = 650
+	antiBoostGapWeight                          = 0.5
+	antiBoostWindowMs                     int64 = 20 * 60 * 1000
+	antiBoostMaxRecentAgainstSameOpponent       = 3
+	antiBoostRepeatWeight                       = 0.5
 )
 
-// recordEncounterLocked 在房间首次公开时登记本场并返回防刷分权重,
-// 判定顺序对齐 AntiBoostPolicy.Evaluate: 频次上限 -> 分差 -> 第3局衰减 -> 1.0
-func (h *Hub) recordEncounterLocked(m *liveMatch, now time.Time) float64 {
+func (h *Hub) matchesByIDLocked(matchID string) (*liveMatch, bool) {
+	if roomCode, ok := h.roomByID[matchID]; ok {
+		m, exists := h.matches[roomCode]
+		return m, exists && m.id == matchID
+	}
+	return nil, false
+}
+
+func encounterPairKey(m *liveMatch) string {
+	a, b := m.playerOrder[0], m.playerOrder[1]
+	if a > b {
+		a, b = b, a
+	}
+	return a + "|" + b
+}
+
+// syncEncounterLedgerLocked 只把已正常结束且非作废的计分局写进交手台账 (对齐云端 is_void = 0 AND end_reason != 'void'),
+// 未打完退房、TTL 超时清理、平局/换图作废(endReason == "void") 均不占交手次数; 事后改判 void 时同步回滚。
+func (h *Hub) syncEncounterLedgerLocked(m *liveMatch, nowMs int64) {
+	if m == nil || len(m.playerOrder) < 2 {
+		return
+	}
+	wantRecord := m.rated && m.state == "finished" && m.endReason != "void"
+	key := encounterPairKey(m)
+	changed := false
+
+	if wantRecord {
+		atMs := m.endedAt
+		if atMs <= 0 {
+			atMs = nowMs
+		}
+		if m.recordedEncounter && m.encounterAtMs == atMs {
+			return
+		}
+		byID := h.encounters[key]
+		if byID == nil {
+			byID = make(map[string]int64)
+			h.encounters[key] = byID
+		}
+		byID[m.id] = atMs
+		m.recordedEncounter = true
+		m.encounterAtMs = atMs
+		changed = true
+	} else if m.recordedEncounter {
+		if byID := h.encounters[key]; byID != nil {
+			delete(byID, m.id)
+			if len(byID) == 0 {
+				delete(h.encounters, key)
+			}
+		}
+		m.recordedEncounter = false
+		m.encounterAtMs = 0
+		changed = true
+	}
+
+	if changed {
+		// 其它正在进行或刚结束的对局预估权重可能因此变化, 立即标记重推
+		for _, other := range h.matches {
+			if other.id != m.id && other.published {
+				h.dirtyUpsert[other.id] = struct{}{}
+			}
+		}
+	}
+}
+
+// computeAntiBoostLocked 只读计算防刷分权重, 与云端 evaluateAntiBoostWeight / countRecentEncounters 完全同口径:
+// 窗口 [T_start - windowMinutes, T_start] 内非作废已结算交手次数 (不含本局自身), 判定顺序:
+// 非计分/自战(0) -> 频次上限(>=3 为 0) -> 分差(>650 为 0.5) -> 第3局衰减(==2 为 0.5) -> 1.0
+func (h *Hub) computeAntiBoostLocked(m *liveMatch) float64 {
 	if m == nil || len(m.playerOrder) < 2 {
 		return 1.0
 	}
@@ -745,30 +856,33 @@ func (h *Hub) recordEncounterLocked(m *liveMatch, now time.Time) float64 {
 	if a == b {
 		return 0.0
 	}
-	if a > b {
-		a, b = b, a
-	}
-	key := a + "|" + b
-	nowMs := now.UnixMilli()
-	cutoff := nowMs - antiBoostWindowMs
-	list := h.encounters[key]
-	recent := 0
-	for _, ts := range list {
-		if ts > cutoff {
-			list[recent] = ts
-			recent++
+
+	refAt := m.startedAt
+	if refAt <= 0 {
+		refAt = m.updatedAt.UnixMilli()
+		if refAt <= 0 {
+			refAt = time.Now().UnixMilli()
 		}
 	}
-	list = list[:recent]
-	h.encounters[key] = append(list, nowMs)
+	cutoff := refAt - antiBoostWindowMs
+	recent := 0
+	if byID := h.encounters[encounterPairKey(m)]; byID != nil {
+		for matchID, ts := range byID {
+			if matchID == m.id {
+				continue
+			}
+			if ts >= cutoff && ts <= refAt {
+				recent++
+			}
+		}
+	}
 
-	var gap int
 	eloA, eloB := slotElo(m.players[a]), slotElo(m.players[b])
-	gap = eloA - eloB
+	gap := eloA - eloB
 	if gap < 0 {
 		gap = -gap
 	}
-	if recent >= antiBoostMaxRecentSameOpponent {
+	if recent >= antiBoostMaxRecentAgainstSameOpponent {
 		return 0.0
 	}
 	if gap > antiBoostGapThreshold {
@@ -862,7 +976,11 @@ func (h *Hub) runLoop() {
 
 		case <-h.flushSignal:
 			if flushTimer == nil {
-				flushTimer = time.NewTimer(h.cfg.CoalesceWindow)
+				interval := h.cfg.CoalesceWindow
+				if h.traffic != nil {
+					interval = h.traffic.LiveCoalesceInterval(interval)
+				}
+				flushTimer = time.NewTimer(interval)
 				flushCh = flushTimer.C
 			}
 
@@ -884,20 +1002,22 @@ func (h *Hub) runLoop() {
 
 func (h *Hub) sweepExpiredLocked(now time.Time) bool {
 	changed := false
-	// 清理超过防刷分窗口的旧交手记录, 避免 map 无限增长
+	// 清理早已滚出任何有效统计窗口的旧交手记录 (保留 2 倍窗口冗余, 不误删当前窗口), 避免 map 无限增长
 	if len(h.encounters) > 0 {
-		cutoff := now.UnixMilli() - antiBoostWindowMs
-		for k, list := range h.encounters {
-			kept := list[:0]
-			for _, ts := range list {
-				if ts > cutoff {
-					kept = append(kept, ts)
+		cutoff := now.UnixMilli() - 2*antiBoostWindowMs
+		for k, byID := range h.encounters {
+			for id, ts := range byID {
+				if ts < cutoff {
+					delete(byID, id)
+					// 若对应卡片仍在内存中, 同步复位其入账标记, 防止后续状态刷新把过期记录写回
+					if m, ok := h.matchesByIDLocked(id); ok && m.encounterAtMs == ts {
+						m.recordedEncounter = false
+						m.encounterAtMs = 0
+					}
 				}
 			}
-			if len(kept) == 0 {
+			if len(byID) == 0 {
 				delete(h.encounters, k)
-			} else {
-				h.encounters[k] = kept
 			}
 		}
 	}
@@ -950,13 +1070,20 @@ func (h *Hub) flushDirty() {
 		return
 	}
 
+	compact := h.traffic != nil && h.traffic.CompactSSEPayload()
 	var upserts []MatchView
 	if len(h.dirtyUpsert) > 0 {
 		upserts = make([]MatchView, 0, len(h.dirtyUpsert))
 		for id := range h.dirtyUpsert {
 			if code, ok := h.roomByID[id]; ok {
 				if m, ok2 := h.matches[code]; ok2 && m.published {
-					upserts = append(upserts, h.buildMatchViewLocked(m, now))
+					view := h.buildMatchViewLocked(m, now)
+					if compact {
+						// 节能模式: 卡片上常规进度条已够用, 不随每次 upsert 重复推全量锚点权重数组
+						// 首屏 snapshot 与展开曲线接口仍带完整字段, 网页功能不受影响
+						view.SegmentWeights = nil
+					}
+					upserts = append(upserts, view)
 				}
 			}
 		}
@@ -1184,9 +1311,13 @@ func mergeSplits(existing, incoming []SplitPoint) []SplitPoint {
 	}
 	for _, s := range incoming {
 		if idx, ok := byKey[s.Key]; ok {
-			// 非估算值可覆盖估算值
+			// 非估算值可覆盖估算值; 真实篝火记录可升级覆盖非篝火兜底记录, 并补 ne 字段
 			if out[idx].Estimated && !s.Estimated {
 				out[idx] = s
+			} else if out[idx].NoCampfire && !s.NoCampfire {
+				out[idx] = s
+			} else if out[idx].NadirEntryMs == 0 && s.NadirEntryMs > 0 {
+				out[idx].NadirEntryMs = s.NadirEntryMs
 			}
 			continue
 		}
@@ -1196,6 +1327,8 @@ func mergeSplits(existing, incoming []SplitPoint) []SplitPoint {
 		byKey[s.Key] = len(out)
 		out = append(out, s)
 	}
+	// 按累计用时排序: 实时上报到达顺序可能乱序 (例如 NADIR 后补主山段)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ElapsedMs < out[j].ElapsedMs })
 	return out
 }
 
