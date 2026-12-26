@@ -7,21 +7,28 @@ namespace PeakCSR
     [HarmonyPatch(typeof(PauseMenuMainPage), "Quit")]
     public static class LeaveProtocolPatch
     {
-        public static void Prefix()
+        public static bool Prefix()
         {
             try
             {
                 // 静态闸门: 只在 PCSR 对局内生效, 绝不干扰普通 RANKED 联机
-                if (!MatchCoordinator.IsCurrentPeakCsrMatch()) return;
+                if (!MatchCoordinator.IsCurrentPeakCsrMatch()) return true;
 
                 MatchCoordinator mc = MatchCoordinator.Instance;
-                if (mc == null) return;
+                if (mc == null) return true;
+                // 开赛 60 秒内禁止 ESC 退出到主菜单
+                if (!mc.CanLeaveNow())
+                {
+                    mc.NotifyLeaveLocked();
+                    return false;
+                }
                 mc.AnnounceVoluntaryLeave();
             }
             catch (Exception ex)
             {
                 PcsrLog.LogWarning("[PeakCSR] 主动退出宣告失败 (不影响退出本身): " + ex.Message);
             }
+            return true;
         }
     }
 }
