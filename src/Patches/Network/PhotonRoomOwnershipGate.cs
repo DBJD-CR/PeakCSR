@@ -170,7 +170,7 @@ namespace PeakCSR
                 MatchCoordinator mc = MatchCoordinator.Instance;
                 if (mc != null && session != null && ReferenceEquals(mc.CurrentSession, session))
                 {
-                    mc.Settlement.ConcludeVoid(session, "photon_room_hijack:" + verdict);
+                    mc.Settlement.ConcludeVoid(session, CsrLoc.T("status.room_hijacked_void"), "room_hijack");
                 }
             }
             catch (Exception ex)

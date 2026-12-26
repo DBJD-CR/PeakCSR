@@ -222,7 +222,7 @@ namespace PeakCSR
                 PhotonResilience.ForceKillLoadingScreen();
                 if (session.State != CsMatchState.Finished)
                 {
-                    mc.Settlement.ConcludeVoid(session, CsrLoc.T("status.void_left_map"));
+                    mc.Settlement.ConcludeVoid(session, CsrLoc.T("status.void_left_map"), "photon_disconnect");
                 }
             }
             catch (Exception ex)
