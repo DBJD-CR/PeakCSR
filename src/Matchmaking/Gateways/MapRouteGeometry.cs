@@ -48,6 +48,7 @@ namespace PeakCSR
                     result[i].Z = pts[i].Z;
                     result[i].IsNadir = pts[i].IsNadir;
                     result[i].Biome = pts[i].BiomeOrdinal;
+                    result[i].BiomeRaw = pts[i].BiomeRaw;
                     result[i].Title = pts[i].Title;
                 }
                 return result;
@@ -90,6 +91,7 @@ namespace PeakCSR
                 if (fire == null) return false;
 
                 Vector3 p = fire.transform.position;
+                point.X = p.x;
                 point.Y = p.y;
                 point.Z = p.z;
                 return true;
@@ -475,13 +477,13 @@ namespace PeakCSR
                 while (last > 0 && pts[last].IsNadir) last--;
                 if (last < 1) return false;
 
-                // 全山: 0 .. last; 天阶 8 强制天底时把尾部 NADIR 点包进路线终点
+                // 全山: 0 .. last; 天阶 8 强制天底时为天底段保留独立末尾槽位
                 if (route <= 0)
                 {
                     startIndex = 0;
                     bool includeNadir = false;
                     try { includeNadir = Ascents.shouldRequireNadir; } catch { includeNadir = false; }
-                    endIndex = includeNadir && rawLast > last ? rawLast : last;
+                    endIndex = includeNadir ? Math.Max(rawLast, last + 1) : last;
                     return true;
                 }
 
