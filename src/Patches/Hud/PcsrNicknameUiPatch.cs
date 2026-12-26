@@ -309,45 +309,7 @@ namespace PeakCSR
         }
     }
 
-    // 左下角聊天框玩家发言行
-    [HarmonyPatch(typeof(LiveChatOverlay), "Format")]
-    public static class LiveChatNicknamePatch
-    {
-        public static void Postfix(ChatEntry entry, ref string __result)
-        {
-            try
-            {
-                if (entry == null || string.IsNullOrEmpty(__result)) return;
-                RaceInfo race = NicknameUiUtil.PcsrRace();
-                if (race == null) return;
-
-                // 系统行的进出房消息里同样带玩家名
-                string swapped = NicknameUiUtil.SwapNames(__result, race);
-                if (!string.Equals(swapped, __result, StringComparison.Ordinal)) __result = swapped;
-                if (entry.Kind != ChatEntryKind.Player) return;
-
-                string raw = entry.Name ?? "";
-                if (raw.Length < 2) return;
-
-                // 发送者不在参与者表里时退回到按 SteamId 查一次
-                if (!string.IsNullOrEmpty(entry.SteamId))
-                {
-                    string display = HudAlias.DisplayNameFor(raw, entry.SteamId);
-                    if (!string.IsNullOrEmpty(display) && !string.Equals(display, raw, StringComparison.Ordinal))
-                    {
-                        __result = MapRevealMask.ReplaceToken(__result, raw, display);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                if (DiagOnce.First("nickname.livechat"))
-                {
-                    PcsrLog.LogWarning("[PeakCSR] 聊天昵称替换异常: " + DiagOnce.Describe(ex, "nickname.livechat"));
-                }
-            }
-        }
-    }
+    // 左下角聊天框文本格式化统一由 LiveChatPresentation 在 Format Prefix 中接管
 
     // 登机牌上的参赛名单
     [HarmonyPatch(typeof(RankedPeak.Patches.BoardingPassPatch), "ShowRaceInfo")]
