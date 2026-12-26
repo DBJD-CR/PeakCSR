@@ -37,6 +37,10 @@ namespace PeakCSR
             if (entry == null || string.IsNullOrEmpty(entry.Body)) return;
             if (!entry.Body.StartsWith(PcsrProtocol.PacketPrefix, StringComparison.Ordinal)) return;
             if (entry.Mine) return;
+            // 道具燃料与观战分段快照仅供观战显示, 由独立订阅器处理, 绝不进入选手对战状态机/握手分支
+            if (entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "FUEL|", System.StringComparison.Ordinal)
+                || entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "SPLIT_Q", System.StringComparison.Ordinal)
+                || entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "SPLIT_DUMP|", System.StringComparison.Ordinal)) return;
 
             // 包能到就证明对端装了 PCSR 且实时通道是通的
             // 这条存活证据与"本地能否解析"解耦
@@ -133,7 +137,17 @@ namespace PeakCSR
             {
                 if (packet.HasSplit && s.State != CsMatchState.Idle)
                 {
-                    s.NoteOpponentSplit(packet.SplitIndex, packet.SplitMs);
+                    s.NoteOpponentSplit(packet.SplitIndex, packet.SplitMs, packet.SplitKey);
+                }
+                return;
+            }
+
+            // 对手交付信物进入天底: 以精确入口时刻完成主山末段
+            if (packet.Kind == PcsrPacketKind.NadirEnter)
+            {
+                if (packet.HasNadirMs && s.State != CsMatchState.Idle)
+                {
+                    s.NoteOpponentNadirEntry(packet.NadirMs);
                 }
                 return;
             }
@@ -173,8 +187,29 @@ namespace PeakCSR
             {
                 if (s.State != CsMatchState.Idle && !s.MatchVoided)
                 {
-                    PcsrLog.LogWarning("[PeakCSR] 收到对手的作废协议，本局同步作废。");
-                    _owner.Settlement.ConcludeVoid(s, CsrLoc.T("status.void_opp_dc", s.OpponentName));
+                    string peerVoidCode = packet.VoidReason ?? "";
+                    bool isExploitVoid = !string.IsNullOrEmpty(peerVoidCode)
+                        && peerVoidCode.StartsWith("exploit:", StringComparison.OrdinalIgnoreCase);
+                    if (isExploitVoid)
+                    {
+                        string kinds = peerVoidCode.Substring(8);
+                        PcsrLog.LogWarning("[PeakCSR] 收到对手漏洞作废协议，本局同步作废: " + kinds);
+                        string tip = CsrLoc.T("chat.void.exploit_win", s.OpponentName,
+                            IntegrityReasonLabels.DescribeList(kinds, "+", CsrLoc.Current == CsrLanguage.ZhCn));
+                        try { _owner.Gateway.PushSystemChat(tip); } catch { }
+                        _owner.Settlement.ConcludeVoid(s, tip, "opponent_exploit:" + kinds);
+                    }
+                    else if (!string.IsNullOrEmpty(peerVoidCode) && peerVoidCode != "client_void")
+                    {
+                        PcsrLog.LogWarning("[PeakCSR] 收到对手的作废协议 (" + peerVoidCode + ")，本局同步作废。");
+                        _owner.Settlement.ConcludeVoid(s,
+                            CsrLoc.T("report.void.opp_prefix") + ReportReasonText.DescribeVoidReason(peerVoidCode), peerVoidCode);
+                    }
+                    else
+                    {
+                        PcsrLog.LogWarning("[PeakCSR] 收到对手的作废协议，本局同步作废。");
+                        _owner.Settlement.ConcludeVoid(s, CsrLoc.T("status.void_opp_dc", s.OpponentName), "opp_disconnect");
+                    }
                 }
                 return;
             }
@@ -186,6 +221,8 @@ namespace PeakCSR
                 if (s.State != CsMatchState.Finished && s.State != CsMatchState.Idle && !s.MatchVoided)
                 {
                     PcsrLog.LogInfo("[PeakCSR] 对手阵亡，本局判胜。");
+                    // 先播报再结算: 结算后 State=Finished 会跳过后续 Sync 的播报分支
+                    s.AnnounceOpponentElimination("loser_died");
                     _owner.Settlement.ConcludeMatch(s, true, CsrLoc.T("status.win.opp_died", s.OpponentName), "loser_died");
                 }
                 return;
@@ -199,6 +236,8 @@ namespace PeakCSR
                 {
                     PcsrLog.LogInfo("[PeakCSR] 对手主动退出对局 (LEAVE)，判定我方胜利。");
                     _owner.Gateway.PushSystemChat(CsrLoc.T("chat.leave.opp", s.OpponentName));
+                    // 标记对手落败播报已出, 避免后续快照把它再播成"阵亡"
+                    s.OppDnfAnnounced = true;
                     _owner.Settlement.ConcludeMatch(s, true, CsrLoc.T("status.win.opp_left", s.OpponentName), "loser_left");
                 }
                 return;
@@ -209,9 +248,12 @@ namespace PeakCSR
             {
                 if (s.State != CsMatchState.Finished && s.State != CsMatchState.Idle)
                 {
+                    s.OppForfeitReceived = true;
                     PcsrLog.LogInfo("[PeakCSR] 收到对手投降协议，本局判胜。");
                     _owner.Gateway.PushSystemChat(CsrLoc.T("chat.forfeit.opp", s.OpponentName));
-                    _owner.Settlement.ConcludeMatch(s, true, CsrLoc.T("status.win.opp_dnf", s.OpponentName), "loser_forfeit");
+                    // 标记对手落败播报已出, 避免后续快照把它再播成"阵亡"
+                    s.OppDnfAnnounced = true;
+                    _owner.Settlement.ConcludeMatch(s, true, CsrLoc.T("status.win.opp_forfeit", s.OpponentName), "loser_forfeit");
                 }
                 return;
             }
@@ -297,7 +339,12 @@ namespace PeakCSR
                 if (!string.IsNullOrEmpty(entry.Name)
                     && string.Equals(entry.SteamId, s.OpponentSteamId, StringComparison.Ordinal))
                 {
-                    s.OpponentName = entry.Name;
+                    // 展示名必须 PCSR 昵称优先, 不能因握手包带的 Steam 名把 SessionRaceSync 已解析好的昵称覆盖回去
+                    s.OpponentName = PcsrDisplayName.Resolve(s.OpponentSteamId, entry.Name);
+                }
+                else if (string.IsNullOrEmpty(s.OpponentName) && !string.IsNullOrEmpty(s.OpponentSteamId))
+                {
+                    s.OpponentName = PcsrDisplayName.Resolve(s.OpponentSteamId, "");
                 }
 
                 // 算分基数以云端档案为准, 但缓存必须新鲜
@@ -316,76 +363,95 @@ namespace PeakCSR
                                 + s.OpponentElo + " -> 云端 " + cloudElo);
                             s.OpponentElo = cloudElo;
                         }
-                    }
-                    else if (!s.OpponentCloudEloRequested)
-                    {
-                        // 缓存缺失或已过期: 立刻拉一次最新档案, 回来后原地修正算分基数
-                        s.OpponentCloudEloRequested = true;
-                        string requestSteamId = s.OpponentSteamId;
-                        _owner.Ladder.RequestProfile(requestSteamId, p =>
+
+                        // 无论 ELO 缓存是否新鲜 (ELO 可能在别处预热过但昵称缺失), 只要缓存里没有 PCSR 昵称就补拉一次昵称
+                        bool needNickRefresh = cloudOpp == null || string.IsNullOrWhiteSpace(cloudOpp.Nickname);
+                        if (needNickRefresh && !s.OpponentCloudEloRequested)
                         {
-                            if (p == null || p.Elo <= 0) return;
-                            MatchSession cur = _owner.CurrentSession;
-                            if (!ReferenceEquals(cur, s)) return;
-                            if (!string.Equals(cur.OpponentSteamId, requestSteamId, StringComparison.Ordinal)) return;
-                            if (cur.OpponentVerified && cur.State != CsMatchState.WaitingOpponent) return;
-                            int cloudElo = p.Elo;
-                            if (cloudElo < 100) cloudElo = 100;
-                            if (cloudElo > 5000) cloudElo = 5000;
-                            cur.OpponentElo = cloudElo;
-                            PcsrLog.LogInfo("[PeakCSR] 对手云端档案已刷新, 算分基数取云端值 " + cloudElo + "。");
-                            _owner.NotifyStateChanged();
-                        });
+                            s.OpponentCloudEloRequested = true;
+                            string requestSteamId = s.OpponentSteamId;
+                            _owner.Ladder.RequestProfile(requestSteamId, p =>
+                            {
+                                MatchSession cur = _owner.CurrentSession;
+                                if (p == null || cur == null) return;
+                                if (!string.Equals(cur.OpponentSteamId, requestSteamId, StringComparison.Ordinal)) return;
+                                if (!string.IsNullOrEmpty(p.Nickname))
+                                {
+                                    string oldName = cur.OpponentName;
+                                    cur.OpponentName = p.Nickname;
+                                    RefreshStatusNameIfCurrent(cur, oldName, p.Nickname);
+                                }
+                                if (p.Elo <= 0) { _owner.NotifyStateChanged(); return; }
+                                if (cur.OpponentVerified && cur.State != CsMatchState.WaitingOpponent) { _owner.NotifyStateChanged(); return; }
+                                int cloudElo = p.Elo;
+                                if (cloudElo < 100) cloudElo = 100;
+                                if (cloudElo > 5000) cloudElo = 5000;
+                                cur.OpponentElo = cloudElo;
+                                PcsrLog.LogInfo("[PeakCSR] 对手云端档案已刷新, 算分基数取云端值 " + cloudElo + "。");
+                                _owner.NotifyStateChanged();
+                            });
+                        }
                     }
-                }
 
-                bool wasVerified = s.OpponentVerified;
-                s.OpponentVerified = true;
+                    bool wasVerified = s.OpponentVerified;
+                    s.OpponentVerified = true;
 
-                if (packet.Kind == PcsrPacketKind.Syn)
-                {
-                    _owner.Handshake.SendHandshakePacket(s, "ACK");
-                    s.HandshakeAcked = true;
-                }
-                else if (packet.Kind == PcsrPacketKind.Ack)
-                {
-                    s.HandshakeAcked = true;
-                }
-
-                // 对端支持存活探测时才启用严格判定
-                if (packet.HasPingCap) s.OpponentPingCapable = true;
-
-                // 版本协商: 协议版本 + 模组版本都必须过闸才允许开赛
-                // 协议不一致时字段布局不同, 位掩码解析会错位, 所以不管计分与否都拦
-                s.OpponentProtocolVersionKnown = true;
-                s.OpponentProtocolVersion = packet.ProtocolVersion;
-                if (!string.IsNullOrEmpty(packet.PluginVersion))
-                {
-                    s.OpponentPluginVersionKnown = true;
-                    s.OpponentPluginVersion = PcsrVersionGate.Sanitize(packet.PluginVersion);
-                }
-                // 对手转发的云端下限: 本机拿不到云端数据时靠它兜底
-                s.OpponentMinSupported = PcsrVersionGate.Sanitize(packet.MinSupported);
-                _owner.Gates.EvaluateVersionGate(s);
-
-                // 模组集合规复判: 只在本端用"我自己的白名单"复核对手自报的违规清单
-                // 对手改客户端让自己"总是通过"是无效的, 因为判定发生在这里
-                if (packet.HasModViolations)
-                {
-                    s.OpponentModViolationsKnown = true;
-                    s.OpponentModViolations = packet.ModViolations ?? "";
-                }
-                _owner.Gates.EvaluateModSetGate(s);
-
-                if (!wasVerified)
-                {
-                    PcsrLog.LogInfo("[PeakCSR] 对手握手校验成功: " + s.OpponentName + " (ELO: " + s.OpponentElo + ")");
-                    if (s.State == CsMatchState.WaitingOpponent)
+                    if (packet.Kind == PcsrPacketKind.Syn)
                     {
-                        s.StatusMessage = CsrLoc.T("status.matched_starting", s.OpponentName, s.OpponentElo);
+                        _owner.Handshake.SendHandshakePacket(s, "ACK");
+                        s.HandshakeAcked = true;
                     }
-                    _owner.NotifyStateChanged();
+                    else if (packet.Kind == PcsrPacketKind.Ack)
+                    {
+                        s.HandshakeAcked = true;
+                    }
+
+                    // 对端支持存活探测时才启用严格判定
+                    if (packet.HasPingCap) s.OpponentPingCapable = true;
+
+                    // 版本协商: 协议版本 + 模组版本都必须过闸才允许开赛
+                    // 协议不一致时字段布局不同, 位掩码解析会错位, 所以不管计分与否都拦
+                    s.OpponentProtocolVersionKnown = true;
+                    s.OpponentProtocolVersion = packet.ProtocolVersion;
+                    if (!string.IsNullOrEmpty(packet.PluginVersion))
+                    {
+                        s.OpponentPluginVersionKnown = true;
+                        s.OpponentPluginVersion = PcsrVersionGate.Sanitize(packet.PluginVersion);
+                    }
+                    // 对手转发的云端下限: 本机拿不到云端数据时靠它兜底
+                    s.OpponentMinSupported = PcsrVersionGate.Sanitize(packet.MinSupported);
+                    _owner.Gates.EvaluateVersionGate(s);
+
+                    // 模组集合规复判: 只在本端用"我自己的白名单"复核对手自报的违规清单
+                    // 对手改客户端让自己"总是通过"是无效的, 因为判定发生在这里
+                    if (packet.HasModViolations)
+                    {
+                        s.OpponentModViolationsKnown = true;
+                        s.OpponentModViolations = packet.ModViolations ?? "";
+                    }
+                    _owner.Gates.EvaluateModSetGate(s);
+
+                    if (!wasVerified)
+                    {
+                        PcsrLog.LogInfo("[PeakCSR] 对手握手校验成功: " + s.OpponentName + " (ELO: " + s.OpponentElo + ")");
+                        if (s.State == CsMatchState.WaitingOpponent)
+                        {
+                            s.StatusMessage = CsrLoc.T("status.matched_starting", s.OpponentName, s.OpponentElo);
+                        }
+                        _owner.NotifyStateChanged();
+                    }
                 }
+            }
+        }
+
+        // 昵称异步拉回来后, 同步替换已经写入 StatusMessage 里的旧 Steam 名 (如 "已匹配对手 <Steam名>")
+        private static void RefreshStatusNameIfCurrent(MatchSession s, string oldName, string newName)
+        {
+            if (s == null || string.IsNullOrEmpty(oldName) || string.IsNullOrEmpty(newName)) return;
+            if (string.Equals(oldName, newName, StringComparison.Ordinal)) return;
+            if (!string.IsNullOrEmpty(s.StatusMessage))
+            {
+                s.StatusMessage = MapRevealMask.ReplaceToken(s.StatusMessage, oldName, newName);
             }
         }
     }
