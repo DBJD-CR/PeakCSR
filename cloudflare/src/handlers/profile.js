@@ -12,6 +12,7 @@ import {
   invalidateNameRepairCache,
 } from "../db/players.js";
 import { clampSeedElo } from "../domain/rating.js";
+import { buildAccountStatus } from "../domain/accountstatus.js";
 
 export async function handleProfile(url, env) {
   const steamId = (url.searchParams.get("steamId") || "").trim();
@@ -36,6 +37,9 @@ export async function handleProfile(url, env) {
   // 最常玩难度/模式以 settled_matches 现场推导为准
   const derived = row ? await derivePreferences(env.DB, steamId) : null;
   const profile = row ? withDerivedPreferences(row, derived) : null;
+  if (profile) {
+    profile.account_status = await buildAccountStatus(env.DB, steamId);
+  }
 
   return jsonResp(
     {
@@ -168,7 +172,7 @@ export async function handleProfileUpdate(body, env) {
   let claimNickname = false;
   if (!effectiveKeepNickname && !nickEquivalent) {
     if (nickname !== "") {
-      // 冷却只约束"改成新昵称": 首次命名或改名后 24h 内不能再次改名
+      // 冷却只约束"改成新昵称": 首次命名或改名后 31 天内不能再次改名
       const lastChange = player.nickname_updated_at || 0;
       if (lastChange > 0 && now - lastChange < NICK_COOLDOWN_MS) {
         const remainH = Math.ceil((NICK_COOLDOWN_MS - (now - lastChange)) / 3600000);
