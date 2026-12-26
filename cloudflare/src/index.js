@@ -25,15 +25,12 @@ import { handleStats } from "./handlers/stats.js";
 import { handleSearch } from "./handlers/search.js";
 import { handleVersion } from "./handlers/version.js";
 import { handleEndpoints } from "./handlers/endpoints.js";
-import {
-  handlePresencePost,
-  handlePresenceSummary,
-  handlePresenceTrend,
-  handlePresenceScheduled,
-} from "./handlers/presence.js";
+import { handleBehaviorEvent, handleBanStatus } from "./handlers/behavior.js";
+import { handleInboxGet } from "./handlers/inbox.js";
+import { handlePresenceProxy } from "./handlers/presence.js";
 
 // 边缘缓存 TTL (秒): 只给"陈旧几十秒无所谓"的聚合/公开端点用
-// profile / history / pbs / search 刻意不走边缘缓存 (见 lib/cache.js 说明)
+// history / pbs / search 刻意不走边缘缓存 (见 lib/cache.js 说明); profile 仅走 3s 极短缓存吸收突发重复查询
 const EDGE_TTL = {
   stats: 30,
   recent: 30,
@@ -42,6 +39,8 @@ const EDGE_TTL = {
   leaderboard: 20,
   pbsboard: 15,
   reportdetail: 15,
+  // 极短 3s 边缘缓存: 仅吸收并发重复点查 (如 VPS 档案缓存刷新/连点), 不影响权威分秒级收敛
+  profile: 3,
 };
 
 // 写端点的请求体上限: 超大 body 在进 JSON.parse 之前就拒掉
@@ -50,7 +49,7 @@ const BODY_LIMIT = {
   profile: 8 * 1024,
   pbs: 64 * 1024,
   report: 128 * 1024,
-  admin: 16 * 1024,
+  admin: 32 * 1024,
   presence: 2 * 1024,
 };
 
@@ -145,12 +144,20 @@ export default {
         });
       }
       // profile / history / reportdetail / pbs 都带 steamId, 走主体桶把单人连点隔离出去
-      // profile / history / pbs 刻意不走边缘缓存, 确保结算/改档/PB 上传后立即可见
+      // profile 走 3s 极短缓存吸收突发重复点查; history / pbs 不缓存, 确保结算/改档/PB 上传后立即可见
       if (url.pathname === "/api/profile" && request.method === "GET") {
         return await limitedRead(env, request, url.pathname, function () {
-          return withDb(env, function () {
-            return handleProfile(url, env);
-          });
+          return serveWithEdgeCache(
+            request,
+            ctx,
+            EDGE_TTL.profile,
+            function () {
+              return withDb(env, function () {
+                return handleProfile(url, env);
+              });
+            },
+            ["steamId"],
+          );
         });
       }
       if (url.pathname === "/api/history" && request.method === "GET") {
@@ -197,35 +204,28 @@ export default {
           });
         });
       }
-      // 在线状态: 心跳节奏很密但响应很小, 边缘缓存只给 summary 十几秒
-      if (url.pathname === "/api/presence/summary" && request.method === "GET") {
-        return await limited(env, request, "read", function () {
-          return serveWithEdgeCache(
-            request,
-            ctx,
-            10,
-            function () {
-              return withDb(env, function () {
-                return handlePresenceSummary(env);
-              });
-            },
-            [],
-          );
+      if (url.pathname === "/api/ban" && request.method === "GET") {
+        return await limitedRead(env, request, url.pathname, function () {
+          return withDb(env, function () {
+            return handleBanStatus(url, env);
+          });
         });
       }
-      if (url.pathname === "/api/presence/trend" && request.method === "GET") {
+      if (url.pathname === "/api/inbox" && request.method === "GET") {
+        return await limitedRead(env, request, url.pathname, function () {
+          return withDb(env, function () {
+            return handleInboxGet(url, env);
+          });
+        });
+      }
+      // 在线状态已迁移到 VPS Go 内存聚合: 直连 Worker 时也统一透明代理到 VPS, 不写 D1、不套边缘缓存
+      if (
+        (url.pathname === "/api/presence" && request.method === "POST") ||
+        ((url.pathname === "/api/presence/summary" || url.pathname === "/api/presence/trend") &&
+          request.method === "GET")
+      ) {
         return await limited(env, request, "read", function () {
-          return serveWithEdgeCache(
-            request,
-            ctx,
-            60,
-            function () {
-              return withDb(env, function () {
-                return handlePresenceTrend(url, env);
-              });
-            },
-            ["hours"],
-          );
+          return handlePresenceProxy(request, env);
         });
       }
 
@@ -262,11 +262,11 @@ export default {
           });
         });
       }
-      if (url.pathname === "/api/presence" && request.method === "POST") {
-        return await limited(env, request, "presence", async function () {
-          const body = await readJsonBody(request, BODY_LIMIT.presence);
+      if (url.pathname === "/api/behavior" && request.method === "POST") {
+        return await limited(env, request, "behavior", async function () {
+          const body = await readJsonBody(request, BODY_LIMIT.report);
           return await withDb(env, function () {
-            return handlePresencePost(body, env);
+            return handleBehaviorEvent(body, env);
           });
         });
       }
@@ -283,15 +283,6 @@ export default {
     }
   },
 
-  // Cron Trigger: 每 5 分钟落一个在线趋势桶
-  async scheduled(event, env, ctx) {
-    try {
-      await ensureSchema(env.DB);
-      await handlePresenceScheduled(env);
-    } catch (err) {
-      console.error("[presence] 快照写入失败: " + (err && err.stack ? err.stack : err));
-    }
-  },
 };
 
 // D1 表结构闸门: 仅在真正需要访问 D1 且当前 isolate 尚未自检时执行自动迁移
