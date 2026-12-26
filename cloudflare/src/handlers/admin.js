@@ -4,6 +4,7 @@ import { jsonResp, matchKey } from "../lib/http.js";
 import { constantTimeEqual } from "../lib/crypto.js";
 import { modeRollbackColumns, isPlaceholderName, invalidateNameRepairCache } from "../db/players.js";
 import { sanitizeNickname, sanitizePlayerName } from "../domain/nickname.js";
+import { sendPlayerMessage } from "./inbox.js";
 import { settleEloOnDb } from "../db/settlement.js";
 import { calculateSettlementOutcome, evaluateAntiBoostWeight } from "../domain/rating.js";
 import rules from "../../../shared/rating-rules.json";
@@ -12,6 +13,11 @@ import rules from "../../../shared/rating-rules.json";
 const MIN_ALLPEAK_MS = 5 * 60 * 1000;
 const MIN_ASCENT_MS = 5 * 60 * 1000;
 const MIN_TIME_MS = 60 * 1000;
+
+// 17 位数字 SteamID 校验 (与 lib/http.js 的 isValidSteamId 同口径)
+function isValidSteamIdLocal(v) {
+  return /^\d{17}$/.test(String(v || "").trim());
+}
 
 // 回滚时的分数上下限直接取规则值, 避免在多处硬编码
 function rulesFloor() {
@@ -70,6 +76,111 @@ export async function handleAdmin(request, body, env) {
     // 历史里保留原始增减 (审计可追溯), 作废通过 is_void 判定, 不再清零 delta
     await audit(env, action, JSON.stringify({ key, inviteCode: row.invite_code, seed: row.seed }), note, now);
     return jsonResp({ ok: true, status: "voided", matchKey: key }, 200);
+  }
+
+  // 批量作废: 严格按 settled_at 从新到旧回滚, 保证 voidOneMatch 的"无后续对局"守卫逐场满足
+  if (action === "void-batch") {
+    const dryRun = body.dryRun !== false;
+    const limit = Math.min(500, Math.max(1, parseInt(body.limit || "200", 10)));
+    let sql = `SELECT * FROM settled_matches WHERE is_void = 0`;
+    const binds = [];
+    if (Array.isArray(body.matchKeys) && body.matchKeys.length > 0) {
+      const keys = body.matchKeys.map(String).slice(0, limit);
+      sql += ` AND match_key IN (${keys.map(function () { return "?"; }).join(",")})`;
+      for (const k of keys) binds.push(k);
+    } else if (Array.isArray(body.steamIds) && body.steamIds.length >= 2) {
+      const ids = body.steamIds.map(String).filter(isValidSteamIdLocal).slice(0, 10);
+      if (ids.length < 2) return jsonResp({ ok: false, error: "steamIds must be valid 17-digit SteamIDs" }, 400);
+      // 默认只回滚这些玩家彼此之间的交手, includeOthers:true 才扩大到他们与任何对手的对局
+      const pairConds = [];
+      for (let i = 0; i < ids.length; i++) {
+        for (let j = i + 1; j < ids.length; j++) {
+          pairConds.push(
+            "((winner_steam_id = ? AND loser_steam_id = ?) OR (winner_steam_id = ? AND loser_steam_id = ?))",
+          );
+          binds.push(ids[i], ids[j], ids[j], ids[i]);
+        }
+      }
+      sql += ` AND (${pairConds.join(" OR ")})`;
+      if (body.includeOthers === true) {
+        sql = `SELECT * FROM settled_matches WHERE is_void = 0 AND (winner_steam_id IN (${ids.map(function () { return "?"; }).join(",")}) OR loser_steam_id IN (${ids.map(function () { return "?"; }).join(",")}))`;
+        binds.length = 0;
+        for (const id of ids) binds.push(id, id);
+      }
+    } else {
+      return jsonResp({ ok: false, error: "matchKeys or steamIds (>=2) required" }, 400);
+    }
+    if (body.sinceMs) {
+      sql += " AND settled_at >= ?";
+      binds.push(parseInt(body.sinceMs, 10) || 0);
+    }
+    if (body.untilMs) {
+      sql += " AND settled_at <= ?";
+      binds.push(parseInt(body.untilMs, 10) || 0);
+    }
+    sql += " ORDER BY settled_at DESC LIMIT ?";
+    binds.push(limit);
+
+    const q = await env.DB.prepare(sql).bind(...binds).all();
+    const candidates = q.results || [];
+    const targets = candidates.map(function (r) {
+      return {
+        matchKey: r.match_key,
+        settledAt: r.settled_at,
+        winner: r.winner_steam_id,
+        loser: r.loser_steam_id,
+        winnerEloBefore: r.win_elo_before,
+        loserEloBefore: r.lose_elo_before,
+      };
+    });
+    if (dryRun) {
+      return jsonResp({ ok: true, status: "dry_run", count: targets.length, matches: targets }, 200);
+    }
+
+    let voided = 0;
+    const failed = [];
+    for (const row of candidates) {
+      try {
+        const results = await voidOneMatch(env, row, now);
+        const marker = results && results[2];
+        if (marker && marker.meta && marker.meta.changes > 0) voided++;
+      } catch (e) {
+        failed.push({ matchKey: row.match_key, error: String((e && e.message) || e) });
+      }
+    }
+    await audit(env, action, JSON.stringify({ requested: targets.length, voided, failed: failed.length }), note, now);
+    return jsonResp({ ok: failed.length === 0, status: "voided", voided, count: targets.length, failed, matches: targets }, failed.length ? 207 : 200);
+  }
+
+  // 给指定玩家发系统邮件到游戏内收件箱 (只投递通知, 不施加封禁或冷却)
+  if (action === "send-message") {
+    const steamId = String(body.steamId || "").trim();
+    if (!isValidSteamIdLocal(steamId)) {
+      return jsonResp({ ok: false, error: "Invalid steamId" }, 400);
+    }
+    const title = String(body.title || "").trim().slice(0, 80);
+    const bodyText = String(body.body || body.message || "").trim().slice(0, 4000);
+    if (!title || !bodyText) {
+      return jsonResp({ ok: false, error: "title and body required" }, 400);
+    }
+    const type = String(body.type || "WARNING").trim().toUpperCase().slice(0, 24) || "WARNING";
+    const markdown = body.markdown === true;
+    const expiresInDays = Number(body.expiresInDays || 0);
+    const expiresAt = expiresInDays > 0 ? now + Math.min(365, expiresInDays) * 86400000 : 0;
+    const id = "msg_" + now.toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+    await sendPlayerMessage(env, { id, steamId, title, body: bodyText, type, markdown, now, expiresAt });
+    await audit(env, action, JSON.stringify({ id, steamId, title, type, expiresAt }), note, now);
+    return jsonResp({ ok: true, status: "sent", id, steamId, expiresAt }, 200);
+  }
+
+  if (action === "list-messages") {
+    const steamId = String(body.steamId || "").trim();
+    const sql = steamId
+      ? "SELECT * FROM player_messages WHERE steam_id = ? ORDER BY created_at DESC LIMIT 50"
+      : "SELECT * FROM player_messages ORDER BY created_at DESC LIMIT 50";
+    const stmt = env.DB.prepare(sql);
+    const { results } = await (steamId ? stmt.bind(steamId) : stmt).all();
+    return jsonResp({ ok: true, count: (results || []).length, messages: results || [] }, 200);
   }
 
   // 试算: 用与 settleEloOnDb 完全相同的公式预测这局会怎么算, 一行不写
@@ -167,7 +278,7 @@ export async function handleAdmin(request, body, env) {
       .all();
     const splitRow = await env.DB.prepare("SELECT * FROM match_splits WHERE match_key = ?").bind(key).first();
     const integrity = await env.DB.prepare(
-      "SELECT submitter_steam_id, suspicious, blocking, reason FROM match_integrity WHERE match_key = ?",
+      "SELECT submitter_steam_id, suspicious, blocking, reason, exploit_kinds, console_events, console_samples, clock_ratio, clock_mismatch_ticks, force_win_events, created_at FROM match_integrity WHERE match_key = ?",
     )
       .bind(key)
       .all();
@@ -257,6 +368,24 @@ export async function handleAdmin(request, body, env) {
     return jsonResp({ ok: true, count: rows.length, matches: rows }, 200);
   }
 
+  if (action === "integrity") {
+    // 列出所有可疑完整性记录 (含 console_event / clock_mismatch 等未带 exploit_kinds 的软标记)
+    const steamId = String(body.steamId || "").trim();
+    const limit = Math.min(200, Math.max(1, parseInt(body.limit || "50", 10)));
+    const where = steamId ? "WHERE mi.suspicious = 1 AND mi.submitter_steam_id = ?" : "WHERE mi.suspicious = 1";
+    const stmt = env.DB.prepare(
+      `SELECT mi.match_key, mi.submitter_steam_id, COALESCE(p.player_name, '') AS player_name,
+              mi.reason, mi.exploit_kinds, mi.console_events, mi.console_samples, mi.clock_ratio,
+              mi.blocking, mi.created_at, COALESCE(s.is_void, -1) AS is_void, COALESCE(s.verify_method, '') AS verify_method
+       FROM match_integrity mi
+       LEFT JOIN players p ON p.steam_id = mi.submitter_steam_id
+       LEFT JOIN settled_matches s ON s.match_key = mi.match_key
+       ${where} ORDER BY mi.created_at DESC LIMIT ?`,
+    );
+    const { results } = await (steamId ? stmt.bind(steamId, limit) : stmt.bind(limit)).all();
+    return jsonResp({ ok: true, count: (results || []).length, records: results || [] }, 200);
+  }
+
   if (action === "exploits") {
     // 按漏洞特征筛选 PCSR 封堵补丁的命中记录
     // kind 为空则列出全部命中 (exploit_kinds <> '' 走部分索引)
@@ -342,7 +471,7 @@ export async function handleAdmin(request, body, env) {
   //
   // 与玩家侧 POST /api/profile 的区别:
   //   - 不走签名, 靠 ADMIN_TOKEN 鉴权
-  //   - 不受 24h 冷却约束 (运营需要立刻改掉冒名昵称)
+  //   - 不受 31 天冷却约束 (运营需要立刻改掉冒名昵称)
   //   - nickname 传空串表示清空, 回退到 Steam 名
   //   - 默认仍做跨命名空间占用检查, 传 force:true 可跳过 (处理"两边互相占着"的死结)
   if (action === "set-nickname") {
@@ -389,7 +518,7 @@ export async function handleAdmin(request, body, env) {
       }
     }
 
-    // 重置冷却窗口: 运营改完之后用户不该被 24h 冷却锁住
+    // 重置冷却窗口: 运营改完之后用户不该被冷却锁住
     const resetCooldown = body.resetCooldown !== false;
     const sets = ["nickname = ?", "updated_at = ?"];
     const binds = [nickname, now];
@@ -547,16 +676,16 @@ export async function handleAdmin(request, body, env) {
     const l = await env.DB.prepare("SELECT * FROM players WHERE steam_id = ?").bind(loserId).first();
     if (!w || !l) return jsonResp({ ok: false, error: "Player profile missing" }, 404);
 
-    const durationMs = parseInt(body.durationMs, 10);
-    if (!Number.isFinite(durationMs) || durationMs <= 0) {
-      return jsonResp({ ok: false, error: "durationMs (winner finish time) required" }, 400);
-    }
+    let durationMs = parseInt(body.durationMs, 10);
+    if (!Number.isFinite(durationMs) || durationMs < 0) durationMs = 0;
     // 赛制/难度/路线允许覆盖
     const fmt = body.format === undefined ? row.format : Math.max(0, Math.min(2, parseInt(body.format, 10) || 0));
     const asc = body.ascent === undefined ? row.ascent : Math.max(-1, Math.min(8, parseInt(body.ascent, 10) || 0));
     const rt = body.route === undefined ? row.route : Math.max(0, Math.min(11, parseInt(body.route, 10) || 0));
     const lvl = body.levelIndex === undefined ? row.level_index : parseInt(body.levelIndex, 10);
     const winProg = body.winnerProgress === undefined ? 1 : Number(body.winnerProgress);
+    // 与 report.js 同口径: 胜者未登顶完赛时不落完赛用时
+    if (winProg < 0.999) durationMs = 0;
     const loseProg = body.loserProgress === undefined ? 0 : Number(body.loserProgress);
     const winSplits = typeof body.winnerSplits === "string" ? body.winnerSplits : "";
     const loseSplits = typeof body.loserSplits === "string" ? body.loserSplits : "";
@@ -647,6 +776,218 @@ export async function handleAdmin(request, body, env) {
     return jsonResp({ ok: true, status: "restored", matchKey: key, settlement, row: restored }, 200);
   }
 
+  // 精确重放一条 ELO 链: 以指定局为起点, 恢复该局并按 settled_at 顺序重算所有受影响后续局
+  if (action === "replay-elo-chain") {
+    const startKey =
+      String(body.matchKey || "").trim() ||
+      matchKey(
+        String(body.inviteCode || "")
+          .trim()
+          .toUpperCase(),
+        parseInt(body.seed || "0", 10),
+      );
+    const startRow = await env.DB.prepare("SELECT * FROM settled_matches WHERE match_key = ?").bind(startKey).first();
+    if (!startRow) return jsonResp({ ok: false, error: "Match not found" }, 404);
+    if (!startRow.is_void && body.force !== true) {
+      return jsonResp({ ok: false, error: "Start match is not void; pass force:true to replay anyway" }, 409);
+    }
+
+    const afterRows = await env.DB.prepare(
+      "SELECT * FROM settled_matches WHERE settled_at > ? AND is_void = 0 ORDER BY settled_at ASC",
+    )
+      .bind(startRow.settled_at)
+      .all();
+    const participantIds = new Set([startRow.winner_steam_id, startRow.loser_steam_id]);
+    const chainRows = [];
+    for (const r of afterRows.results || []) {
+      if (participantIds.has(r.winner_steam_id) || participantIds.has(r.loser_steam_id)) {
+        chainRows.push(r);
+        participantIds.add(r.winner_steam_id);
+        participantIds.add(r.loser_steam_id);
+      }
+    }
+    const idList = Array.from(participantIds);
+    const chainKeys = [startKey, ...chainRows.map((r) => r.match_key)];
+
+    const snapshots = await buildReplaySnapshots(env, startRow, chainRows, idList);
+    const replayRows = [{ ...startRow, is_void: 0, verify_method: String(body.verifyMethod || "admin_restore_false_exploit").slice(0, 40) + ":restored" }, ...chainRows];
+    const dryRun = body.dryRun !== false;
+
+    if (dryRun) {
+      const sim = await simulateReplay(env, snapshots, replayRows, chainKeys);
+      await audit(
+        env,
+        action,
+        JSON.stringify({ startKey, dryRun: true, chain: chainKeys, results: sim.results }),
+        note,
+        now,
+      );
+      return jsonResp(
+        {
+          ok: true,
+          status: "dry_run",
+          startKey,
+          chain: chainKeys,
+          results: sim.results,
+          playersBefore: idList.map((id) => pickPlayerStats(snapshots.get(id))),
+          playersAfter: idList.map((id) => pickPlayerStats(sim.finalPlayers.get(id))),
+        },
+        200,
+      );
+    }
+
+    const backupRows = await env.DB.prepare(
+      `SELECT * FROM settled_matches WHERE match_key IN (${chainKeys.map(() => "?").join(",")})`,
+    )
+      .bind(...chainKeys)
+      .all();
+    const backupPlayers = await env.DB.prepare(
+      `SELECT * FROM players WHERE steam_id IN (${idList.map(() => "?").join(",")})`,
+    )
+      .bind(...idList)
+      .all();
+
+    const previewSnapshots = new Map(idList.map((id) => [id, { ...snapshots.get(id) }]));
+    let results;
+    try {
+      await env.DB.prepare(
+        `DELETE FROM settled_matches WHERE match_key IN (${chainKeys.map(() => "?").join(",")})`,
+      )
+        .bind(...chainKeys)
+        .run();
+      for (const id of idList) {
+        await writePlayerSnapshot(env, snapshots.get(id), now);
+      }
+
+      results = [];
+      for (const row of replayRows) {
+        const winnerId = row.winner_steam_id;
+        const loserId = row.loser_steam_id;
+        const winName = (previewSnapshots.get(winnerId) && previewSnapshots.get(winnerId).player_name) || "";
+        const loseName = (previewSnapshots.get(loserId) && previewSnapshots.get(loserId).player_name) || "";
+        const matchStartAt = Number(row.match_start_at) > 0 ? Number(row.match_start_at) : Number(row.settled_at) || now;
+        const settlement = await settleEloOnDb(
+          env.DB,
+          row.match_key,
+          row.invite_code,
+          row.seed,
+          winnerId,
+          winName,
+          Number(snapshots.get(winnerId).elo) || 1000,
+          loserId,
+          loseName,
+          Number(snapshots.get(loserId).elo) || 1000,
+          row.level_index,
+          row.ascent,
+          row.format,
+          row.route,
+          row.duration_ms,
+          row.winner_progress,
+          row.loser_progress,
+          row.verify_method || "replay",
+          Number(row.settled_at) || now,
+          "",
+          "",
+          Number(row.playstyle) || 0,
+          row.seed_type === undefined || row.seed_type === null ? -1 : row.seed_type,
+          !!row.winner_entered_nadir,
+          !!row.loser_entered_nadir,
+          {
+            matchStartAt,
+            biomeCode: row.biome_code || "",
+            endReason: row.end_reason || "",
+            segmentWeights: row.segment_weights || "",
+          },
+        );
+        results.push({
+          matchKey: row.match_key,
+          winner: winnerId,
+          loser: loserId,
+          ...settlement,
+          settledAt: Number(row.settled_at) || 0,
+        });
+      }
+    } catch (err) {
+      try {
+        await env.DB.prepare(
+          `DELETE FROM settled_matches WHERE match_key IN (${chainKeys.map(() => "?").join(",")})`,
+        )
+          .bind(...chainKeys)
+          .run();
+        for (const row of (backupRows.results || [])) {
+          await insertSettledRowRaw(env, row);
+        }
+        for (const row of (backupPlayers.results || [])) {
+          await writePlayerSnapshot(env, row, now);
+        }
+      } catch (restoreErr) {
+        console.error("[admin] replay rollback failed", restoreErr);
+      }
+      return jsonResp({ ok: false, error: "Replay failed: " + (err && err.message ? err.message : err) }, 500);
+    }
+
+    const finalPlayers = await env.DB.prepare(
+      `SELECT * FROM players WHERE steam_id IN (${idList.map(() => "?").join(",")})`,
+    )
+      .bind(...idList)
+      .all();
+    await audit(
+      env,
+      action,
+      JSON.stringify({ startKey, dryRun: false, chain: chainKeys, results }),
+      note,
+      now,
+    );
+    return jsonResp(
+      {
+        ok: true,
+        status: "replayed",
+        startKey,
+        chain: chainKeys,
+        results,
+        playersBefore: idList.map((id) => pickPlayerStats(snapshots.get(id))),
+        playersAfter: (finalPlayers.results || []).map((r) => pickPlayerStats(r)),
+      },
+      200,
+    );
+  }
+
+  // 清空异常记录: 按 matchKey 精确删除, 或按 steamId 清掉该玩家所有异常行
+  if (action === "clear-integrity") {
+    const targetMatchKey = String(body.matchKey || "").trim();
+    const targetSteamId = String(body.steamId || "").trim();
+    if (!targetMatchKey && !targetSteamId) {
+      return jsonResp({ ok: false, error: "matchKey or steamId required" }, 400);
+    }
+    const onlyAbnormal = body.onlyAbnormal !== false;
+    let sql = "DELETE FROM match_integrity WHERE 1=1";
+    const binds = [];
+    if (targetMatchKey) {
+      sql += " AND match_key = ?";
+      binds.push(targetMatchKey);
+    }
+    if (targetSteamId) {
+      sql += " AND submitter_steam_id = ?";
+      binds.push(targetSteamId);
+    }
+    if (!targetMatchKey && onlyAbnormal) {
+      sql += " AND (exploit_kinds <> '' OR suspicious <> 0 OR force_win_events > 0)";
+    }
+    const res = await env.DB.prepare(sql).bind(...binds).run();
+    const deleted = Number(res && res.meta ? res.meta.changes : 0) || 0;
+    await audit(
+      env,
+      action,
+      JSON.stringify({ matchKey: targetMatchKey, steamId: targetSteamId, onlyAbnormal, deleted }),
+      note,
+      now,
+    );
+    return jsonResp(
+      { ok: true, status: "cleared", deleted, matchKey: targetMatchKey, steamId: targetSteamId, onlyAbnormal },
+      200,
+    );
+  }
+
   // 撤销一次 restore: 按结算行里留存的 before/after 精确倒推, 并把该行从历史里移除
   if (action === "unrestore") {
     const key =
@@ -729,7 +1070,7 @@ export async function handleAdmin(request, body, env) {
     const winStreakExpr = winStreakSnap === null ? "CASE WHEN streak > 0 THEN streak - 1 ELSE 0 END" : "?";
     const winBestExpr =
       winBestSnap !== null && postWinStreak !== null
-        ? "CASE WHEN best_streak = ? AND ? < best_streak THEN ? ELSE best_streak END"
+        ? "CASE WHEN best_streak = ? THEN ? ELSE best_streak END"
         : "best_streak";
     const loseStreakExpr = loseStreakSnap === null ? "CASE WHEN streak < 0 THEN streak + 1 ELSE 0 END" : "?";
 
@@ -748,7 +1089,7 @@ export async function handleAdmin(request, body, env) {
     if (winStreakSnap !== null) winArgs.push(winStreakSnap);
     if (winBestSnap !== null && postWinStreak !== null) {
       const safeBest = Math.max(0, winBestSnap);
-      winArgs.push(postWinStreak, safeBest, safeBest);
+      winArgs.push(postWinStreak, safeBest);
     }
     winArgs.push(now, row.winner_steam_id, key);
 
@@ -906,18 +1247,25 @@ export async function handleAdmin(request, body, env) {
     if (!steamId || isNaN(category)) {
       return jsonResp({ ok: false, error: "Missing steamId or category" }, 400);
     }
-    let result;
-    if (body.subKey === undefined || body.subKey === null || body.subKey === "") {
-      result = await env.DB.prepare("DELETE FROM player_pbs WHERE steam_id = ? AND category = ?")
-        .bind(steamId, category)
-        .run();
-    } else {
+    let sql = "DELETE FROM player_pbs WHERE steam_id = ? AND category = ?";
+    const binds = [steamId, category];
+    let subKeyLabel = "*";
+    if (body.subKey !== undefined && body.subKey !== null && body.subKey !== "") {
       const subKey = parseInt(body.subKey, 10);
       if (isNaN(subKey)) return jsonResp({ ok: false, error: "Invalid subKey" }, 400);
-      result = await env.DB.prepare("DELETE FROM player_pbs WHERE steam_id = ? AND category = ? AND sub_key = ?")
-        .bind(steamId, category, subKey)
-        .run();
+      sql += " AND sub_key = ?";
+      binds.push(subKey);
+      subKeyLabel = subKey;
     }
+    let playstyleLabel = "*";
+    if (body.playstyle !== undefined && body.playstyle !== null && body.playstyle !== "") {
+      const ps = parseInt(body.playstyle, 10);
+      if (isNaN(ps) || ps < 0 || ps > 2) return jsonResp({ ok: false, error: "Invalid playstyle" }, 400);
+      sql += " AND playstyle = ?";
+      binds.push(ps);
+      playstyleLabel = ps;
+    }
+    const result = await env.DB.prepare(sql).bind(...binds).run();
     const deleted = Number(result && result.meta ? result.meta.changes : 0) || 0;
     await audit(
       env,
@@ -925,7 +1273,8 @@ export async function handleAdmin(request, body, env) {
       JSON.stringify({
         steamId,
         category,
-        subKey: body.subKey === undefined ? "*" : body.subKey,
+        subKey: subKeyLabel,
+        playstyle: playstyleLabel,
         deleted,
       }),
       note,
@@ -1025,6 +1374,117 @@ export async function handleAdmin(request, body, env) {
       },
       200,
     );
+  }
+
+  // ===== 玩家封禁 =====
+  if (action === "ban") {
+    const steamId = String(body.steamId || "").trim();
+    if (!isValidSteamIdLocal(steamId)) {
+      return jsonResp({ ok: false, error: "Missing or invalid steamId" }, 400);
+    }
+    const untilAt = Math.max(0, parseInt(body.untilAt, 10) || 0);
+    const reason = String(body.reason || "").trim().slice(0, 200);
+    const nowBan = Date.now();
+    const existing = await env.DB.prepare("SELECT steam_id FROM player_bans WHERE steam_id = ?").bind(steamId).first();
+    if (existing) {
+      await env.DB.prepare(
+        "UPDATE player_bans SET banned = 1, until_at = ?, reason = ?, updated_at = ? WHERE steam_id = ?",
+      )
+        .bind(untilAt, reason, nowBan, steamId)
+        .run();
+    } else {
+      await env.DB.prepare(
+        "INSERT INTO player_bans (steam_id, banned, until_at, reason, created_at, updated_at) VALUES (?, 1, ?, ?, ?, ?)",
+      )
+        .bind(steamId, untilAt, reason, nowBan, nowBan)
+        .run();
+    }
+    await audit(env, action, JSON.stringify({ steamId, untilAt, reason }), note, nowBan);
+    return jsonResp({ ok: true, status: "banned", steamId, untilAt, reason }, 200);
+  }
+
+  if (action === "unban") {
+    const steamId = String(body.steamId || "").trim();
+    if (!isValidSteamIdLocal(steamId)) {
+      return jsonResp({ ok: false, error: "Missing or invalid steamId" }, 400);
+    }
+    await env.DB.prepare(
+      "UPDATE player_bans SET banned = 0, until_at = 0, reason = '', updated_at = ? WHERE steam_id = ?",
+    )
+      .bind(Date.now(), steamId)
+      .run();
+    await audit(env, action, JSON.stringify({ steamId }), note, Date.now());
+    return jsonResp({ ok: true, status: "unbanned", steamId }, 200);
+  }
+
+  if (action === "list-bans") {
+    const limit = Math.min(200, Math.max(1, parseInt(body.limit || "50", 10)));
+    const { results } = await env.DB.prepare(
+      "SELECT steam_id, banned, until_at, reason, updated_at FROM player_bans WHERE banned = 1 ORDER BY updated_at DESC LIMIT ?",
+    )
+      .bind(limit)
+      .all();
+    const rows = (results || []).map(function (r) {
+      return {
+        steamId: r.steam_id,
+        untilAt: Number(r.until_at) || 0,
+        permanent: Number(r.until_at) === 0,
+        reason: r.reason || "",
+        updatedAt: Number(r.updated_at) || 0,
+      };
+    });
+    return jsonResp({ ok: true, count: rows.length, bans: rows }, 200);
+  }
+
+  // ===== 行为统计 =====
+  if (action === "behavior-stats") {
+    const hours = Math.min(24 * 30, Math.max(1, parseInt(body.hours || "24", 10)));
+    const since = Date.now() - hours * 3600 * 1000;
+    const trailing = await env.DB.prepare(
+      `SELECT subject_steam_id AS steamId, COUNT(*) AS pulls, MAX(created_at) AS lastAt
+       FROM behavior_events WHERE trailing = 1 AND created_at >= ?
+       GROUP BY subject_steam_id ORDER BY pulls DESC LIMIT 100`,
+    )
+      .bind(since)
+      .all();
+    const malicious = await env.DB.prepare(
+      `SELECT subject_steam_id AS steamId, COUNT(*) AS pulls, MAX(created_at) AS lastAt
+       FROM behavior_events WHERE malicious = 1 AND created_at >= ?
+       GROUP BY subject_steam_id ORDER BY pulls DESC LIMIT 100`,
+    )
+      .bind(since)
+      .all();
+    const marked = await env.DB.prepare(
+      `SELECT steam_id AS steamId, marked, cooldown_stage, cooldown_until, strikes_in_cycle, warnings, last_event_at
+       FROM player_behavior WHERE marked = 1 ORDER BY last_event_at DESC LIMIT 100`,
+    ).all();
+    const events = await env.DB.prepare(
+      `SELECT reporter_steam_id, subject_steam_id, kind, match_key, gap, opponent_progress, trailing, malicious, created_at
+       FROM behavior_events WHERE created_at >= ? ORDER BY created_at DESC LIMIT 200`,
+    )
+      .bind(since)
+      .all();
+    return jsonResp(
+      {
+        ok: true,
+        hours,
+        trailingPulls: trailing.results || [],
+        maliciousPulls: malicious.results || [],
+        markedPlayers: marked.results || [],
+        recentEvents: events.results || [],
+      },
+      200,
+    );
+  }
+
+  if (action === "reset-nickname-cooldowns") {
+    // 全服昵称修改冷却重置: 仅把冷却时间戳清零, 不改动任何昵称/展示名
+    const result = await env.DB.prepare(
+      "UPDATE players SET nickname_updated_at = 0 WHERE nickname_updated_at IS NOT NULL AND nickname_updated_at <> 0",
+    ).run();
+    const updated = Number(result && result.meta ? result.meta.changes : 0) || 0;
+    await audit(env, action, JSON.stringify({ updated }), note, now);
+    return jsonResp({ ok: true, status: "nickname_cooldowns_reset", updated }, 200);
   }
 
   if (action === "purge-bad-pbs") {
@@ -1142,7 +1602,7 @@ function voidOneMatch(env, row, now) {
       : `CASE WHEN ? > 0 AND elo = ? AND ${noLaterSql} THEN ? ELSE streak END`;
   const winBestExpr =
     winBestSnap !== null && postWinStreak !== null
-      ? `CASE WHEN ? > 0 AND elo = ? AND ${noLaterSql} AND best_streak = ? AND ? < best_streak THEN ? ELSE best_streak END`
+      ? `CASE WHEN ? > 0 AND elo = ? AND ${noLaterSql} AND best_streak = ? THEN ? ELSE best_streak END`
       : "best_streak";
   const loseStreakExpr =
     loseStreakSnap === null
@@ -1173,7 +1633,7 @@ function voidOneMatch(env, row, now) {
   if (winStreakSnap !== null) winArgs.push(winStreakSnap);
   if (winBestSnap !== null && postWinStreak !== null) {
     const safeBest = Math.max(0, winBestSnap);
-    winArgs.push(winAfter, winAfter, ...winNoLater, postWinStreak, safeBest, safeBest);
+    winArgs.push(winAfter, winAfter, ...winNoLater, postWinStreak, safeBest);
   }
   winArgs.push(now, row.winner_steam_id, key);
 
@@ -1222,6 +1682,238 @@ function voidOneMatch(env, row, now) {
     // 作废局的分段一并清掉: 否则会出现"已作废但战报还能点开"的鬼数据
     env.DB.prepare("DELETE FROM match_splits WHERE match_key = ?").bind(key),
   ]);
+}
+
+// 构建重放链起始快照: 把每位参与者回滚到 startRow 之前的状态
+async function buildReplaySnapshots(env, startRow, chainRows, idList) {
+  const allRows = [startRow, ...chainRows];
+  const chainKeys = allRows.map((r) => r.match_key);
+  const ph = chainKeys.map(() => "?").join(",");
+  const snapshots = new Map();
+
+  for (const id of idList) {
+    const cur = await env.DB.prepare("SELECT * FROM players WHERE steam_id = ?").bind(id).first();
+    if (!cur) continue;
+
+    let eloBefore = cur.elo;
+    let streakBefore = cur.streak;
+    let bestBefore = null;
+    for (const r of allRows) {
+      if (r.winner_steam_id === id) {
+        eloBefore = r.win_elo_before;
+        streakBefore = r.win_streak_before;
+        if (r.win_best_streak_before !== null && r.win_best_streak_before !== undefined) {
+          bestBefore = r.win_best_streak_before;
+        }
+        break;
+      }
+      if (r.loser_steam_id === id) {
+        eloBefore = r.lose_elo_before;
+        streakBefore = r.lose_streak_before;
+        break;
+      }
+    }
+    if (bestBefore === null) {
+      for (const r of chainRows) {
+        if (r.winner_steam_id === id && r.win_best_streak_before !== null && r.win_best_streak_before !== undefined) {
+          bestBefore = r.win_best_streak_before;
+          break;
+        }
+      }
+    }
+    if (bestBefore === null) bestBefore = cur.best_streak || 0;
+
+    // peak_elo: 排除本链所有局后的历史最高分, 新玩家兜底 1000
+    const peakRow = await env.DB.prepare(
+      `SELECT COALESCE(MAX(e), 0) AS m FROM (
+        SELECT win_elo_after AS e FROM settled_matches WHERE is_void = 0 AND match_key NOT IN (${ph}) AND winner_steam_id = ?
+        UNION ALL SELECT win_elo_before AS e FROM settled_matches WHERE is_void = 0 AND match_key NOT IN (${ph}) AND winner_steam_id = ?
+        UNION ALL SELECT lose_elo_after AS e FROM settled_matches WHERE is_void = 0 AND match_key NOT IN (${ph}) AND loser_steam_id = ?
+        UNION ALL SELECT lose_elo_before AS e FROM settled_matches WHERE is_void = 0 AND match_key NOT IN (${ph}) AND loser_steam_id = ?
+      )`,
+    )
+      .bind(...chainKeys, id, ...chainKeys, id, ...chainKeys, id, ...chainKeys, id)
+      .first();
+    const peakBefore = Math.max(1000, Number(peakRow && peakRow.m) || 0);
+
+    // 回滚当前档案里由链内非作废局贡献的胜负场次
+    const snap = {
+      steam_id: id,
+      player_name: cur.player_name,
+      elo: Number(eloBefore) || 1000,
+      peak_elo: peakBefore,
+      wins: Number(cur.wins) || 0,
+      losses: Number(cur.losses) || 0,
+      draws: Number(cur.draws) || 0,
+      streak: Number(streakBefore) || 0,
+      best_streak: Number(bestBefore) || 0,
+      wins_all_peak: Number(cur.wins_all_peak) || 0,
+      losses_all_peak: Number(cur.losses_all_peak) || 0,
+      wins_hardcore: Number(cur.wins_hardcore) || 0,
+      losses_hardcore: Number(cur.losses_hardcore) || 0,
+      wins_sprint: Number(cur.wins_sprint) || 0,
+      losses_sprint: Number(cur.losses_sprint) || 0,
+      games_all_peak: Number(cur.games_all_peak) || 0,
+      games_hardcore: Number(cur.games_hardcore) || 0,
+      games_sprint: Number(cur.games_sprint) || 0,
+    };
+    for (const r of chainRows) {
+      if (r.winner_steam_id === id) {
+        snap.wins = Math.max(0, snap.wins - 1);
+        const sfx = modeSuffixOf(r.format);
+        snap["wins_" + sfx] = Math.max(0, snap["wins_" + sfx] - 1);
+        snap["games_" + sfx] = Math.max(0, snap["games_" + sfx] - 1);
+      } else if (r.loser_steam_id === id) {
+        snap.losses = Math.max(0, snap.losses - 1);
+        const sfx = modeSuffixOf(r.format);
+        snap["losses_" + sfx] = Math.max(0, snap["losses_" + sfx] - 1);
+        snap["games_" + sfx] = Math.max(0, snap["games_" + sfx] - 1);
+      }
+    }
+    snapshots.set(id, snap);
+  }
+  return snapshots;
+}
+
+function pickPlayerStats(p) {
+  if (!p) return null;
+  return {
+    steamId: p.steam_id || p.steamId || "",
+    playerName: p.player_name || p.playerName || "",
+    elo: p.elo,
+    peakElo: p.peak_elo,
+    wins: p.wins,
+    losses: p.losses,
+    streak: p.streak,
+    bestStreak: p.best_streak,
+    winsAllPeak: p.wins_all_peak,
+    lossesAllPeak: p.losses_all_peak,
+    winsHardcore: p.wins_hardcore,
+    lossesHardcore: p.losses_hardcore,
+    winsSprint: p.wins_sprint,
+    lossesSprint: p.losses_sprint,
+  };
+}
+
+async function writePlayerSnapshot(env, snap, now) {
+  await env.DB.prepare(
+    `UPDATE players SET elo = ?, peak_elo = ?, wins = ?, losses = ?, draws = ?, streak = ?, best_streak = ?,
+       wins_all_peak = ?, losses_all_peak = ?, wins_hardcore = ?, losses_hardcore = ?,
+       wins_sprint = ?, losses_sprint = ?, games_all_peak = ?, games_hardcore = ?, games_sprint = ?,
+       updated_at = ? WHERE steam_id = ?`,
+  )
+    .bind(
+      Number(snap.elo) || 1000,
+      Number(snap.peak_elo) || 1000,
+      Number(snap.wins) || 0,
+      Number(snap.losses) || 0,
+      Number(snap.draws) || 0,
+      Number(snap.streak) || 0,
+      Number(snap.best_streak) || 0,
+      Number(snap.wins_all_peak) || 0,
+      Number(snap.losses_all_peak) || 0,
+      Number(snap.wins_hardcore) || 0,
+      Number(snap.losses_hardcore) || 0,
+      Number(snap.wins_sprint) || 0,
+      Number(snap.losses_sprint) || 0,
+      Number(snap.games_all_peak) || 0,
+      Number(snap.games_hardcore) || 0,
+      Number(snap.games_sprint) || 0,
+      now,
+      snap.steam_id,
+    )
+    .run();
+}
+
+async function insertSettledRowRaw(env, row) {
+  const cols = Object.keys(row);
+  const sql = `INSERT OR REPLACE INTO settled_matches (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`;
+  await env.DB.prepare(sql).bind(...cols.map((c) => row[c])).run();
+}
+
+// 内存模拟重放: 用与 settleEloOnDb 完全相同的评分函数, 不写库
+async function simulateReplay(env, snapshots, replayRows, chainKeys) {
+  const players = new Map();
+  for (const [id, s] of snapshots.entries()) players.set(id, { ...s });
+  const results = [];
+  const replayed = [];
+
+  for (const row of replayRows) {
+    const winnerId = row.winner_steam_id;
+    const loserId = row.loser_steam_id;
+    const winP = players.get(winnerId);
+    const loseP = players.get(loserId);
+    if (!winP || !loseP) continue;
+    const matchStartAt = Number(row.match_start_at) > 0 ? Number(row.match_start_at) : Number(row.settled_at) || Date.now();
+
+    // Anti-Boost 权重: 排除链内旧行, 叠加已重放的前序行
+    const ab = rules.antiBoost;
+    const since = matchStartAt - ab.windowMinutes * 60 * 1000;
+    const ph = chainKeys.map(() => "?").join(",");
+    const cntRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM settled_matches
+       WHERE is_void = 0 AND match_key NOT IN (${ph}) AND settled_at >= ? AND settled_at <= ?
+         AND ((winner_steam_id = ? AND loser_steam_id = ?) OR (winner_steam_id = ? AND loser_steam_id = ?))`,
+    )
+      .bind(...chainKeys, since, matchStartAt, winnerId, loserId, loserId, winnerId)
+      .first();
+    let recentCount = Number(cntRow && cntRow.c) || 0;
+    for (const rp of replayed) {
+      if (rp.settledAt < since || rp.settledAt > matchStartAt) continue;
+      const same = (rp.winner === winnerId && rp.loser === loserId) || (rp.winner === loserId && rp.loser === winnerId);
+      if (same) recentCount++;
+    }
+    const gap = Math.abs((Number(winP.elo) || 0) - (Number(loseP.elo) || 0));
+    let weight = 1.0;
+    if (recentCount >= ab.maxRecentAgainstSameOpponent) weight = 0.0;
+    else if (gap > ab.gapThreshold) weight = ab.gapWeight;
+    else if (recentCount === 2) weight = ab.repeatWeight;
+
+    const outcome = calculateSettlementOutcome(
+      winP,
+      loseP,
+      row.format,
+      row.ascent,
+      row.route,
+      row.winner_progress,
+      row.loser_progress,
+      { winnerWeight: weight, loserWeight: weight },
+      Number(row.playstyle) || 0,
+      !!row.winner_entered_nadir,
+      !!row.loser_entered_nadir,
+    );
+
+    winP.elo = outcome.newWinElo;
+    winP.peak_elo = Math.max(winP.peak_elo, outcome.newWinElo);
+    winP.streak = winP.streak >= 0 ? winP.streak + 1 : 1;
+    winP.best_streak = Math.max(winP.best_streak || 0, winP.streak);
+    winP.wins = (winP.wins || 0) + 1;
+    const wsfx = modeSuffixOf(row.format);
+    winP["wins_" + wsfx] = (winP["wins_" + wsfx] || 0) + 1;
+    winP["games_" + wsfx] = (winP["games_" + wsfx] || 0) + 1;
+
+    loseP.elo = outcome.newLoseElo;
+    loseP.peak_elo = Math.max(loseP.peak_elo, outcome.newLoseElo);
+    loseP.streak = loseP.streak <= 0 ? loseP.streak - 1 : -1;
+    loseP.losses = (loseP.losses || 0) + 1;
+    const lsfx = modeSuffixOf(row.format);
+    loseP["losses_" + lsfx] = (loseP["losses_" + lsfx] || 0) + 1;
+    loseP["games_" + lsfx] = (loseP["games_" + lsfx] || 0) + 1;
+
+    replayed.push({ winner: winnerId, loser: loserId, settledAt: Number(row.settled_at) || matchStartAt });
+    results.push({
+      matchKey: row.match_key,
+      winner: winnerId,
+      loser: loserId,
+      winnerElo: outcome.newWinElo,
+      loserElo: outcome.newLoseElo,
+      winnerDelta: outcome.winAppliedDelta,
+      loserDelta: outcome.loseAppliedDelta,
+      weight,
+      recentCount,
+    });
+  }
+  return { results, finalPlayers: players };
 }
 
 async function audit(env, action, payload, note, now) {
