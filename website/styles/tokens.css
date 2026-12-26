@@ -27,6 +27,9 @@
   --band-hi: #5b80f0;
   --live: #4ade80;
   --loss: #ff6b5c;
+  /* 对齐模组 PcsrColors 语义色卡: Positive #1E7E45 / PositiveBright #55E673, Danger #C62828 / DangerBright #FF6666 */
+  --win-ink: #55e673;
+  --loss-ink: #ff6666;
   --gold: #f2b705;
   --silver: #aeb8c4;
   --bronze: #c97d3c;
@@ -196,6 +199,8 @@
   --band-hi: #4770e3;
   --live: #15803d;
   --loss: #dc2626;
+  --win-ink: #1e7e45;
+  --loss-ink: #c62828;
   --gold: #b47800;
   --silver: #5b697c;
   --bronze: #a4571c;
