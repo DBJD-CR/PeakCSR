@@ -556,10 +556,11 @@ namespace PeakCSR
 
         private void RefreshKpi()
         {
-            // 与网站 matchesSummaryStrip 同口径: 标准玩法 + 全山标准才有计时统计
+            // 与网站 matchesSummaryStrip 同口径:
+            // 最快冲线 = 全山标准 + 标准玩法; 平均完赛用时 = 全山标准 + 高难天阶(含所有玩法, 排除单群系冲刺)
             CloudRecentMatch fastest = null;
-            int timedCount = 0;
-            long totalMs = 0;
+            int avgCount = 0;
+            long avgTotalMs = 0;
             int hardcore = 0;
             int pure = 0;
             int total = _all.Count;
@@ -569,9 +570,12 @@ namespace PeakCSR
                 if (m == null) continue;
                 if (m.Format == 0 && m.Playstyle == 0 && m.DurationMs > 0)
                 {
-                    timedCount++;
-                    totalMs += m.DurationMs;
                     if (fastest == null || m.DurationMs < fastest.DurationMs) fastest = m;
+                }
+                if (m.Format != 2 && m.DurationMs > 0)
+                {
+                    avgCount++;
+                    avgTotalMs += m.DurationMs;
                 }
                 if (m.Format == 1) hardcore++;
                 if (m.Playstyle == 1) pure++;
@@ -591,14 +595,14 @@ namespace PeakCSR
             }
             if (_kpiAvgClock != null)
             {
-                long avg = timedCount > 0 ? totalMs / timedCount : 0;
+                long avg = avgCount > 0 ? (long)Math.Round(avgTotalMs / (double)avgCount) : 0L;
                 _kpiAvgClock.text = avg > 0
                     ? PcsrColors.WrapNum(PcsrColors.GoldNum, CsrFormat.FormatClockMs(avg))
                     : "—";
             }
             if (_kpiAvgSample != null)
             {
-                _kpiAvgSample.text = CsrLoc.T("win.gm.kpi.avg_samples", timedCount);
+                _kpiAvgSample.text = CsrLoc.T("win.gm.kpi.avg_samples", avgCount);
             }
             if (_kpiHardcoreCount != null) _kpiHardcoreCount.text = hardcore.ToString();
             if (_kpiHardcorePct != null)
@@ -698,6 +702,7 @@ namespace PeakCSR
             if (r == "summit") return zh ? "登顶完赛" : "Summit";
             if (r == "loser_died") return zh ? "对手阵亡" : "Opponent died";
             if (r == "loser_forfeit") return zh ? "对手投降" : "Opponent forfeit";
+            if (r == "loser_timeout") return zh ? "对手超时" : "Opponent timeout";
             if (r == "loser_left") return zh ? "对手离开" : "Opponent left";
             if (r == "void") return zh ? "本局作废" : "Void";
             return zh ? "未记录原因" : "No reason";
