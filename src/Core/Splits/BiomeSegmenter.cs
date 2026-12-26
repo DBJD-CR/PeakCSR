@@ -15,6 +15,7 @@ namespace PeakCSR
     // 这里刻意与它保持同一维度, 避免"边界用 X 而进度不用"的口径分裂
     public struct SegmentPoint
     {
+        public float X;
         public float Y;
         public float Z;
     }
@@ -28,9 +29,11 @@ namespace PeakCSR
         public int LastPointIdx;
         // 该段的起点 / 终点世界坐标 (终点优先取篝火坐标, 取不到才回退到下一个进度点)
         public bool HasStartPos;
+        public float StartX;
         public float StartZ;
         public float StartY;
         public bool HasEndPos;
+        public float EndX;
         public float EndZ;
         public float EndY;
         // 终点是否来自真实篝火 (false 表示回退到了下一进度点, 精度较差)
@@ -54,6 +57,7 @@ namespace PeakCSR
         {
             public string Title;
             public bool HasPosition;
+            public float X;
             public float Y;
             public float Z;
             public bool IsNadir;
@@ -69,13 +73,14 @@ namespace PeakCSR
             PointInput[] pts,
             int routeStartIdx,
             int routeEndIdx,
-            Func<int, SegmentPoint?> campfireAt)
+            Func<int, SegmentPoint?> campfireAt,
+            bool forceNadirSegment = false)
         {
             List<BiomeSegment> result = new List<BiomeSegment>();
             if (pts == null || pts.Length < 2) return result;
 
             // 尾部 NADIR 是独立坐标点: 非强制天底局不参与段划分,
-            // 天阶 8 的路线区间显式包含它时, 它必须作为最后一段单独出行
+            // 天阶 8 强制天底时即便进度点表里没有独立 NADIR 点也必须补出天底段
             int lastNonNadir = pts.Length - 1;
             while (lastNonNadir > 0 && pts[lastNonNadir].IsNadir) lastNonNadir--;
             if (lastNonNadir < 1) return result;
@@ -83,9 +88,8 @@ namespace PeakCSR
             int startIdx = routeStartIdx < 0 ? 0 : routeStartIdx;
             if (startIdx > lastNonNadir) startIdx = lastNonNadir;
             int requestedEnd = routeEndIdx < 0 ? lastNonNadir : routeEndIdx;
-            if (requestedEnd > pts.Length - 1) requestedEnd = pts.Length - 1;
-            bool includeNadir = requestedEnd > lastNonNadir;
-            int endIdx = includeNadir ? lastNonNadir : requestedEnd;
+            bool includeNadir = forceNadirSegment || requestedEnd > lastNonNadir;
+            int endIdx = includeNadir ? lastNonNadir : Math.Min(requestedEnd, lastNonNadir);
             if (endIdx > lastNonNadir) endIdx = lastNonNadir;
             // 单群系迷你跑: 起点=终点是合法配置 (整局只有这一段)
             if (endIdx < startIdx) endIdx = startIdx;
@@ -122,18 +126,20 @@ namespace PeakCSR
                     segLastIdx++;
                 }
 
-                // 顶点段并入前一段: 不新增行, 直接把上一段的终点延伸到真实登顶点
+                // 顶点段并入前一段: 不新增行, 只把上一段的终点坐标延伸到真实登顶点。
+                // 注意绝不能改 LastPointIdx: 它同时是分段打卡对齐的 keyIndex,
+                // 改到天底/重复 PEAK 索引会让城塞段与真实出口篝火错位、并与进度点兜底产生双份记录。
                 if (mergeFromIdx <= endIdx && i >= mergeFromIdx)
                 {
                     if (result.Count > 0)
                     {
                         BiomeSegment tail = result[result.Count - 1];
-                        tail.LastPointIdx = endIdx;
                         // 含天底时主山最后一段不是终段, 终段是天底
                         tail.IsFinal = !includeNadir;
                         if (pts[endIdx].HasPosition)
                         {
                             tail.HasEndPos = true;
+                            tail.EndX = pts[endIdx].X;
                             tail.EndZ = pts[endIdx].Z;
                             tail.EndY = pts[endIdx].Y;
                             tail.EndFromCampfire = false;
@@ -153,15 +159,18 @@ namespace PeakCSR
                 if (pts[i].HasPosition)
                 {
                     seg.HasStartPos = true;
+                    seg.StartX = pts[i].X;
                     seg.StartZ = pts[i].Z;
                     seg.StartY = pts[i].Y;
                 }
 
                 // 终点坐标: 优先篝火。段终点进度点索引 = 下一段起点,
                 // 坐标换成该处篝火的真实位置, 这样点亮篝火时进度正好收敛到 1.0。
+                // 主山最后一段并入 PEAK 时终点统一延伸到真实峰顶/路线终点, 不取出口篝火。
                 int boundaryIdx = segLastIdx + 1;
                 SegmentPoint? fire = null;
-                if (campfireAt != null)
+                bool isMainLastBeforePeak = mergeFromIdx <= endIdx && segLastIdx + 1 >= mergeFromIdx && segLastIdx < mergeFromIdx;
+                if (campfireAt != null && !isMainLastBeforePeak)
                 {
                     try { fire = campfireAt(boundaryIdx); }
                     catch { fire = null; }
@@ -169,6 +178,7 @@ namespace PeakCSR
                 if (fire.HasValue)
                 {
                     seg.HasEndPos = true;
+                    seg.EndX = fire.Value.X;
                     seg.EndZ = fire.Value.Z;
                     seg.EndY = fire.Value.Y;
                     seg.EndFromCampfire = true;
@@ -176,6 +186,7 @@ namespace PeakCSR
                 else if (boundaryIdx < pts.Length && pts[boundaryIdx].HasPosition)
                 {
                     seg.HasEndPos = true;
+                    seg.EndX = pts[boundaryIdx].X;
                     seg.EndZ = pts[boundaryIdx].Z;
                     seg.EndY = pts[boundaryIdx].Y;
                     seg.EndFromCampfire = false;
@@ -183,44 +194,29 @@ namespace PeakCSR
                 else if (pts[segLastIdx].HasPosition)
                 {
                     seg.HasEndPos = true;
+                    seg.EndX = pts[segLastIdx].X;
                     seg.EndZ = pts[segLastIdx].Z;
                     seg.EndY = pts[segLastIdx].Y;
                     seg.EndFromCampfire = false;
                 }
-
                 result.Add(seg);
                 ordinal++;
                 i = segLastIdx;
             }
 
-            // 强制天底局: 尾部 NADIR 点自己成一段, 作为真正终段
+            // 强制天底局: 天底自己成一段, 作为真正终段 (不占用任何主山段的 LastPointIdx)
             if (includeNadir)
             {
-                int nadirStart = lastNonNadir + 1;
-                int nadirEnd = requestedEnd;
-                if (nadirStart <= nadirEnd)
-                {
-                    BiomeSegment nadir = new BiomeSegment();
-                    nadir.Key = "NADIR";
-                    nadir.FirstPointIdx = nadirStart;
-                    nadir.LastPointIdx = nadirEnd;
-                    nadir.Ordinal = ordinal;
-                    nadir.IsFinal = true;
-                    if (pts[nadirStart].HasPosition)
-                    {
-                        nadir.HasStartPos = true;
-                        nadir.StartZ = pts[nadirStart].Z;
-                        nadir.StartY = pts[nadirStart].Y;
-                    }
-                    if (pts[nadirEnd].HasPosition)
-                    {
-                        nadir.HasEndPos = true;
-                        nadir.EndZ = pts[nadirEnd].Z;
-                        nadir.EndY = pts[nadirEnd].Y;
-                        nadir.EndFromCampfire = false;
-                    }
-                    result.Add(nadir);
-                }
+                int nadirIdx = requestedEnd > lastNonNadir ? requestedEnd : lastNonNadir + 1;
+                BiomeSegment nadir = new BiomeSegment();
+                nadir.Key = "NADIR";
+                nadir.FirstPointIdx = nadirIdx;
+                nadir.LastPointIdx = nadirIdx;
+                nadir.Ordinal = ordinal;
+                nadir.IsFinal = true;
+                nadir.HasEndPos = false;
+                nadir.EndFromCampfire = false;
+                result.Add(nadir);
             }
 
             return result;
