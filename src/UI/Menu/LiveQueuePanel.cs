@@ -23,20 +23,22 @@ namespace PeakCSR
         private const float QueueCellW = 200f;
         private const float QueueBarX = QueueCellX + QueueCellW + 12f;
 
-        // 汇总视图纵向断点 (相对 Box 左上角, 与旧版完全一致)
-        private const float HeadY = 54f;
+        // 汇总视图纵向断点 (相对 Box 左上角)
+        // MineY: 本机当前状态独占一行; TotalY: 总人数; SplitY: 四态人数拆分; 下面三条赛制比例条
+        private const float MineY = 54f;
         private const float TotalY = 80f;
-        private const float MineY = 108f;
-        private const float RowTopY = 142f;
-        private const float RowH = 32f;
+        private const float SplitY = 108f;
+        private const float RowTopY = 140f;
+        private const float RowH = 31f;
 
-        // 天阶视图: 刷新行下方整块交给滚动列表
-        private const float DetailTopY = 84f;
+        // 天阶视图: 标题栏下方整块交给滚动列表
+        private const float DetailTopY = 50f;
         private const float DetailRowH = 22f;
 
-        // 视图切换 pill
+        // 视图切换 pill 与标题栏右侧刷新时间
         private const float ViewPillW = 124f;
         private const float ViewPillH = 32f;
+        private const float HeadTimeW = 196f;
 
         private readonly PcsrMenuWindow _host;
         public readonly RectTransform Box;
@@ -44,6 +46,7 @@ namespace PeakCSR
 
         private TextMeshProUGUI _lblQueueHead;
         private TextMeshProUGUI _lblQueueTotal;
+        private TextMeshProUGUI _lblQueueSplit;
         private TextMeshProUGUI _lblQueueStd;
         private TextMeshProUGUI _lblQueueAsc;
         private TextMeshProUGUI _lblQueueSpr;
@@ -98,16 +101,19 @@ namespace PeakCSR
                 Box, "BtnQueueView", "", w - BoxPad - ViewPillW, 12f, ViewPillW, ViewPillH, 15f);
             btnView.onClick.AddListener(new UnityAction(OnToggleView));
             _viewBtnLabel = btnView.GetComponentInChildren<TextMeshProUGUI>(true);
-            // 标题让开切换按钮, 否则长标题会被 pill 压住
-            UiKit.ShortenBoxHeading(Box, w, ViewPillW + 12f);
+
+            // 标题让开右侧刷新时间与切换 pill: 标题 "实时匹配情况" 仅约 150px, 剩余约 160px 给刷新时间绰绰有余
+            UiKit.ShortenBoxHeading(Box, w, ViewPillW + HeadTimeW + 22f);
 
             _summaryRoot = MakeLayer("QueueSummary");
             _detailRoot = MakeLayer("QueueDetail");
 
-            // 刷新行两个视图都要看, 挂在 Box 上常驻
-            _lblQueueHead = UiKit.CreateText(Box, "QueueHead", "", 17f, PeakWindowStyle.TextMuted, BoxPad, HeadY, inner, 24f);
-            _lblQueueTotal = UiKit.CreateText(_summaryRoot, "QueueTotal", "", 19f, PeakWindowStyle.TextPrimary, BoxPad, TotalY, inner, 26f);
-            _lblQueueMine = UiKit.CreateText(_summaryRoot, "QueueMine", "", 16f, PeakWindowStyle.TextMuted, BoxPad, MineY, inner, 24f);
+            // 刷新时间放标题栏右侧 (切换 pill 左侧), 两个视图常驻, 不占正文行
+            _lblQueueHead = UiKit.CreateTextRight(Box, "QueueHead", "", 14f, PeakWindowStyle.TextMuted,
+                w - BoxPad - ViewPillW - 12f - HeadTimeW, 18f, HeadTimeW, 20f);
+            _lblQueueTotal = UiKit.CreateText(_summaryRoot, "QueueTotal", "", 20f, PeakWindowStyle.TextPrimary, BoxPad, TotalY, inner, 26f);
+            _lblQueueSplit = UiKit.CreateText(_summaryRoot, "QueueSplit", "", 16f, PeakWindowStyle.TextPrimary, BoxPad, SplitY, inner, 24f);
+            _lblQueueMine = UiKit.CreateText(_summaryRoot, "QueueMine", "", 15f, PeakWindowStyle.TextMuted, BoxPad, MineY, inner, 22f);
 
             _lblQueueStd = BuildQueueRow(_summaryRoot, "QueueStd", CsrLoc.T("win.queue.mode.std"), BoxPad, RowTopY, _queueBarW, out _barQueueStd);
             _lblQueueAsc = BuildQueueRow(_summaryRoot, "QueueAsc", CsrLoc.T("win.queue.mode.asc"), BoxPad, RowTopY + RowH, _queueBarW, out _barQueueAsc);
@@ -227,29 +233,35 @@ namespace PeakCSR
                 if (_lblQueueHead == null) return;
                 if (q.HasData && q.FromCloud)
                 {
-                    // 云端聚合到了就是到了: 0 人也算刷新过, 不再说"等待首次刷新"
                     _lblQueueHead.text = CsrLoc.T("win.queue.refreshed", q.RefreshedClock);
+                    _lblQueueHead.fontSize = 14f;
                 }
                 else if (q.HasData)
                 {
-                    // 云端不可达: 只显示自己, 必须说清楚, 否则玩家会以为全服真没人
                     _lblQueueHead.text = CsrLoc.T("win.queue.local_only");
+                    _lblQueueHead.fontSize = 12f;
                 }
                 else
                 {
-                    // 真的一次聚合都没拿到过
                     _lblQueueHead.text = CsrLoc.T("win.queue.no_data");
+                    _lblQueueHead.fontSize = 12f;
                 }
             });
 
             UiKit.Safe(delegate
             {
+                bool empty = q.HasData && q.FromCloud && q.OnlinePlayers == 0;
                 if (_lblQueueTotal != null)
                 {
-                    // 云端明确回了 0 人: 说清楚是"真没人", 不是"没数据"
-                    _lblQueueTotal.text = (q.HasData && q.FromCloud && q.OnlinePlayers == 0)
+                    _lblQueueTotal.text = empty
                         ? CsrLoc.T("win.queue.empty")
-                        : CsrLoc.T("win.queue.total", q.OnlinePlayers, q.WaitingPlayers, q.ActivePlayers, q.SpectatingPlayers);
+                        : CsrLoc.T("win.queue.total", q.OnlinePlayers);
+                }
+                if (_lblQueueSplit != null)
+                {
+                    UiKit.SetActive(_lblQueueSplit, !empty);
+                    _lblQueueSplit.text = CsrLoc.T("win.queue.total_split",
+                        q.LobbyPlayers, q.WaitingPlayers, q.ActivePlayers, q.SpectatingPlayers);
                 }
             });
 
