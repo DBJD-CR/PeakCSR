@@ -36,6 +36,14 @@ namespace PeakCSR
         // Leave 是玩家走游戏本体的退出流程。语义上等同认输, 所以按判负处理
         // 关键价值: 拔线/断网/崩溃不会走到这里, 因此它能把"主动退出"和"掉线"彻底区分开
         Leave,
+        // 我方交付信物进入天底的宣告 (载荷为进入天底那一刻的累计用时毫秒)
+        NadirEnter,
+        // 观战 HUD 道具燃料/剩余次数同步包 (只读显示数据, 不参与任何结算)
+        Fuel,
+        // 观战端请求选手补发本局已完成分段 (只读显示数据)
+        SplitQuery,
+        // 选手向全房广播本局已完成分段快照 (只读显示数据)
+        SplitDump,
         Unknown
     }
 
@@ -69,12 +77,18 @@ namespace PeakCSR
         // PEAK 载荷附带: 完赛方是否进入过天底
         public bool EnteredNadir;
         public bool HasEnteredNadir;
-        // SPLIT 载荷: 段终点绝对进度点索引 + 累计用时 (毫秒)
+        // SPLIT 载荷: 段终点绝对进度点索引 + 累计用时 (毫秒); SplitKey 为可选真实段名
         public bool HasSplit;
         public int SplitIndex;
         public long SplitMs;
+        public string SplitKey;
+        // NADIR_ENTER 载荷: 进入天底时的累计用时
+        public bool HasNadirMs;
+        public long NadirMs;
         // DIED 载荷: 累计死亡次数
         public int Deaths;
+        // VOID 可选载荷: 作废原因内部码 (如 exploit:cannon_backpack); 旧包为空串
+        public string VoidReason;
         // 握手能力位: 对端是否支持 PING 存活探测 (旧客户端没有这一位)
         public bool HasPingCap;
         // 本端观测到的房间是否带自定义规则 (0/1)
@@ -86,6 +100,10 @@ namespace PeakCSR
         // 对手自报的云端最低版本下限
         // 用途: 本机云端不可达时, 由已连上云端的对手把全局下限转发过来
         public string MinSupported;
+        // FUEL 载荷: 4 组 id:percent (腰带0..2 + 当前手持), percent=-1 表示无进度条
+        public string FuelPayload;
+        // SPLIT_DUMP 载荷: 紧凑条目 idx:ms 列表 (逗号分隔)
+        public string SplitDumpPayload;
     }
 
     // __PCSR1V1| 协议编解码统一收口 (取代散落各处的字符串拼接与 Split('|') 分支链)
@@ -185,11 +203,50 @@ namespace PeakCSR
 
         // 篝火分段打卡: 刻意只用 3 段 (index:ms 合并成一段),
         // 旧客户端会按"带 elo 的握手包"解析未知命令, 3 段在它那里 TryDecode 直接返回 false, 无副作用
-        public static string EncodeSplit(int boundaryIndex, long elapsedMs)
+        public static string EncodeSplit(int boundaryIndex, long elapsedMs, string segmentKey = null)
         {
             if (boundaryIndex < 0) boundaryIndex = 0;
             if (elapsedMs < 0) elapsedMs = 0;
-            return PacketPrefix + "SPLIT|" + boundaryIndex + ":" + elapsedMs;
+            string key = SanitizeSegmentKey(segmentKey);
+            string suffix = string.IsNullOrEmpty(key) ? "" : "|" + key;
+            return PacketPrefix + "SPLIT|" + boundaryIndex + ":" + elapsedMs + suffix;
+        }
+
+        public static string EncodeSplitQuery()
+        {
+            return PacketPrefix + "SPLIT_Q";
+        }
+
+        public static string EncodeSplitDump(string compactPayload)
+        {
+            return PacketPrefix + "SPLIT_DUMP|" + (compactPayload ?? "");
+        }
+
+        public static string EncodeNadirEnter(long elapsedMs)
+        {
+            if (elapsedMs < 0) elapsedMs = 0;
+            return PacketPrefix + "NADIR_ENTER|" + elapsedMs;
+        }
+
+        // 燃料同步包: 只带紧凑的 id:pct 四元组, 长度稳定在 120 字节内, 旧端静默忽略
+        public static string EncodeFuel(string compactPayload)
+        {
+            return PacketPrefix + "FUEL|" + (compactPayload ?? "");
+        }
+
+        // 段名 key 清洗: 只允许大写字母/数字/空格, 最长 24 字符, 防聊天包注入
+        public static string SanitizeSegmentKey(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            char[] buf = new char[System.Math.Min(raw.Trim().Length, 24)];
+            int n = 0;
+            string s = raw.Trim().ToUpperInvariant();
+            for (int i = 0; i < s.Length && n < buf.Length; i++)
+            {
+                char c = s[i];
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ') buf[n++] = c;
+            }
+            return new string(buf, 0, n).Trim();
         }
 
         // 阵亡宣告: 只带累计死亡次数 (用于对端区分"真阵亡"与"超时 dnf")
@@ -199,9 +256,26 @@ namespace PeakCSR
             return PacketPrefix + "DIED|" + deaths;
         }
 
-        public static string EncodeVoid()
+        public static string EncodeVoid(string reason = null)
         {
-            return PacketPrefix + "VOID";
+            string safe = SanitizeVoidReason(reason);
+            return safe.Length > 0 ? PacketPrefix + "VOID|" + safe : PacketPrefix + "VOID";
+        }
+
+        // 只允许 ASCII 短码, 避免中文本地化长句撑爆聊天协议或被污染
+        public static string SanitizeVoidReason(string reason)
+        {
+            if (string.IsNullOrEmpty(reason)) return "";
+            char[] buf = new char[Math.Min(reason.Length, 64)];
+            int n = 0;
+            for (int i = 0; i < reason.Length && n < buf.Length; i++)
+            {
+                char c = reason[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '+';
+                if (ok) buf[n++] = c;
+            }
+            return new string(buf, 0, n);
         }
 
         public static string EncodeForfeit()
@@ -229,6 +303,26 @@ namespace PeakCSR
             if (parts.Length < 2) return false;
 
             string cmd = parts[1];
+
+            if (cmd == "SPLIT_Q")
+            {
+                packet.Kind = PcsrPacketKind.SplitQuery;
+                return true;
+            }
+            if (cmd == "SPLIT_DUMP")
+            {
+                packet.Kind = PcsrPacketKind.SplitDump;
+                packet.SplitDumpPayload = parts.Length >= 3 ? parts[2] ?? "" : "";
+                return true;
+            }
+
+            if (cmd == "FUEL")
+            {
+                if (parts.Length < 3) return false;
+                packet.Kind = PcsrPacketKind.Fuel;
+                packet.FuelPayload = parts[2] ?? "";
+                return true;
+            }
 
             if (cmd == "VOTE_REQ" && parts.Length >= 5)
             {
@@ -323,6 +417,7 @@ namespace PeakCSR
                         packet.HasSplit = true;
                         packet.SplitIndex = idx;
                         packet.SplitMs = ms;
+                        packet.SplitKey = parts.Length >= 4 ? SanitizeSegmentKey(parts[3]) : "";
                     }
                 }
                 return true;
@@ -330,6 +425,7 @@ namespace PeakCSR
             if (cmd == "VOID")
             {
                 packet.Kind = PcsrPacketKind.Void;
+                if (parts.Length >= 3) packet.VoidReason = SanitizeVoidReason(parts[2]);
                 return true;
             }
             if (cmd == "FORFEIT")
@@ -341,6 +437,18 @@ namespace PeakCSR
             {
                 packet.Kind = PcsrPacketKind.Leave;
                 return true;
+            }
+            if (cmd == "NADIR_ENTER" && parts.Length >= 3)
+            {
+                long nms;
+                if (long.TryParse(parts[2], out nms) && nms > 0)
+                {
+                    packet.Kind = PcsrPacketKind.NadirEnter;
+                    packet.HasNadirMs = true;
+                    packet.NadirMs = nms;
+                    return true;
+                }
+                return false;
             }
 
             // SYN/ACK/未知命令: elo 与 rated 为可选同步字段 (旧协议向后兼容)
