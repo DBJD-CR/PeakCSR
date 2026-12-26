@@ -17,6 +17,7 @@ namespace PeakCSR
             try
             {
                 if (__instance == null) return;
+                if (!PcsrLiveRaceGate.IsPcsrRoom()) return;
 
                 TextMeshProUGUI label = MetaLabel(__instance);
                 if (label == null) return;
