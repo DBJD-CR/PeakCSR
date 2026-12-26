@@ -2,10 +2,11 @@ import { api } from "../../core/api.js";
 import { esc, icon } from "../../core/dom.js";
 import { clockMs, dateTime, integer, percent, timeAgo } from "../../core/format.js";
 import {
-  ascentMultiplier, biomeByKey, biomeBySig, formatInfo,
-  playstyleInfo, PURE_BODY_MULTIPLIER, resolveBiomeRouteCode,
+  biomeByKey, biomeBySig, formatInfo, isNadirEligibleMatch,
+  playstyleInfo, resolveBiomeRouteCode,
   resolveProgressSegments, seedTypeHex, seedTypeItemKey, seedTypeStartName
 } from "../../core/game.js";
+import { getModeMultiplier } from "../../core/rating.js";
 import { gradePill, mountGradeStars } from "../../core/grade.js";
 import { ensureItemAtlas, mountItemSprites, renderItemSpriteHtml } from "../../core/items.js";
 import { buildHash } from "../../core/router.js";
@@ -41,7 +42,7 @@ function compactLag(lagMs) {
   return `+${(tenths / 10).toFixed(1)}`;
 }
 
-function alignSplits(leftSplits, rightSplits) {
+function alignSplits(leftSplits, rightSplits, { ensureNadir = false } = {}) {
   const left = Array.isArray(leftSplits) ? leftSplits : [];
   const right = Array.isArray(rightSplits) ? rightSplits : [];
   const rightByKey = new Map();
@@ -53,45 +54,66 @@ function alignSplits(leftSplits, rightSplits) {
   const rows = [];
   for (const l of left) {
     const k = String(l?.key || "").toUpperCase();
-    if (!k) continue;
+    if (!k || k === "NADIR") continue;
     seen.add(k);
     rows.push({ key: k, left: l, right: rightByKey.get(k) || null });
   }
   for (const r of right) {
     const k = String(r?.key || "").toUpperCase();
-    if (!k || seen.has(k)) continue;
+    if (!k || k === "NADIR" || seen.has(k)) continue;
     seen.add(k);
     rows.push({ key: k, left: null, right: r });
+  }
+  const leftNadir = left.find((x) => String(x?.key || "").toUpperCase() === "NADIR") || null;
+  const rightNadir = right.find((x) => String(x?.key || "").toUpperCase() === "NADIR") || null;
+  if (leftNadir || rightNadir || ensureNadir) {
+    rows.push({ key: "NADIR", left: leftNadir, right: rightNadir });
   }
   return rows;
 }
 
-// ===== 1. 上半部：真实锚点链占比 + 群系配色攀爬进度条 =====
-export function renderSegmentedBar(segments, progress01, playerName) {
+function splitSingleMs(sp) {
+  if (!sp) return 0;
+  const cum = Number(sp.cumMs) || 0;
+  if (String(sp.key || "").toUpperCase() === "NADIR" && Number(sp.ne) > 0 && cum > Number(sp.ne)) {
+    return cum - Number(sp.ne);
+  }
+  const seg = Number(sp.segMs) || 0;
+  if (seg > 0) return seg;
+  return 0;
+}
+
+// ===== 1. 上半部：动态直线代价轴占比 + 群系配色攀爬进度条 =====
+export function renderSegmentedBar(segments, progress01, playerName, { nadirActive = false } = {}) {
   const p = Math.min(1, Math.max(0, Number(progress01) || 0));
   const segsHtml = segments.map((seg) => {
     const span = Math.max(0.0001, seg.end - seg.start);
     const fill = Math.min(1, Math.max(0, (p - seg.start) / span));
     const fillPct = fill * 100;
-    const statusText = fill >= 0.999
-      ? "已通过"
-      : fill <= 0.001
-        ? "未到达"
-        : `段内 ${Math.round(fillPct)}%`;
-    const tip = `${seg.name} · 占全程 ${Math.round(seg.pct)}%`;
+    const statusText = seg.isNadir && nadirActive && fill < 0.999
+      ? "天底攀登中"
+      : fill >= 0.999
+        ? "已通过"
+        : fill <= 0.001
+          ? "未到达"
+          : `段内 ${Math.round(fillPct)}%`;
+    const tip = `${seg.name} · 占全程 ${Math.round(seg.pct)}%${seg.dynamic ? "" : " (估算)"}`;
     const tipSub = `${playerName} · ${statusText}`;
     const style = seg.known
       ? `flex:${seg.ratio.toFixed(4)} 0 0;--seg-c:${seg.color}`
       : `flex:${seg.ratio.toFixed(4)} 0 0`;
-    return `<span class="biome-pseg${seg.known ? "" : " is-unknown"}${fill > 0.001 ? " has-fill" : ""}" style="${style}" data-tip="${esc(tip)}" data-tip-sub="${esc(tipSub)}"><i style="width:${fillPct.toFixed(2)}%"></i></span>`;
+    const nadirCls = seg.isNadir ? ` is-nadir-seg${nadirActive ? " is-nadir-active" : ""}` : "";
+    return `<span class="biome-pseg${seg.known ? "" : " is-unknown"}${fill > 0.001 ? " has-fill" : ""}${nadirCls}" style="${style}" data-tip="${esc(tip)}" data-tip-sub="${esc(tipSub)}"><i style="width:${fillPct.toFixed(2)}%"></i></span>`;
   }).join("");
-  return `<div class="biome-pbar" aria-label="${esc(playerName)} 攀爬进度 ${percent(p)}">${segsHtml}</div>`;
+  return `<div class="biome-pbar${nadirActive ? " is-in-nadir" : ""}" aria-label="${esc(playerName)} 攀爬进度 ${percent(p)}">${segsHtml}</div>`;
 }
 
 function renderProgressSection(meta, detail) {
-  const segments = resolveProgressSegments(meta, detail);
+  const segments = resolveProgressSegments(meta, detail, { includeNadir: Boolean(meta?.leftEnteredNadir || meta?.rightEnteredNadir) });
+  // 胜方已确认登顶完赛 (durationMs > 0) 且非作废时进度显示 100%, 对齐客户端完赛归一口径
+  const leftProgress = !meta?.isVoid && Number(meta?.durationMs) > 0 ? 1 : meta.leftProgress;
   const legendHtml = segments.length > 1
-    ? `<div class="progress-seg-legend">${segments.map((seg) => `<span class="progress-seg-tag${seg.known ? "" : " is-unknown"}"${seg.known ? ` style="--seg-c:${seg.color}"` : ""} data-tip="${esc(seg.name)} · 锚点链占比 ${Math.round(seg.pct)}%"><i></i>${esc(seg.sig || "?")}</span>`).join("")}</div>`
+    ? `<div class="progress-seg-legend">${segments.map((seg) => `<span class="progress-seg-tag${seg.known ? "" : " is-unknown"}${seg.isNadir ? " is-nadir-tag" : ""}"${seg.known ? ` style="--seg-c:${seg.color}"` : ""} data-tip="${esc(seg.name)} · 占比 ${Math.round(seg.pct)}%${seg.dynamic ? " (直线代价轴)" : " (估算)"}"><i></i>${esc(seg.sig || "?")}</span>`).join("")}</div>`
     : "";
 
   return `<section class="mcard-progress-section" aria-label="攀爬进度">
@@ -102,12 +124,12 @@ function renderProgressSection(meta, detail) {
     <div class="mcard-progress-rows">
       <div class="mcard-progress-row ${meta.leftTone || "is-win"}">
         <span class="mcard-progress-name" data-tip="${esc(meta.leftName)}">${esc(meta.leftName)}</span>
-        ${renderSegmentedBar(segments, meta.leftProgress, meta.leftName)}
-        <span class="mcard-progress-val mono">${percent(meta.leftProgress)}</span>
+        ${renderSegmentedBar(segments, leftProgress, meta.leftName, { nadirActive: Boolean(meta.leftEnteredNadir) })}
+        <span class="mcard-progress-val mono">${percent(leftProgress)}</span>
       </div>
       <div class="mcard-progress-row ${meta.rightTone || "is-loss"}">
         <span class="mcard-progress-name" data-tip="${esc(meta.rightName)}">${esc(meta.rightName)}</span>
-        ${renderSegmentedBar(segments, meta.rightProgress, meta.rightName)}
+        ${renderSegmentedBar(segments, meta.rightProgress, meta.rightName, { nadirActive: Boolean(meta.rightEnteredNadir) })}
         <span class="mcard-progress-val mono">${percent(meta.rightProgress)}</span>
       </div>
     </div>
@@ -115,13 +137,27 @@ function renderProgressSection(meta, detail) {
 }
 
 // ===== 2. 左半区：复刻截图风格的对称赛段用时对比表 =====
+function hasPassedRow(rows, index, side, durationMs) {
+  const r = rows[index];
+  if (side === "left" && Number(r?.left?.cumMs) > 0) return true;
+  if (side === "right" && Number(r?.right?.cumMs) > 0) return true;
+  // 后续赛段已有该选手打卡记录, 说明已通过本段 (只是当前行缺该段单段用时)
+  for (let j = index + 1; j < rows.length; j += 1) {
+    const item = side === "left" ? rows[j]?.left : rows[j]?.right;
+    if (item && (Number(item.cumMs) > 0 || splitSingleMs(item) > 0)) return true;
+  }
+  // 胜方已完赛登顶: 非天底以外的常规段均已通过
+  if (Number(durationMs) > 0 && r?.key !== "NADIR") return true;
+  return false;
+}
+
 function renderSplitRowsHtml(meta, rows, showSeg) {
-  return rows.map((row) => {
+  return rows.map((row, idx) => {
     const name = splitName(row.key);
-    const lMs = showSeg ? Number(row.left?.segMs) || 0 : Number(row.left?.cumMs) || 0;
-    const rMs = showSeg ? Number(row.right?.segMs) || 0 : Number(row.right?.cumMs) || 0;
-    const lAlt = showSeg ? Number(row.left?.cumMs) || 0 : Number(row.left?.segMs) || 0;
-    const rAlt = showSeg ? Number(row.right?.cumMs) || 0 : Number(row.right?.segMs) || 0;
+    const lMs = showSeg ? splitSingleMs(row.left) : Number(row.left?.cumMs) || 0;
+    const rMs = showSeg ? splitSingleMs(row.right) : Number(row.right?.cumMs) || 0;
+    const lAlt = showSeg ? Number(row.left?.cumMs) || 0 : splitSingleMs(row.left);
+    const rAlt = showSeg ? Number(row.right?.cumMs) || 0 : splitSingleMs(row.right);
     const hasBoth = lMs > 0 && rMs > 0;
     // 只要有一方有记录即判定领先 (另一方未到达自然更慢, 只保持未记录占位)
     const leftFaster = lMs > 0 && (!hasBoth || lMs < rMs - 50);
@@ -131,16 +167,23 @@ function renderSplitRowsHtml(meta, rows, showSeg) {
     const leftLagText = hasBoth && rightFaster ? compactLag(lMs - rMs) : "";
     const rightLagText = hasBoth && leftFaster ? compactLag(rMs - lMs) : "";
 
+    const lEmptyTip = hasPassedRow(rows, idx, "left", meta.durationMs)
+      ? `${meta.leftName} · 已通过 ${name}（缺该段用时记录）`
+      : `${meta.leftName} · 未通过 ${name}`;
+    const rEmptyTip = hasPassedRow(rows, idx, "right", meta.durationMs)
+      ? `${meta.rightName} · 已通过 ${name}（缺该段用时记录）`
+      : `${meta.rightName} · 未通过 ${name}`;
+
     const lTip = lMs > 0
       ? `${meta.leftName} · ${name} ${showSeg ? "单段" : "累计"} ${clockMs(lMs)}`
-      : `${meta.leftName} · 未到达 ${name}`;
+      : lEmptyTip;
     const lTipSub = lMs > 0
       ? `${lAlt > 0 ? `${showSeg ? "累计" : "单段"} ${clockMs(lAlt)}` : ""}${row.left?.est ? " · 进度点估算" : ""}`.replace(/^ · /, "")
       : "";
 
     const rTip = rMs > 0
       ? `${meta.rightName} · ${name} ${showSeg ? "单段" : "累计"} ${clockMs(rMs)}`
-      : `${meta.rightName} · 未到达 ${name}`;
+      : rEmptyTip;
     const rTipSub = rMs > 0
       ? `${rAlt > 0 ? `${showSeg ? "累计" : "单段"} ${clockMs(rAlt)}` : ""}${row.right?.est ? " · 进度点估算" : ""}`.replace(/^ · /, "")
       : "";
@@ -152,7 +195,7 @@ function renderSplitRowsHtml(meta, rows, showSeg) {
       <span class="svs-lag is-left mono">${leftLagText ? esc(leftLagText) : ""}</span>
       <span class="svs-time is-left mono${leftFaster ? " is-lead" : ""}${lMs <= 0 ? " is-empty" : ""}" data-tip="${esc(lTip)}"${lTipSub ? ` data-tip-sub="${esc(lTipSub)}"` : ""}>${lMs > 0 ? `${esc(compactSplitTime(lMs))}${leftEst}` : "—"}</span>
       <span class="svs-dot-slot">${leftFaster ? `<i class="svs-dot is-left" aria-hidden="true"></i>` : ""}</span>
-      <span class="svs-biome">${esc(name)}</span>
+      <span class="svs-biome${row.key === "NADIR" ? " is-nadir-label" : ""}">${esc(name)}</span>
       <span class="svs-dot-slot">${rightFaster ? `<i class="svs-dot is-right" aria-hidden="true"></i>` : ""}</span>
       <span class="svs-time is-right mono${rightFaster ? " is-lead" : ""}${rMs <= 0 ? " is-empty" : ""}" data-tip="${esc(rTip)}"${rTipSub ? ` data-tip-sub="${esc(rTipSub)}"` : ""}>${rMs > 0 ? `${esc(compactSplitTime(rMs))}${rightEst}` : "—"}</span>
       <span class="svs-lag is-right mono">${rightLagText ? esc(rightLagText) : ""}</span>
@@ -177,7 +220,7 @@ function renderSplitsColumn(meta, detail, mode = "cum", { loading = false, error
 
   const leftSplits = Array.isArray(detail?.mySplits) ? detail.mySplits : [];
   const rightSplits = Array.isArray(detail?.oppSplits) ? detail.oppSplits : [];
-  const rows = alignSplits(leftSplits, rightSplits);
+  const rows = alignSplits(leftSplits, rightSplits, { ensureNadir: isNadirEligibleMatch(meta) && (Boolean(meta?.leftEnteredNadir || meta?.rightEnteredNadir) || Boolean(detail?.mySplits?.some((s) => String(s?.key || "").toUpperCase() === "NADIR")) || Boolean(detail?.oppSplits?.some((s) => String(s?.key || "").toUpperCase() === "NADIR"))) });
 
   if (!rows.length) {
     return `<section class="mcard-splits-col" aria-label="赛段用时对比">
@@ -196,7 +239,7 @@ function renderSplitsColumn(meta, detail, mode = "cum", { loading = false, error
         <button type="button" class="split-mode-btn${showSeg ? " selected" : ""}" aria-pressed="${showSeg}" data-split-mode="seg">单段</button>
       </div>
     </div>
-    <div class="svs-board" role="table" aria-label="双方逐群系用时对比">
+    <div class="svs-board" role="group" aria-label="双方逐群系用时对比">
       <div class="svs-players">
         <span class="svs-player is-left" data-tip="${esc(meta.leftName)}"><i class="svs-dot is-left" aria-hidden="true"></i><span>${esc(meta.leftName)}</span></span>
         <span class="svs-player-sep" aria-hidden="true"></span>
@@ -239,8 +282,7 @@ function renderInfoColumn(meta, detail) {
   const fmt = formatInfo(meta.format);
   const ps = playstyleInfo(meta.playstyle);
   const isPure = Number(meta.playstyle) === 1;
-  const mult = ascentMultiplier(meta.ascent, meta.format);
-  const totalMult = (isPure ? mult * PURE_BODY_MULTIPLIER : mult).toFixed(2);
+  const totalMult = getModeMultiplier(meta.format, meta.ascent, meta.route, meta.playstyle).toFixed(2);
   const gemText = Number(meta.seedType) >= 0 ? seedTypeStartName(meta.seedType) : "";
   const gemColor = Number(meta.seedType) >= 0 ? seedTypeHex(meta.seedType) : "";
   const gemKey = Number(meta.seedType) >= 0 ? seedTypeItemKey(meta.seedType) : "";
@@ -408,7 +450,7 @@ export function bindMatchFeed(container, metaByKey, { autoExpandKey = "" } = {})
     const col = clip.querySelector(".mcard-splits-col[data-current-mode]");
     if (!col || col.dataset.toggleBound === "1") return;
     col.dataset.toggleBound = "1";
-    const rows = alignSplits(detail?.mySplits, detail?.oppSplits);
+    const rows = alignSplits(detail?.mySplits, detail?.oppSplits, { ensureNadir: isNadirEligibleMatch(meta) && Boolean(meta?.leftEnteredNadir || meta?.rightEnteredNadir) });
     col.querySelectorAll("[data-split-mode]").forEach((btn) => {
       btn.addEventListener("click", (event) => {
         event.stopPropagation();
@@ -429,10 +471,10 @@ export function bindMatchFeed(container, metaByKey, { autoExpandKey = "" } = {})
 
   async function toggleCard(card, forceOpen = false) {
     const key = card.dataset.matchKey || "";
-    const meta = metaByKey.get(key);
+    const meta = (card._metaByKey || metaByKey).get(key);
     const drawer = card.querySelector(".mcard-drawer");
     const clip = card.querySelector(".mcard-drawer-clip") || drawer;
-    const trigger = card.querySelector(".mcard-main");
+    const trigger = card.querySelector(".mcard-chevron") || card.querySelector(".mcard-main");
     if (!meta || !drawer || !clip || !trigger) return;
 
     const currentlyOpen = card.classList.contains("is-open");
@@ -449,6 +491,8 @@ export function bindMatchFeed(container, metaByKey, { autoExpandKey = "" } = {})
     }
 
     trigger.setAttribute("aria-expanded", String(nextOpen));
+    const chevron = card.querySelector(".mcard-chevron");
+    if (chevron) chevron.setAttribute("aria-label", nextOpen ? "收起对局详情" : "展开对局详情");
     drawer.setAttribute("aria-hidden", String(!nextOpen));
     if (nextOpen) {
       drawer.removeAttribute("inert");
@@ -511,18 +555,27 @@ export function bindMatchFeed(container, metaByKey, { autoExpandKey = "" } = {})
   }
 
   cards.forEach((card) => {
+    card._metaByKey = metaByKey;
+    // 复用已有卡片节点时只更新数据引用, 不重复绑定点击事件导致一次点击触发两次开合
+    if (card.dataset.feedBound === "1") {
+      if (autoExpandKey && card.dataset.matchKey === autoExpandKey && !card.classList.contains("is-open")) {
+        toggleCard(card, true);
+      }
+      return;
+    }
+    card.dataset.feedBound = "1";
     const trigger = card.querySelector(".mcard-main");
+    const chevron = card.querySelector(".mcard-chevron");
     if (trigger) {
       trigger.addEventListener("click", (event) => {
         if (event.target.closest("a, button")) return;
         toggleCard(card);
       });
-      trigger.addEventListener("keydown", (event) => {
-        if (event.target !== trigger) return;
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          toggleCard(card);
-        }
+    }
+    if (chevron) {
+      chevron.addEventListener("click", (event) => {
+        event.stopPropagation();
+        toggleCard(card);
       });
     }
     if (autoExpandKey && card.dataset.matchKey === autoExpandKey) {
