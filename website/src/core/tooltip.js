@@ -127,6 +127,12 @@ function schedulePosition() {
   });
 }
 
+let touchHideTimer = 0;
+function scheduleTouchHide() {
+  if (touchHideTimer) clearTimeout(touchHideTimer);
+  touchHideTimer = setTimeout(hide, 3600);
+}
+
 export function mountTooltipSystem() {
   if (installed) return;
   installed = true;
@@ -149,11 +155,27 @@ export function mountTooltipSystem() {
     else hide();
   });
 
-  document.addEventListener("pointerdown", () => {
+  // 触摸屏没有 hover: 轻点带 data-tip 的元素时短暂展示提示, 再点空白处关闭
+  document.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "touch") {
+      const target = resolveTarget(event.target);
+      if (target) {
+        if (target === activeTarget) hide();
+        else {
+          show(target);
+          scheduleTouchHide();
+        }
+        return;
+      }
+    }
     if (activeTarget) hide();
   });
 
   document.addEventListener("focusin", (event) => {
+    if (touchHideTimer) {
+      clearTimeout(touchHideTimer);
+      touchHideTimer = 0;
+    }
     const target = resolveTarget(event.target);
     if (target) show(target);
   });
