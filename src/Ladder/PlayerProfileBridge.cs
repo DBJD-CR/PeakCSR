@@ -14,8 +14,8 @@ namespace PeakCSR
         private readonly PlayerRecord _record;
         private readonly LocalProfileStore _store;
         // 落盘近期交手台账
-        private readonly System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<long>> _recentOpponents
-            = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<long>>(StringComparer.Ordinal);
+        private readonly System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<EncounterSample>> _recentOpponents
+            = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<EncounterSample>>(StringComparer.Ordinal);
         private bool _encounterDirty;
 
         public PlayerProfileBridge(PlayerRecord record, LocalProfileStore store)
@@ -72,31 +72,53 @@ namespace PeakCSR
             return true;
         }
 
-        // ===== Anti-Boost 近期交手台账 =====
-        int IEncounterLedger.PruneAndCount(string opponentSteamId, long nowMinutesUtc)
+        // ===== Anti-Boost 近期交手台账 (Unix 毫秒, 与云端 settled_at / T_start 同精度) =====
+        int IEncounterLedger.PruneAndCount(string opponentSteamId, long refUnixMsUtc)
         {
-            System.Collections.Generic.List<long> history;
+            System.Collections.Generic.List<EncounterSample> history;
             if (!_recentOpponents.TryGetValue(opponentSteamId, out history))
             {
                 return 0;
             }
-            int removed = history.RemoveAll(t => nowMinutesUtc - t > RatingRules.Instance.AntiBoost.WindowMinutes);
+            long realNowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long keepWindowMs = Math.Max(RatingRules.Instance.AntiBoost.WindowMinutes, RatingRules.Instance.AntiBoost.FastLossWindowMinutes) * 60000L;
+            int removed = history.RemoveAll(s => realNowMs - s.UnixMs > keepWindowMs);
             if (removed > 0) _encounterDirty = true;
-            return history.Count;
+            int countInWindow = 0;
+            long wMs = RatingRules.Instance.AntiBoost.WindowMinutes * 60000L;
+            for (int i = 0; i < history.Count; i++)
+            {
+                long age = refUnixMsUtc - history[i].UnixMs;
+                if (age >= 0 && age <= wMs) countInWindow++;
+            }
+            return countInWindow;
         }
 
-        void IEncounterLedger.Record(string opponentSteamId, long nowMinutesUtc)
+        void IEncounterLedger.RecordEncounter(string opponentSteamId, long nowUnixMsUtc, float loserProgress, string endReason)
         {
-            System.Collections.Generic.List<long> history;
+            System.Collections.Generic.List<EncounterSample> history;
             if (!_recentOpponents.TryGetValue(opponentSteamId, out history))
             {
-                history = new System.Collections.Generic.List<long>();
+                history = new System.Collections.Generic.List<EncounterSample>();
                 _recentOpponents[opponentSteamId] = history;
             }
-            history.Add(nowMinutesUtc);
+            history.Add(new EncounterSample(nowUnixMsUtc, loserProgress, endReason ?? ""));
             _encounterDirty = true;
-            // 每次交手都立刻落盘: 玩家打完一局很可能直接退出游戏
             SaveEncounters();
+        }
+
+        System.Collections.Generic.List<EncounterSample> IEncounterLedger.GetSamples(string opponentSteamId, long nowUnixMsUtc, int windowMinutes)
+        {
+            System.Collections.Generic.List<EncounterSample> result = new System.Collections.Generic.List<EncounterSample>();
+            System.Collections.Generic.List<EncounterSample> history;
+            if (string.IsNullOrEmpty(opponentSteamId) || !_recentOpponents.TryGetValue(opponentSteamId, out history)) return result;
+            long windowMs = windowMinutes * 60000L;
+            for (int i = 0; i < history.Count; i++)
+            {
+                long age = nowUnixMsUtc - history[i].UnixMs;
+                if (age >= 0 && age <= windowMs) result.Add(history[i]);
+            }
+            return result;
         }
 
         // 台账路径与本地档案同目录 (config), 独立成文件, 不与签名档案耦合
@@ -122,16 +144,46 @@ namespace PeakCSR
                 string path = EncounterPath;
                 if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path)) return;
                 string json = System.IO.File.ReadAllText(path);
-                var loaded = Newtonsoft.Json.JsonConvert
-                    .DeserializeObject<System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<long>>>(json);
+                var loaded = Newtonsoft.Json.JsonConvert.DeserializeObject<
+                    System.Collections.Generic.Dictionary<string, Newtonsoft.Json.Linq.JToken>>(json);
                 if (loaded == null) return;
-                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 60;
-                int window = RatingRules.Instance.AntiBoost.WindowMinutes;
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                long windowMs = Math.Max(RatingRules.Instance.AntiBoost.WindowMinutes, RatingRules.Instance.AntiBoost.FastLossWindowMinutes) * 60000L;
                 foreach (var kv in loaded)
                 {
-                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
-                    kv.Value.RemoveAll(t => now - t > window);
-                    if (kv.Value.Count > 0) _recentOpponents[kv.Key] = kv.Value;
+                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null || kv.Value.Type != Newtonsoft.Json.Linq.JTokenType.Array) continue;
+                    System.Collections.Generic.List<EncounterSample> list = new System.Collections.Generic.List<EncounterSample>();
+                    foreach (Newtonsoft.Json.Linq.JToken item in kv.Value)
+                    {
+                        long tsMs;
+                        float prog;
+                        string er;
+                        if (item.Type == Newtonsoft.Json.Linq.JTokenType.Integer)
+                        {
+                            // 旧版 List<long> 存的是分钟
+                            tsMs = Convert.ToInt64(item) * 60000L;
+                            prog = 1f;
+                            er = "summit";
+                        }
+                        else
+                        {
+                            // 优先读新版毫秒 UnixMs, 缺失时回退旧字段 MinutesUtc (分钟)
+                            Newtonsoft.Json.Linq.JToken msTok = item["UnixMs"];
+                            if (msTok != null && msTok.Type == Newtonsoft.Json.Linq.JTokenType.Integer)
+                            {
+                                tsMs = Convert.ToInt64(msTok);
+                            }
+                            else
+                            {
+                                Newtonsoft.Json.Linq.JToken minTok = item["MinutesUtc"];
+                                tsMs = (minTok != null ? Convert.ToInt64(minTok) : 0L) * 60000L;
+                            }
+                            prog = item["LoserProgress"] != null ? Convert.ToSingle(item["LoserProgress"]) : 1f;
+                            er = item["EndReason"] != null ? Convert.ToString(item["EndReason"]) : "summit";
+                        }
+                        if (tsMs > 0 && nowMs - tsMs >= 0 && nowMs - tsMs <= windowMs) list.Add(new EncounterSample(tsMs, prog, er));
+                    }
+                    if (list.Count > 0) _recentOpponents[kv.Key] = list;
                 }
             }
             catch (Exception ex)
@@ -175,15 +227,19 @@ namespace PeakCSR
             float oppProgress01,
             PcsrPlaystyle playstyle = PcsrPlaystyle.Standard,
             bool selfEnteredNadir = false,
-            bool oppEnteredNadir = false)
+            bool oppEnteredNadir = false,
+            long? matchStartAtUnixMs = null)
         {
             PlayerRecord rec = _record;
             int oldElo = rec.Elo;
+            int oldStreak = rec.Streak;
             string oldTier = TierCatalog.GetTierName(oldElo);
 
             string antiBoostKey;
+            string localEndReason = actualScore >= 0.5 ? (oppProgress01 >= 0.999f ? "summit" : "loser_died") : (selfProgress01 >= 0.999f ? "summit" : "loser_died");
             double antiBoostWeight = AntiBoostPolicy.Evaluate(
-                isRated, _store.SelfSteamId, opponentSteamId, opponentElo, rec.Elo, this, out antiBoostKey);
+                isRated, _store.SelfSteamId, opponentSteamId, opponentElo, rec.Elo, this, out antiBoostKey,
+                actualScore >= 0.5 ? oppProgress01 : selfProgress01, localEndReason, matchStartAtUnixMs);
             string antiBoostNote = string.IsNullOrEmpty(antiBoostKey) ? "" : CsrLoc.T(antiBoostKey);
 
             // 玩法倍率只作用于基础分权重: totalWeight 传给 ComputeDelta 的 weightFactor,
@@ -250,7 +306,9 @@ namespace PeakCSR
                 OldTierFull = oldTier,
                 NewTierFull = TierCatalog.GetTierName(rec.Elo),
                 AntiBoostNote = antiBoostNote,
-                Void = false
+                Void = false,
+                OldStreak = oldStreak,
+                NewStreak = rec.Streak
             };
         }
 
@@ -274,7 +332,9 @@ namespace PeakCSR
                 OldTierFull = TierCatalog.GetTierName(rec.Elo),
                 NewTierFull = TierCatalog.GetTierName(rec.Elo),
                 AntiBoostNote = reason,
-                Void = true
+                Void = true,
+                OldStreak = rec.Streak,
+                NewStreak = rec.Streak
             };
         }
 
