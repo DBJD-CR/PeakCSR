@@ -16,7 +16,7 @@ namespace PeakCSR
     // RANKED 左下角聊天室历史回滚增强
     //
     // 原版 LiveChatOverlay._entries 只保留 64 条且 Render() 永远从最新一条倒序铺满 160px 即止,
-    // 旧消息被新消息顶出视口后无法再查看。
+    // 旧消息被新消息顶出视口后无法再查看
     //
     // 本补丁不改动非打字态的淡出与预览行为, 仅在打开聊天框 (打字态) 时提供:
     //   1. 历史归档扩容: 截留原版 64 条上限淘汰出的旧消息, 总历史上限扩展至 200 条 (切房自动清空)
@@ -94,6 +94,8 @@ namespace PeakCSR
         private sealed class OverlayState
         {
             public readonly List<ChatEntry> Archive = new List<ChatEntry>();
+            public readonly List<ChatEntry> Display = new List<ChatEntry>();
+            public readonly List<ChatEntry> DividerPool = new List<ChatEntry>();
             public string LastRaceCode;
             public ChatEntry LastTailEntry;
 
@@ -101,6 +103,8 @@ namespace PeakCSR
             public int UnreadBelow;
             public int LastVisibleCount = 6;
             public bool WasWriting;
+            public float NextIdleRenderAt;
+            public bool LastPanelActive;
 
             public KeyCode RepeatKey = KeyCode.None;
             public float RepeatNextAt;
@@ -230,13 +234,6 @@ namespace PeakCSR
                 }
             }
 
-            // 玩家正在向上翻看历史时收到新消息: 锚定当前阅读位置并累记下方未读条数
-            if (_writingRef(inst) && state.ScrollOffset > 0)
-            {
-                state.ScrollOffset++;
-                state.UnreadBelow++;
-            }
-
             state.LastTailEntry = entry;
         }
 
@@ -258,6 +255,21 @@ namespace PeakCSR
             }
         }
 
+        // 频道切换时由双频道控制器调用: 清空旧频道的向上回滚归档, 防止跨频道串历史
+        public static void ClearArchiveFor(LiveChatOverlay inst)
+        {
+            if (inst == null || !EnsureBindings()) return;
+            OverlayState state;
+            if (!States.TryGetValue(inst, out state)) return;
+            state.ClearAll();
+            List<ChatEntry> entries = _entriesRef(inst);
+            if (entries != null && entries.Count > 0)
+            {
+                state.LastTailEntry = entries[entries.Count - 1];
+            }
+            state.LastRaceCode = _historyRaceCodeRef != null ? _historyRaceCodeRef(inst) : null;
+        }
+
         public static void AfterStopWriting(LiveChatOverlay inst)
         {
             if (inst == null || !EnsureBindings()) return;
@@ -267,24 +279,70 @@ namespace PeakCSR
         }
 
         // 返回 true 表示交给原版 Render; 返回 false 表示本补丁已完成渲染
+        // 常态渲染前把未读条目直接标记已见 (绝不刷新 ReceivedAt):
+        // 原版 Render 会把 Seen=false 的 ReceivedAt 改成当前帧, 导致 ESC 退出打字态后
+        // 打字框里回显过的旧历史消息被当作刚收到的新消息再亮一遍再淡出。
+        public static void PreMarkIdleSeen(LiveChatOverlay inst)
+        {
+            if (inst == null || !EnsureBindings()) return;
+            if (_writingRef(inst) || LiveChatOverlay.PreviewMode) return;
+            List<ChatEntry> entries = _entriesRef(inst);
+            if (entries == null) return;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                ChatEntry e = entries[i];
+                if (e != null && !e.Seen) e.Seen = true;
+            }
+        }
+
+        private static float ComputeFadeAlpha(ChatEntry e, float now, float fadeSeconds)
+        {
+            if (e.Seen == false)
+            {
+                e.Seen = true;
+            }
+            float elapsed = now - e.ReceivedAt;
+            return elapsed <= fadeSeconds ? 1f : Mathf.Clamp01(1f - (elapsed - fadeSeconds) / 1.4f);
+        }
+
+        private static bool IsVirtualDivider(ChatEntry e)
+        {
+            return e != null && LiveChatPresentation.GetOrCreateMeta(e).IsDivider;
+        }
+
+        private static PropertyInfo _chatFadeProp;
+        private static bool _chatFadePropSearched;
+
+        private static float ReadChatFadeSeconds()
+        {
+            if (!_chatFadePropSearched)
+            {
+                _chatFadePropSearched = true;
+                try { _chatFadeProp = AccessTools.Property(typeof(RankedPeak.Plugin), "ChatFadeSeconds"); }
+                catch { _chatFadeProp = null; }
+            }
+            try
+            {
+                if (_chatFadeProp != null)
+                {
+                    object entry = _chatFadeProp.GetValue(null, null);
+                    if (entry != null)
+                    {
+                        PropertyInfo vp = entry.GetType().GetProperty("Value");
+                        if (vp != null) return (float)vp.GetValue(entry, null);
+                    }
+                }
+            }
+            catch { }
+            return 12f;
+        }
+
         public static bool TryRender(LiveChatOverlay inst)
         {
             if (inst == null || !EnsureBindings()) return true;
 
             OverlayState state = GetState(inst);
-            bool writing = _writingRef(inst);
-            if (!writing || LiveChatOverlay.PreviewMode)
-            {
-                if (state.WasWriting)
-                {
-                    RestoreRowOverflow(_rowsRef(inst));
-                }
-                state.WasWriting = false;
-                state.ResetScroll();
-                SetChromeActive(state, false);
-                return true;
-            }
-
+            bool writing = _writingRef(inst) && !LiveChatOverlay.PreviewMode;
             RectTransform panel = _panelRef(inst);
             Image background = _backgroundRef(inst);
             List<ChatEntry> entries = _entriesRef(inst);
@@ -295,16 +353,112 @@ namespace PeakCSR
                 return true;
             }
 
+            if (!writing && !LiveChatOverlay.PreviewMode)
+            {
+                // 非打字态: 20Hz 节流, 按虚拟日期线序列绘制淡出行 (日期线透明度跟随其下方消息, 绝不单独残留)
+                float idleNow = Time.unscaledTime;
+                if (state.LastPanelActive && idleNow < state.NextIdleRenderAt)
+                {
+                    if (state.WasWriting)
+                    {
+                        RestoreRowOverflow(rows);
+                        SetChromeActive(state, false);
+                        state.WasWriting = false;
+                        state.ResetScroll();
+                    }
+                    return false;
+                }
+                state.LastPanelActive = true;
+                state.NextIdleRenderAt = idleNow + 0.05f;
+
+                if (state.WasWriting)
+                {
+                    RestoreRowOverflow(rows);
+                    state.NextIdleRenderAt = 0f;
+                }
+                state.WasWriting = false;
+                state.ResetScroll();
+                SetChromeActive(state, false);
+
+                if (LiveChatOverlay.PreviewMode) return true;
+
+                LiveChatPresentation.BuildDisplayList(null, entries, state.Display, state.DividerPool);
+                List<ChatEntry> disp = state.Display;
+                background.color = Color.clear;
+
+                float nowIdle = Time.realtimeSinceStartup;
+                float fadeSec = Mathf.Max(1f, ReadChatFadeSeconds());
+                float inner = 440f;
+                float bottom = 170f;
+                int idleSlot = 0;
+
+                // 从最新往最旧遍历: 日期线必须紧跟在可见消息下方一起出现, 否则跳过
+                int lastMsgAlphaVisibleIdx = -1;
+                float lastMsgAlpha = 0f;
+                for (int idx = disp.Count - 1; idx >= 0 && idleSlot < rows.Count; idx--)
+                {
+                    ChatEntry e = disp[idx];
+                    if (e == null) continue;
+                    // 打字态专属的历史上下文绝不进入常态淡出队列
+                    if (LiveChatPresentation.IsContextOnly(e)) continue;
+
+                    if (IsVirtualDivider(e))
+                    {
+                        if (lastMsgAlphaVisibleIdx != idx + 1 || lastMsgAlpha <= 0.01f) continue;
+                    }
+
+                    float alpha = ComputeFadeAlpha(e, nowIdle, fadeSec);
+                    if (alpha <= 0.01f) continue;
+
+                    string text = _measureFn(inst, e, inner);
+                    float h = Mathf.Max(20f, e.LayoutHeight);
+                    if (bottom - h < PanelPadding) break;
+                    bottom -= h;
+
+                    TextMeshProUGUI row = rows[idleSlot];
+                    NativeUiFactory.Place((RectTransform)row.transform, PanelPadding, bottom, inner, h);
+                    row.text = text;
+                    row.alpha = alpha;
+                    if (!row.gameObject.activeSelf) row.gameObject.SetActive(true);
+
+                    Image chip = rowChips[idleSlot];
+                    if (chip != null)
+                    {
+                        NativeUiFactory.Place(chip.rectTransform, 4f, bottom, e.LayoutWidth + 12f, h);
+                        chip.color = new Color(RowChipColor.r, RowChipColor.g, RowChipColor.b, RowChipColor.a * alpha);
+                        if (!chip.gameObject.activeSelf) chip.gameObject.SetActive(true);
+                    }
+
+                    if (!IsVirtualDivider(e))
+                    {
+                        lastMsgAlphaVisibleIdx = idx;
+                        lastMsgAlpha = alpha;
+                    }
+                    idleSlot++;
+                }
+
+                for (int k = idleSlot; k < rows.Count; k++)
+                {
+                    _setRowVisibleFn(inst, k, false);
+                }
+                _renderInputFn(inst, nowIdle, VanillaInnerWidth);
+                return false;
+            }
+
+            state.LastPanelActive = true;
+
             if (!state.WasWriting)
             {
                 state.WasWriting = true;
                 state.ResetScroll();
+                // 每次打开打字态先校准当前频道视图, 防止此前断线/切房导致 _entries 只剩空壳或漏同步
+                LiveChatChannelController.EnsureChannelViewSyncedFor(inst);
+                entries = _entriesRef(inst);
+                if (entries == null) return false;
             }
 
-            // 同步房间切换与绕过 OnEntry 的本地追加 (如 SeedHintOnce / 未连接提示)
             SyncHistoryDelta(inst, state, entries);
 
-            // 展开高度: 保持底边和输入框屏幕位置不动, 只把历史区向上平滑展开
             Vector2 basePos = panel.anchoredPosition;
             float chatTopY = -basePos.y;
             float extra = Mathf.Min(ExpandHeight, Mathf.Max(0f, chatTopY - TopScreenMargin));
@@ -316,15 +470,16 @@ namespace PeakCSR
             EnsureRowPoolCapacity(inst, panel, rows, rowChips);
             EnsureChrome(state, panel);
 
-            int totalCount = state.Archive.Count + entries.Count;
+            LiveChatPresentation.BuildDisplayList(state.Archive, entries, state.Display, state.DividerPool);
+            List<ChatEntry> list = state.Display;
+            int totalCount = list.Count;
             float minTop = HeaderMinTop;
             float historyBottom = PanelPadding + VanillaHistoryHeight + extra;
             float availHeight = Mathf.Max(20f, historyBottom - minTop);
             int maxSlots = rows.Count;
 
-            int maxScroll = ComputeMaxScrollOffset(inst, state.Archive, entries, totalCount, availHeight, maxSlots);
+            int maxScroll = ComputeMaxScrollOffset(inst, list, availHeight, maxSlots);
 
-            // 响应滚轮与键盘翻页
             HandleScrollInput(inst, state, maxScroll);
             state.ScrollOffset = Mathf.Clamp(state.ScrollOffset, 0, maxScroll);
             if (state.ScrollOffset <= 0)
@@ -346,17 +501,19 @@ namespace PeakCSR
 
             for (int idx = endIndex; idx >= 0 && slot < maxSlots; idx--)
             {
-                ChatEntry entry = GetEntryAt(state.Archive, entries, idx);
+                ChatEntry entry = list[idx];
                 if (entry == null) continue;
+
+                string text = _measureFn(inst, entry, WritingInnerWidth);
+                if (string.IsNullOrWhiteSpace(text)) continue;
 
                 if (!entry.Seen)
                 {
                     entry.Seen = true;
-                    entry.ReceivedAt = now;
                 }
 
-                string text = _measureFn(inst, entry, WritingInnerWidth);
                 float h = Mathf.Max(20f, entry.LayoutHeight);
+                if (h > availHeight * 2f) h = Mathf.Max(20f, availHeight);
                 if (slot > 0 && cursorY - h < minTop) break;
 
                 float topY = Mathf.Max(minTop, cursorY - h);
@@ -365,7 +522,8 @@ namespace PeakCSR
 
                 TextMeshProUGUI row = rows[slot];
                 NativeUiFactory.Place((RectTransform)row.transform, PanelPadding, cursorY, WritingInnerWidth, drawH);
-                row.overflowMode = (h > availHeight + 0.5f) ? TextOverflowModes.Truncate : TextOverflowModes.Overflow;
+                // 统一 Overflow: 高度不足时 Truncate 会让 TMP 整行不渲染, 造成"计数有N条但画面空白"
+                row.overflowMode = TextOverflowModes.Overflow;
                 row.text = text;
                 row.alpha = 1f;
                 if (!row.gameObject.activeSelf) row.gameObject.SetActive(true);
@@ -384,9 +542,16 @@ namespace PeakCSR
 
             state.LastVisibleCount = Mathf.Max(1, slot);
 
-            UpdateChrome(state, totalCount, firstVisibleIndex, endIndex, slot, maxScroll, minTop, historyBottom);
+            // 顶栏未读/位置统计只计真实消息条数, 不把虚拟日期线算进消息序号
+            int realTotal = state.Archive.Count + entries.Count;
+            int realFirst = 0;
+            for (int i = 0; i <= firstVisibleIndex && i < list.Count; i++)
+            {
+                if (!IsVirtualDivider(list[i])) realFirst++;
+            }
+            if (realFirst <= 0 && realTotal > 0) realFirst = 1;
+            UpdateChrome(state, realTotal, Mathf.Clamp(realFirst, 1, Math.Max(1, realTotal)), realTotal, slot, maxScroll, minTop, historyBottom);
 
-            // 复用原版 RenderInput 绘制输入框、光标与提示, 再整体向下平移 extra 对齐底边
             _renderInputFn(inst, now, VanillaInnerWidth);
             if (extra > 0.01f)
             {
@@ -420,7 +585,8 @@ namespace PeakCSR
                 int total = state.Archive.Count + entries.Count;
                 for (int idx = total - 1; idx >= 0; idx--)
                 {
-                    if (object.ReferenceEquals(GetEntryAt(state.Archive, entries, idx), state.LastTailEntry)) break;
+                    ChatEntry cur = idx < state.Archive.Count ? state.Archive[idx] : entries[idx - state.Archive.Count];
+                    if (object.ReferenceEquals(cur, state.LastTailEntry)) break;
                     added++;
                 }
                 if (added > 0 && added < total)
@@ -433,20 +599,12 @@ namespace PeakCSR
             state.LastTailEntry = tail;
         }
 
-        private static ChatEntry GetEntryAt(List<ChatEntry> archive, List<ChatEntry> entries, int index)
-        {
-            int aCount = archive.Count;
-            if (index < aCount) return archive[index];
-            int eIndex = index - aCount;
-            if (eIndex >= 0 && eIndex < entries.Count) return entries[eIndex];
-            return null;
-        }
-
         // 计算允许的最大向上滚动条数: 滚到最顶时最老一条紧贴视口顶部, 不留大块空白
         private static int ComputeMaxScrollOffset(
-            LiveChatOverlay inst, List<ChatEntry> archive, List<ChatEntry> entries,
-            int totalCount, float availHeight, int maxSlots)
+            LiveChatOverlay inst, List<ChatEntry> display,
+            float availHeight, int maxSlots)
         {
+            int totalCount = display.Count;
             if (totalCount <= 1) return 0;
 
             float used = 0f;
@@ -454,7 +612,7 @@ namespace PeakCSR
             int count = 0;
             for (int i = 0; i < totalCount && count < maxSlots; i++)
             {
-                ChatEntry entry = GetEntryAt(archive, entries, i);
+                ChatEntry entry = display[i];
                 if (entry == null) continue;
                 _measureFn(inst, entry, WritingInnerWidth);
                 float h = Mathf.Max(20f, entry.LayoutHeight);
@@ -577,6 +735,9 @@ namespace PeakCSR
             StringBuilder sb = _composingRef(inst);
             return sb == null || sb.Length == 0;
         }
+
+        // 暴露给 LiveChatCursorPatch: 判断当前输入内容是否为空 (用于避让 Home 键)
+        internal static bool IsComposingEmpty(LiveChatOverlay inst) { return IsInputEmpty(inst); }
 
         // 原版 BuildPanel 只建了 8 个槽位, 展开视口后按需补齐到 MaxVisibleRows
         private static void EnsureRowPoolCapacity(
@@ -859,6 +1020,7 @@ namespace PeakCSR
         {
             try
             {
+                LiveChatHistorySupport.PreMarkIdleSeen(__instance);
                 return LiveChatHistorySupport.TryRender(__instance);
             }
             catch (Exception ex)
