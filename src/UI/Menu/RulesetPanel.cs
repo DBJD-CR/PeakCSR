@@ -152,7 +152,7 @@ namespace PeakCSR
             _host.RefreshAll();
         }
 
-        // 玩法互斥单选: 纯体术禁止开箱/雕像, ELO 基础分 1.25x
+        // 玩法互斥单选: 纯体术禁止开箱/雕像, ELO 基础分 1.20x
         private void OnPlaystyleStandardClicked()
         {
             if (Mc == null) return;
@@ -169,6 +169,8 @@ namespace PeakCSR
 
         private void OnJoinClicked()
         {
+            if (!ClickGuard.Allow("room.join", 1f)) return;
+            if (_inputInvite != null && _inputInvite.isFocused) _inputInvite.DeactivateInputField();
             if (Mc != null && _inputInvite != null)
             {
                 Mc.JoinByInviteCode(_inputInvite.text);
@@ -178,6 +180,7 @@ namespace PeakCSR
 
         private void OnHostClicked()
         {
+            if (!ClickGuard.Allow("room.host", 1f)) return;
             if (Mc != null) Mc.CreatePrivate1v1Room();
             _host.RefreshDynamic();
         }
