@@ -16,8 +16,8 @@ export function handleVersion() {
       minSupported: String(manifest.version_number || ""),
       // 协议版本: 与客户端 PcsrProtocol.CurrentProtocolVersion 对应
       protocolVersion: PROTOCOL_VERSION,
-      // 更新指引
-      websiteUrl: String(manifest.website_url || ""),
+      // 更新指引 (优先指向门户下载页, 没有配置时回落到仓库地址)
+      websiteUrl: "https://pcsr.dbjd.cafenya.top/#/download",
       checkedAt: Date.now(),
     },
     200,
