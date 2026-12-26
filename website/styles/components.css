@@ -61,8 +61,24 @@
 .button-compact .icon { width: 14px; height: 14px; }
 .button:disabled { opacity: .38; cursor: not-allowed; transform: none; }
 .icon { width: 18px; height: 18px; flex: 0 0 auto; }
-.flag { display: inline-flex; flex: 0 0 auto; vertical-align: middle; line-height: 0; }
-.flag img { width: 18px; height: 12px; border-radius: 2px; object-fit: cover; box-shadow: 0 0 0 1px var(--rule); }
+/* Twemoji 国旗源图为 72x72 画布 (旗面 72x52 居中, 上下各 10px 透明边, 圆角已烘焙在图里):
+   不加任何容器背景/圆角/阴影/裁剪, 用负外边距抵消透明边, 只显示原图旗面 */
+.flag {
+  --flag-h: 14px;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  vertical-align: middle;
+  line-height: 0;
+}
+.flag img {
+  width: calc(var(--flag-h) * 72 / 52);
+  height: calc(var(--flag-h) * 72 / 52);
+  max-width: none;
+  margin-top: calc(var(--flag-h) * -10 / 52);
+  margin-bottom: calc(var(--flag-h) * -10 / 52);
+  display: block;
+}
 
 .eyebrow {
   color: var(--accent-hi);
@@ -91,42 +107,34 @@
 }
 .sheet-head { padding: 22px 24px 18px; }
 .sheet-head .section-heading { margin: 0; }
-.perforation { position: relative; height: 0; margin: 0; border-top: 2px dashed var(--rule); }
-.perforation::before, .perforation::after {
-  content: "";
-  position: absolute;
-  top: -9px;
-  width: 17px;
-  height: 17px;
-  border-radius: 50%;
-  background: var(--page-bg);
+.perforation { position: relative; z-index: 5; height: 0; margin: 0; border-top: 2px dashed var(--rule); }
+
+/* 登机牌撕口真实镂空: 用 CSS mask 在卡片本体 (含背景/边框/装饰层) 挖掉左右半圆,
+   不绘制任何遮挡圆饼, 直接透出底层页面背景 (渐变/纹理/明暗主题切换均原生融合);
+   --perf-y 由 core/perforation.js 实时同步为撕口虚线的精确纵向偏移 (兜底 90px) */
+[data-perforated] {
+  --perf-r: 9px;
+  --perf-y: 90px;
+  overflow: hidden;
+  -webkit-mask-image:
+    radial-gradient(circle var(--perf-r) at 0 var(--perf-y), transparent calc(var(--perf-r) - 0.5px), #000 var(--perf-r)),
+    radial-gradient(circle var(--perf-r) at 100% var(--perf-y), transparent calc(var(--perf-r) - 0.5px), #000 var(--perf-r));
+  /* 两张图都铺满整卡 (100% 100%) 消除中缝; 必须用交集合成 (intersect / source-in), 默认 add 会把孔互相填平 */
+  -webkit-mask-size: 100% 100%, 100% 100%;
+  -webkit-mask-position: left top, left top;
+  -webkit-mask-repeat: no-repeat, no-repeat;
+  -webkit-mask-composite: source-in;
+  mask-image:
+    radial-gradient(circle var(--perf-r) at 0 var(--perf-y), transparent calc(var(--perf-r) - 0.5px), #000 var(--perf-r)),
+    radial-gradient(circle var(--perf-r) at 100% var(--perf-y), transparent calc(var(--perf-r) - 0.5px), #000 var(--perf-r));
+  mask-size: 100% 100%, 100% 100%;
+  mask-position: left top, left top;
+  mask-repeat: no-repeat, no-repeat;
+  mask-composite: intersect;
 }
-.perforation::before { left: -9px; }
-.perforation::after { right: -9px; }
-/* 带挖孔的卡片原本 overflow:hidden 会把伸出卡片外的挖孔圆裁掉, 导致外框描边横穿孔洞形成白边;
-   改用 clip + clip-margin 让挖孔圆可覆盖外框, 同时仍裁切其它内容 */
-.notice-sheet:has(> .perforation),
-.hero:has(> .perforation) {
-  overflow: clip;
-  overflow-clip-margin: 12px;
-}
-@supports not (overflow: clip) {
-  .notice-sheet:has(> .perforation),
-  .hero:has(> .perforation) {
-    overflow: visible;
-  }
-}
-.hero:has(> .perforation) .hero-band {
-  border-radius: calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0 0;
-}
-.hero:has(> .perforation) .hero-metrics {
-  border-radius: 0 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px);
-}
-.hero:has(> .perforation) .hero-landscape {
-  clip-path: inset(0 round var(--radius-lg));
-}
-.hero:has(> .perforation)::after {
-  border-radius: var(--radius-lg);
+/* 渐进增强兜底: 若极老浏览器不支持 mask-image, 回退卡片内正常裁切, 不溢出遮挡外框 */
+@supports not ((-webkit-mask-image: radial-gradient(circle 9px at 0 10px, transparent, black)) or (mask-image: radial-gradient(circle 9px at 0 10px, transparent, black))) {
+  [data-perforated] { overflow: hidden; }
 }
 
 .tag {
@@ -161,6 +169,8 @@
   transition: border-color 160ms ease-out, background-color 160ms ease-out, color 160ms ease-out, transform 160ms ease-out;
 }
 .pill:hover { border-color: rgba(91,128,240,.55); color: var(--ink); }
+.pill:disabled { opacity: .48; cursor: not-allowed; pointer-events: none; }
+.pill:disabled:hover { border-color: inherit; }
 .pill:active { transform: translateY(1px); }
 .pill.selected { border-color: var(--band-hi); background: linear-gradient(var(--band-hi), var(--band)); color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,.16); }
 .pill-pure.selected { border-color: var(--accent-hi); background: linear-gradient(160deg, var(--accent-hi), var(--accent)); color: var(--accent-ink); }
@@ -339,8 +349,8 @@
 .rank-cell { text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
 .rank-tier { font-size: 12px; font-weight: 700; }
 .rank-elo { color: var(--ink); font-size: 26px; }
-.streak-pos { color: var(--live); }
-.streak-neg { color: var(--loss); }
+.streak-pos { color: var(--win-ink, var(--live)); }
+.streak-neg { color: var(--loss-ink, var(--loss)); }
 .pager { margin-top: 20px; display: flex; align-items: center; justify-content: center; gap: 16px; }
 .pager span { color: var(--text-secondary); font-family: var(--font-mono); font-size: 12px; text-align: center; }
 
@@ -693,15 +703,20 @@ a.mcard-name:hover { color: var(--accent-hi); }
   color: var(--text-secondary);
 }
 .mcard-chevron {
-  width: 22px;
-  height: 22px;
+  width: 30px;
+  height: 30px;
   flex: 0 0 auto;
   display: grid;
   place-items: center;
+  padding: 0;
+  border: 0;
   border-radius: 50%;
+  background: transparent;
   color: var(--text-tertiary);
+  cursor: pointer;
   transition: transform 220ms var(--ease-out), color 160ms ease-out, background-color 160ms ease-out;
 }
+.mcard-chevron:focus-visible { outline-offset: 2px; }
 .mcard-chevron .icon { width: 15px; height: 15px; }
 .mcard-main:hover .mcard-chevron { color: var(--ink); background: var(--inset); }
 .mcard.is-open .mcard-chevron { transform: rotate(180deg); color: var(--band-hi); }
@@ -825,6 +840,18 @@ a.mcard-name:hover { color: var(--accent-hi); }
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .28);
 }
 .biome-pseg.is-unknown i { background: var(--band-hi); }
+.biome-pseg.is-nadir-seg {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #889FF5 45%, transparent);
+}
+.biome-pseg.is-nadir-seg.is-nadir-active {
+  box-shadow: 0 0 0 2px rgba(136, 159, 245, .55), 0 0 12px rgba(136, 159, 245, .35);
+}
+.biome-pbar.is-in-nadir {
+  filter: drop-shadow(0 0 6px rgba(136, 159, 245, .18));
+}
+.svs-biome.is-nadir-label { color: #9eb3ff; font-weight: 700; }
+.svs-time.is-nadir-live { color: #9eb3ff; }
+.progress-seg-tag.is-nadir-tag i { box-shadow: 0 0 6px rgba(136, 159, 245, .6); }
 
 /* 展开下部：左赛段用时对比 + 右胶囊比赛信息 */
 .mcard-lower-grid {
@@ -846,8 +873,8 @@ a.mcard-name:hover { color: var(--accent-hi); }
   gap: 2px;
 }
 .split-mode-btn {
-  min-height: 22px;
-  padding: 1px 9px;
+  min-height: 30px;
+  padding: 3px 11px;
   border: 0;
   border-radius: 999px;
   background: transparent;
@@ -1035,7 +1062,7 @@ a.mcard-name:hover { color: var(--accent-hi); }
 
 /* 层级 3：种子 / 房间 / 分享链接（轻量等宽胶囊） */
 .cap-t3 { padding: 4px 10px; font-size: 11.5px; font-weight: 700; color: var(--text-secondary); }
-button.info-cap { cursor: pointer; transition: border-color 150ms ease-out, color 150ms ease-out, background-color 150ms ease-out; }
+button.info-cap { min-height: 32px; cursor: pointer; transition: border-color 150ms ease-out, color 150ms ease-out, background-color 150ms ease-out; }
 button.info-cap:hover { border-color: var(--band-hi); color: var(--ink); background: var(--inset-hi); }
 button.info-cap.is-copied { border-color: var(--live); color: var(--live); background: var(--pill-won-bg); }
 .cap-action .icon { width: 12px; height: 12px; }
@@ -1504,6 +1531,12 @@ button.info-cap.is-copied { border-color: var(--live); color: var(--live); backg
   color: var(--tag-format-ink);
   font-size: 11.5px;
 }
+.climb-chip.is-mode {
+  border-color: var(--tag-format-border);
+  background: var(--tag-format-bg);
+  color: var(--tag-format-ink);
+  font-size: 11.5px;
+}
 .climb-chip.is-reset:hover {
   border-color: var(--band-hi);
 }
@@ -1611,23 +1644,23 @@ button.info-cap.is-copied { border-color: var(--live); color: var(--live); backg
   .podium-1 .podium-name, .podium-name { margin: 0; padding: 0; font-size: 18px; }
   .podium-tier { position: static; grid-column: 2; grid-row: 2; }
   .podium-elo, .podium-1 .podium-elo { grid-column: 3; grid-row: 1 / span 2; margin: 0; padding: 0; font-size: 36px; }
-  .podium-meta, .podium-meta-row { grid-column: 2; margin: 0; font-size: 11px; }
-  .podium-modes { display: none; }
+  .podium-meta, .podium-meta-row { grid-column: 2 / -1; margin: 0; font-size: 11px; }
+  .podium-modes { display: block; grid-column: 2 / -1; margin-top: 4px; padding-top: 6px; border-top: 1px dashed var(--rule); font-size: 10.5px; }
   .rank-labels { display: none; }
   .rank-row {
-    min-height: 88px;
+    min-height: 96px;
     padding: 13px 14px;
     grid-template-columns: 30px minmax(0, 1fr) auto;
-    grid-template-rows: auto auto;
-    gap: 2px 10px;
+    grid-template-rows: auto auto auto;
+    gap: 3px 10px;
   }
-  .rank-number { grid-row: 1 / span 2; font-size: 14px; }
+  .rank-number { grid-row: 1 / span 3; font-size: 14px; }
   .rank-player { grid-column: 2; grid-row: 1; }
   .rank-player small { display: none; }
   .rank-elo { grid-column: 3; grid-row: 1; font-size: 26px; }
   .rank-record { grid-column: 2; grid-row: 2; text-align: left; font-size: 11px; }
-  .rank-streak { grid-column: 2; grid-row: 2; justify-self: end; font-size: 11px; }
-  .rank-peak { grid-column: 3; grid-row: 2; color: var(--text-tertiary); font-size: 11px; white-space: nowrap; }
+  .rank-streak { grid-column: 3; grid-row: 2; justify-self: end; font-size: 11px; }
+  .rank-peak { grid-column: 2 / -1; grid-row: 3; justify-self: end; color: var(--text-tertiary); font-size: 11px; white-space: nowrap; }
   .mcard-list { padding: 12px 10px 14px; gap: 9px; }
   .mcard-main {
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
@@ -1658,6 +1691,7 @@ button.info-cap.is-copied { border-color: var(--live); color: var(--live); backg
   .mcard-drawer-inner { padding: 12px; gap: 12px; }
   .mcard-progress-row { grid-template-columns: 64px minmax(0, 1fr) 36px; gap: 8px; }
   .mcard-progress-name { font-size: 12px; }
+  .svs-players { grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr); padding-inline: 5px; }
   .svs-row {
     grid-template-columns: minmax(34px, 1fr) minmax(38px, auto) 10px minmax(48px, auto) 10px minmax(38px, auto) minmax(34px, 1fr);
     gap: 0 3px;
@@ -1673,13 +1707,15 @@ button.info-cap.is-copied { border-color: var(--live); color: var(--live); backg
   .climb-curve-stage { height: 224px; }
   .climb-curve-section.is-compact .climb-curve-stage { height: 214px; }
   .climb-curve-hint { font-size: 10px; }
-  .climb-chip { min-height: 27px; padding: 3px 10px; font-size: 11.5px; }
+  .climb-chip { min-height: 30px; padding: 3px 10px; font-size: 11.5px; }
   .search-panel .search-body { padding: 19px 18px 20px; }
   .search-form { flex-direction: column; }
   .search-form .button { width: 100%; }
   .search-result { padding-inline: 14px; }
-  .pager { gap: 8px; }
+  .pager { flex-wrap: wrap; gap: 8px; }
   .pager .button { padding-inline: 14px; }
+  .button-compact { min-height: 40px; padding: 7px 14px; }
+  .pill { min-height: 38px; }
   .skeleton-grid { grid-template-columns: 1fr; }
   .skeleton-grid .skeleton:nth-child(n+2) { display: none; }
 }
