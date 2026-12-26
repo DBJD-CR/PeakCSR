@@ -26,6 +26,10 @@ const REQUIRED_TABLES = [
   "match_integrity",
   "presence",
   "presence_snapshots",
+  "player_bans",
+  "player_behavior",
+  "behavior_events",
+  "player_messages",
 ];
 
 const MIGRATIONS_TABLE_DDL =
@@ -35,15 +39,19 @@ const MIGRATIONS_TABLE_DDL =
 const BASE_TABLE_DDL = [
   MIGRATIONS_TABLE_DDL,
   "CREATE TABLE IF NOT EXISTS players (steam_id TEXT PRIMARY KEY, player_name TEXT NOT NULL, nickname TEXT NOT NULL DEFAULT '', nickname_updated_at INTEGER NOT NULL DEFAULT 0, elo INTEGER NOT NULL DEFAULT 1000, peak_elo INTEGER NOT NULL DEFAULT 1000, wins INTEGER NOT NULL DEFAULT 0, losses INTEGER NOT NULL DEFAULT 0, draws INTEGER NOT NULL DEFAULT 0, streak INTEGER NOT NULL DEFAULT 0, best_streak INTEGER NOT NULL DEFAULT 0, wins_all_peak INTEGER NOT NULL DEFAULT 0, losses_all_peak INTEGER NOT NULL DEFAULT 0, wins_hardcore INTEGER NOT NULL DEFAULT 0, losses_hardcore INTEGER NOT NULL DEFAULT 0, wins_sprint INTEGER NOT NULL DEFAULT 0, losses_sprint INTEGER NOT NULL DEFAULT 0, games_all_peak INTEGER NOT NULL DEFAULT 0, games_hardcore INTEGER NOT NULL DEFAULT 0, games_sprint INTEGER NOT NULL DEFAULT 0, favorite_map INTEGER NOT NULL DEFAULT -1, disliked_map INTEGER NOT NULL DEFAULT -1, favorite_ascent INTEGER NOT NULL DEFAULT -999, favorite_format INTEGER NOT NULL DEFAULT -1, country TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS match_reports (invite_code TEXT NOT NULL, reporter_steam_id TEXT NOT NULL, opponent_steam_id TEXT NOT NULL, reporter_name TEXT NOT NULL, opponent_name TEXT NOT NULL, winner_steam_id TEXT NOT NULL, seed INTEGER NOT NULL, level_index INTEGER NOT NULL, ascent INTEGER NOT NULL, format INTEGER NOT NULL, playstyle INTEGER NOT NULL DEFAULT 0, route INTEGER NOT NULL DEFAULT 0, seed_type INTEGER NOT NULL DEFAULT -1, biome_code TEXT NOT NULL DEFAULT '', end_reason TEXT NOT NULL DEFAULT '', segment_weights TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL, signature TEXT NOT NULL, reporter_progress REAL NOT NULL DEFAULT 0, opponent_progress REAL NOT NULL DEFAULT 0, reporter_entered_nadir INTEGER NOT NULL DEFAULT 0, opponent_entered_nadir INTEGER NOT NULL DEFAULT 0, reporter_splits TEXT NOT NULL DEFAULT '', opponent_splits TEXT NOT NULL DEFAULT '', reporter_curve TEXT NOT NULL DEFAULT '', opponent_curve TEXT NOT NULL DEFAULT '', reporter_events TEXT NOT NULL DEFAULT '', opponent_events TEXT NOT NULL DEFAULT '', reporter_aff_stats TEXT NOT NULL DEFAULT '', opponent_aff_stats TEXT NOT NULL DEFAULT '', is_void INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (invite_code, reporter_steam_id, seed))",
-  "CREATE TABLE IF NOT EXISTS settled_matches (match_key TEXT PRIMARY KEY, invite_code TEXT NOT NULL, seed INTEGER NOT NULL, winner_steam_id TEXT NOT NULL, loser_steam_id TEXT NOT NULL, winner_delta INTEGER NOT NULL, loser_delta INTEGER NOT NULL, win_elo_before INTEGER NOT NULL DEFAULT 0, win_elo_after INTEGER NOT NULL DEFAULT 0, lose_elo_before INTEGER NOT NULL DEFAULT 0, lose_elo_after INTEGER NOT NULL DEFAULT 0, win_streak_before INTEGER, lose_streak_before INTEGER, win_best_streak_before INTEGER, level_index INTEGER NOT NULL DEFAULT 0, ascent INTEGER NOT NULL DEFAULT 0, format INTEGER NOT NULL DEFAULT 0, playstyle INTEGER NOT NULL DEFAULT 0, route INTEGER NOT NULL DEFAULT 0, seed_type INTEGER NOT NULL DEFAULT -1, biome_code TEXT NOT NULL DEFAULT '', end_reason TEXT NOT NULL DEFAULT '', segment_weights TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL DEFAULT 0, winner_progress REAL NOT NULL DEFAULT 0, loser_progress REAL NOT NULL DEFAULT 0, winner_entered_nadir INTEGER NOT NULL DEFAULT 0, loser_entered_nadir INTEGER NOT NULL DEFAULT 0, verify_method TEXT NOT NULL, is_void INTEGER NOT NULL DEFAULT 0, settled_at INTEGER NOT NULL, is_private_room INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TABLE IF NOT EXISTS match_reports (invite_code TEXT NOT NULL, reporter_steam_id TEXT NOT NULL, opponent_steam_id TEXT NOT NULL, reporter_name TEXT NOT NULL, opponent_name TEXT NOT NULL, winner_steam_id TEXT NOT NULL, seed INTEGER NOT NULL, level_index INTEGER NOT NULL, ascent INTEGER NOT NULL, format INTEGER NOT NULL, playstyle INTEGER NOT NULL DEFAULT 0, route INTEGER NOT NULL DEFAULT 0, seed_type INTEGER NOT NULL DEFAULT -1, biome_code TEXT NOT NULL DEFAULT '', end_reason TEXT NOT NULL DEFAULT '', segment_weights TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL, match_start_at INTEGER NOT NULL DEFAULT 0, match_elapsed_ms INTEGER NOT NULL DEFAULT 0, signature TEXT NOT NULL, reporter_progress REAL NOT NULL DEFAULT 0, opponent_progress REAL NOT NULL DEFAULT 0, reporter_entered_nadir INTEGER NOT NULL DEFAULT 0, opponent_entered_nadir INTEGER NOT NULL DEFAULT 0, reporter_splits TEXT NOT NULL DEFAULT '', opponent_splits TEXT NOT NULL DEFAULT '', reporter_curve TEXT NOT NULL DEFAULT '', opponent_curve TEXT NOT NULL DEFAULT '', reporter_events TEXT NOT NULL DEFAULT '', opponent_events TEXT NOT NULL DEFAULT '', reporter_aff_stats TEXT NOT NULL DEFAULT '', opponent_aff_stats TEXT NOT NULL DEFAULT '', is_void INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (invite_code, reporter_steam_id, seed))",
+  "CREATE TABLE IF NOT EXISTS settled_matches (match_key TEXT PRIMARY KEY, invite_code TEXT NOT NULL, seed INTEGER NOT NULL, winner_steam_id TEXT NOT NULL, loser_steam_id TEXT NOT NULL, winner_delta INTEGER NOT NULL, loser_delta INTEGER NOT NULL, win_elo_before INTEGER NOT NULL DEFAULT 0, win_elo_after INTEGER NOT NULL DEFAULT 0, lose_elo_before INTEGER NOT NULL DEFAULT 0, lose_elo_after INTEGER NOT NULL DEFAULT 0, win_streak_before INTEGER, lose_streak_before INTEGER, win_best_streak_before INTEGER, level_index INTEGER NOT NULL DEFAULT 0, ascent INTEGER NOT NULL DEFAULT 0, format INTEGER NOT NULL DEFAULT 0, playstyle INTEGER NOT NULL DEFAULT 0, route INTEGER NOT NULL DEFAULT 0, seed_type INTEGER NOT NULL DEFAULT -1, biome_code TEXT NOT NULL DEFAULT '', end_reason TEXT NOT NULL DEFAULT '', segment_weights TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL DEFAULT 0, winner_progress REAL NOT NULL DEFAULT 0, loser_progress REAL NOT NULL DEFAULT 0, winner_entered_nadir INTEGER NOT NULL DEFAULT 0, loser_entered_nadir INTEGER NOT NULL DEFAULT 0, verify_method TEXT NOT NULL, is_void INTEGER NOT NULL DEFAULT 0, settled_at INTEGER NOT NULL, match_start_at INTEGER NOT NULL DEFAULT 0, is_private_room INTEGER NOT NULL DEFAULT 0)",
   "CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, payload TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS player_pbs (steam_id TEXT NOT NULL, category INTEGER NOT NULL, sub_key INTEGER NOT NULL, playstyle INTEGER NOT NULL DEFAULT 0, time_ms INTEGER NOT NULL, level_index INTEGER NOT NULL DEFAULT 0, seed INTEGER NOT NULL DEFAULT 0, ascent INTEGER NOT NULL DEFAULT 0, format INTEGER NOT NULL DEFAULT 0, achieved_at INTEGER NOT NULL, finishes INTEGER NOT NULL DEFAULT 0, total_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (steam_id, category, sub_key, playstyle))",
   "CREATE TABLE IF NOT EXISTS match_splits (match_key TEXT PRIMARY KEY, winner_splits TEXT NOT NULL DEFAULT '[]', loser_splits TEXT NOT NULL DEFAULT '[]', version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL DEFAULT 0)",
   "CREATE TABLE IF NOT EXISTS match_curves (match_key TEXT PRIMARY KEY, winner_curve TEXT NOT NULL DEFAULT '', loser_curve TEXT NOT NULL DEFAULT '', winner_events TEXT NOT NULL DEFAULT '', loser_events TEXT NOT NULL DEFAULT '', winner_aff_stats TEXT NOT NULL DEFAULT '', loser_aff_stats TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0)",
-  "CREATE TABLE IF NOT EXISTS match_integrity (match_key TEXT NOT NULL, submitter_steam_id TEXT NOT NULL, value_version INTEGER NOT NULL DEFAULT 1, game_elapsed_ms INTEGER NOT NULL DEFAULT 0, real_elapsed_ms INTEGER NOT NULL DEFAULT 0, clock_ratio REAL NOT NULL DEFAULT 1.0, sample_count INTEGER NOT NULL DEFAULT 0, flagged_ticks INTEGER NOT NULL DEFAULT 0, total_ticks INTEGER NOT NULL DEFAULT 0, teleport_ticks INTEGER NOT NULL DEFAULT 0, flight_ticks INTEGER NOT NULL DEFAULT 0, kinematic_ticks INTEGER NOT NULL DEFAULT 0, speed_impossible_ticks INTEGER NOT NULL DEFAULT 0, stamina_no_drain_ticks INTEGER NOT NULL DEFAULT 0, stamina_over_max_ticks INTEGER NOT NULL DEFAULT 0, time_scale_ticks INTEGER NOT NULL DEFAULT 0, clock_mismatch_ticks INTEGER NOT NULL DEFAULT 0, force_win_events INTEGER NOT NULL DEFAULT 0, warp_events INTEGER NOT NULL DEFAULT 0, console_events INTEGER NOT NULL DEFAULT 0, census_hash TEXT NOT NULL DEFAULT '', census_count INTEGER NOT NULL DEFAULT 0, missing_anchors INTEGER NOT NULL DEFAULT 0, exploit_kinds TEXT NOT NULL DEFAULT '', suspicious INTEGER NOT NULL DEFAULT 0, blocking INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (match_key, submitter_steam_id))",
+  "CREATE TABLE IF NOT EXISTS match_integrity (match_key TEXT NOT NULL, submitter_steam_id TEXT NOT NULL, value_version INTEGER NOT NULL DEFAULT 1, game_elapsed_ms INTEGER NOT NULL DEFAULT 0, real_elapsed_ms INTEGER NOT NULL DEFAULT 0, clock_ratio REAL NOT NULL DEFAULT 1.0, sample_count INTEGER NOT NULL DEFAULT 0, flagged_ticks INTEGER NOT NULL DEFAULT 0, total_ticks INTEGER NOT NULL DEFAULT 0, teleport_ticks INTEGER NOT NULL DEFAULT 0, flight_ticks INTEGER NOT NULL DEFAULT 0, kinematic_ticks INTEGER NOT NULL DEFAULT 0, speed_impossible_ticks INTEGER NOT NULL DEFAULT 0, stamina_no_drain_ticks INTEGER NOT NULL DEFAULT 0, stamina_over_max_ticks INTEGER NOT NULL DEFAULT 0, time_scale_ticks INTEGER NOT NULL DEFAULT 0, clock_mismatch_ticks INTEGER NOT NULL DEFAULT 0, force_win_events INTEGER NOT NULL DEFAULT 0, warp_events INTEGER NOT NULL DEFAULT 0, console_events INTEGER NOT NULL DEFAULT 0, console_samples TEXT NOT NULL DEFAULT '', census_hash TEXT NOT NULL DEFAULT '', census_count INTEGER NOT NULL DEFAULT 0, missing_anchors INTEGER NOT NULL DEFAULT 0, exploit_kinds TEXT NOT NULL DEFAULT '', suspicious INTEGER NOT NULL DEFAULT 0, blocking INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (match_key, submitter_steam_id))",
   "CREATE TABLE IF NOT EXISTS presence (steam_id TEXT PRIMARY KEY, format INTEGER NOT NULL DEFAULT -1, ascent INTEGER NOT NULL DEFAULT -99, playstyle INTEGER NOT NULL DEFAULT 0, phase TEXT NOT NULL DEFAULT 'queued', room_code TEXT NOT NULL DEFAULT '', client_ver TEXT NOT NULL DEFAULT '', first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS presence_snapshots (bucket_at INTEGER PRIMARY KEY, online INTEGER NOT NULL DEFAULT 0, waiting INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '{}')",
+  "CREATE TABLE IF NOT EXISTS player_bans (steam_id TEXT PRIMARY KEY, banned INTEGER NOT NULL DEFAULT 0, until_at INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS player_behavior (steam_id TEXT PRIMARY KEY, marked INTEGER NOT NULL DEFAULT 0, cooldown_stage INTEGER NOT NULL DEFAULT 0, cooldown_until INTEGER NOT NULL DEFAULT 0, strikes_in_cycle INTEGER NOT NULL DEFAULT 0, warnings INTEGER NOT NULL DEFAULT 0, last_event_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS behavior_events (id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_steam_id TEXT NOT NULL, subject_steam_id TEXT NOT NULL, kind TEXT NOT NULL, match_key TEXT NOT NULL DEFAULT '', gap REAL NOT NULL DEFAULT 0, opponent_progress REAL NOT NULL DEFAULT 0, trailing INTEGER NOT NULL DEFAULT 0, malicious INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS player_messages (id TEXT PRIMARY KEY, steam_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, type TEXT NOT NULL DEFAULT 'SYSTEM', markdown INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT 'admin')",
 ];
 
 // 全量索引 (所有迁移完成后统一保证存在; idx_pbs_board 依赖 player_pbs.playstyle 列)
@@ -55,6 +63,7 @@ const ALL_INDEX_DDL = [
   "CREATE INDEX IF NOT EXISTS idx_settled_invite ON settled_matches(invite_code)",
   "CREATE INDEX IF NOT EXISTS idx_settled_verify ON settled_matches(verify_method, settled_at DESC)",
   "CREATE INDEX IF NOT EXISTS idx_settled_at ON settled_matches(settled_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_settled_seed ON settled_matches(seed)",
   "CREATE INDEX IF NOT EXISTS idx_reports_key ON match_reports(invite_code, seed, created_at)",
   "CREATE INDEX IF NOT EXISTS idx_reports_reporter ON match_reports(reporter_steam_id, created_at DESC)",
   "CREATE INDEX IF NOT EXISTS idx_reports_opponent ON match_reports(opponent_steam_id, created_at DESC)",
@@ -66,6 +75,10 @@ const ALL_INDEX_DDL = [
   "CREATE INDEX IF NOT EXISTS idx_presence_last_seen ON presence(last_seen DESC)",
   "CREATE INDEX IF NOT EXISTS idx_presence_phase ON presence(phase, last_seen)",
   "CREATE INDEX IF NOT EXISTS idx_presence_snapshots_at ON presence_snapshots(bucket_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_behavior_subject ON behavior_events(subject_steam_id, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_behavior_trailing ON behavior_events(trailing, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_behavior_malicious ON behavior_events(malicious, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_messages_steam ON player_messages(steam_id, created_at DESC)",
 ];
 
 // 历史增量迁移列表 (未来新增列/改表直接按递增版本号往后追加)
@@ -383,6 +396,68 @@ const MIGRATIONS = [
       for (let i = 0; i < stmts.length; i += 100) {
         await db.batch(stmts.slice(i, i + 100));
       }
+    },
+  },
+  {
+    version: 11,
+    name: "player_messages",
+    async up(db) {
+      await db
+        .prepare(
+          "CREATE TABLE IF NOT EXISTS player_messages (id TEXT PRIMARY KEY, steam_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, type TEXT NOT NULL DEFAULT 'SYSTEM', markdown INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT 'admin')",
+        )
+        .run();
+      await db
+        .prepare("CREATE INDEX IF NOT EXISTS idx_messages_steam ON player_messages(steam_id, created_at DESC)")
+        .run();
+    },
+  },
+  {
+    version: 12,
+    name: "match_start_at_columns",
+    async up(db) {
+      await ensureColumns(db, "match_reports", [
+        { name: "match_start_at", def: "match_start_at INTEGER NOT NULL DEFAULT 0" },
+        { name: "match_elapsed_ms", def: "match_elapsed_ms INTEGER NOT NULL DEFAULT 0" },
+      ]);
+      await ensureColumns(db, "settled_matches", [
+        { name: "match_start_at", def: "match_start_at INTEGER NOT NULL DEFAULT 0" },
+      ]);
+    },
+  },
+  {
+    version: 13,
+    name: "normalize_summit_winner_progress",
+    async up(db) {
+      // 已确认完赛 (duration_ms > 0) 的非作废对局, 胜方进度统一归一为 1.0
+      // 清理旧版因败方观测上报 (0.99x) 或赛中峰值落库造成的 99% 脏数据
+      await db
+        .prepare(
+          `UPDATE settled_matches
+              SET winner_progress = 1.0
+            WHERE is_void = 0
+              AND COALESCE(duration_ms, 0) > 0
+              AND winner_progress <> 1.0`,
+        )
+        .run();
+    },
+  },
+  {
+    version: 14,
+    name: "integrity_console_samples",
+    async up(db) {
+      await ensureColumns(db, "match_integrity", [
+        { name: "console_samples", def: "console_samples TEXT NOT NULL DEFAULT ''" },
+      ]);
+    },
+  },
+  {
+    version: 15,
+    name: "settled_seed_index",
+    async up(db) {
+      await db
+        .prepare("CREATE INDEX IF NOT EXISTS idx_settled_seed ON settled_matches(seed)")
+        .run();
     },
   },
 ];
