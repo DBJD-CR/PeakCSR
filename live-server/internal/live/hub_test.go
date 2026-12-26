@@ -388,7 +388,7 @@ func TestLiveClimbCurveEndpointAndDecimation(t *testing.T) {
 		t.Fatalf("expected 400 for invalid id, got %d", badResp.StatusCode)
 	}
 
-	// 验证超上限抽稀能保留首尾且不越界
+	// 验证 appendCurvePoint 渐进抽稀不会超过内存上限
 	slot := &playerSlot{steamID: "test"}
 	for i := 1; i <= MaxCurvePoints+50; i++ {
 		appendCurvePoint(slot, int64(i)*2000, (i*1000)/(MaxCurvePoints+50))
@@ -396,11 +396,16 @@ func TestLiveClimbCurveEndpointAndDecimation(t *testing.T) {
 	if len(slot.curve) > MaxCurvePoints {
 		t.Fatalf("curve exceeded max points: %d", len(slot.curve))
 	}
-	out := downsampleCurve(slot.curve, MaxCurveOutPoints)
+	// 直接构造超过输出上限的输入, 验证 downsampleCurve 等距抽稀到 MaxCurveOutPoints 且首尾必保留
+	raw := make([]curvePoint, MaxCurvePoints+50)
+	for i := range raw {
+		raw[i] = curvePoint{t: int64(i+1) * 2000, p: (i * 1000) / (MaxCurvePoints + 50)}
+	}
+	out := downsampleCurve(raw, MaxCurveOutPoints)
 	if len(out) != MaxCurveOutPoints {
 		t.Fatalf("expected %d downsampled points, got %d", MaxCurveOutPoints, len(out))
 	}
-	if out[0][0] != slot.curve[0].t || out[len(out)-1][0] != slot.curve[len(slot.curve)-1].t {
+	if out[0][0] != raw[0].t || out[len(out)-1][0] != raw[len(raw)-1].t {
 		t.Fatalf("downsample did not preserve endpoints")
 	}
 }

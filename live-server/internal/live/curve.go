@@ -12,14 +12,13 @@ import (
 const (
 	// 单人内存采样上限; 超出后整体抽稀并把采样间隔翻倍, 内存有界且全程覆盖
 	MaxCurvePoints = 1800
-	// 对外输出的曲线点数上限 (网页端轮询, 控制单次响应体积)
-	MaxCurveOutPoints = 360
+	// 对外输出的曲线点数上限 (覆盖前 30 分钟 1.5s 间隔点: 30min 约 1200 点)
+	MaxCurveOutPoints = 1200
 
 	// 单人内存事件上限 (死亡/石化/倒地)
 	MaxCurveEvents = 32
 
 	curveBaseGapMs   int64 = 1500
-	curveMinJumpPerm       = 10
 	curveMaxElapsed  int64 = 12 * 60 * 60 * 1000
 	downEventGapMs   int64 = 10_000
 	petEventGapMs    int64 = 15_000
@@ -153,8 +152,8 @@ func appendCurvePoint(slot *playerSlot, t int64, p int) {
 		if t <= last.t {
 			return
 		}
-		// 间隔太短且进度几乎没变就不记, 进度大幅跳变时放宽
-		if t-last.t < gap && abs(p-last.p) < curveMinJumpPerm {
+		// 间隔不足直接丢弃: 采样到期即记录, 保证曲线时间间隔均匀
+		if t-last.t < gap {
 			return
 		}
 	}
@@ -164,7 +163,7 @@ func appendCurvePoint(slot *playerSlot, t int64, p int) {
 	}
 }
 
-// decimateCurve 丢弃奇数下标的点 (保留首尾), 并把后续采样间隔翻倍。
+// decimateCurve 丢弃奇数下标的点 (保留首尾), 并把后续采样间隔翻倍 (近密远疏渐进抽稀)。
 func decimateCurve(slot *playerSlot) {
 	src := slot.curve
 	out := make([]curvePoint, 0, len(src)/2+2)
@@ -259,11 +258,4 @@ func (h *Hub) CurveSnapshot(matchID string) (CurveView, bool) {
 		StartedAt: m.startedAt,
 		Players:   players,
 	}, true
-}
-
-func abs(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
 }
