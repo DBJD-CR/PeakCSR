@@ -31,6 +31,10 @@ namespace PeakCSR
         public int[] SegmentWeights;
         public bool SelfEnteredNadir;
         public bool OppEnteredNadir;
+        // 本局权威开赛时间 Unix 毫秒 (T_start): 纳入签名, 云端据此锁定防刷分窗口右端
+        public long MatchStartAtUnixMs;
+        // 本局从开赛到结算的墙钟毫秒: 与 T_start 配对供云端交叉校验 T_start 未被回拉
+        public long MatchElapsedMs;
         public List<CloudSplitDto> MySplits;
         // 赛中观测到的对手分段 (可选): 仅作云端兜底, 绝不覆盖对手本人实报
         public List<CloudSplitDto> OppSplits;
@@ -42,6 +46,22 @@ namespace PeakCSR
         public AffStatsDto MyAffStats;
         public AffStatsDto OppAffStats;
         public MatchIntegritySummary Integrity;
+    }
+
+    // 行为事件上报命令对象
+    public sealed class BehaviorEventRequest
+    {
+        public string ReporterSteamId = "";
+        public string SteamId = "";
+        public string Kind = "";
+        public string MatchKey = "";
+        public float Gap;
+        public float OpponentProgress;
+        public bool Marked;
+        public int CooldownStage;
+        public int StrikesInCycle;
+        public int Warnings;
+        public long CooldownUntilMs;
     }
 
     // 档案推送命令对象: 取代 PushProfile 的多重载链
