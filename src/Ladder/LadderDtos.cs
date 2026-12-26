@@ -49,6 +49,13 @@ namespace PeakCSR
         }
     }
 
+    // BPT 最优组合中的一段赛段 PB
+    public sealed class PbBoardRouteItem
+    {
+        public int Biome;
+        public long Ms;
+    }
+
     // 全服速通榜条目 (/api/pbs/board)
     public sealed class PbBoardEntry
     {
@@ -63,6 +70,7 @@ namespace PeakCSR
         public int Finishes;
         public long TotalMs;
         public long AchievedAtMs;
+        public readonly List<PbBoardRouteItem> Segments = new List<PbBoardRouteItem>();
 
         public string DisplayName
         {
@@ -101,6 +109,43 @@ namespace PeakCSR
         public readonly List<PbBoardEntry> Overview = new List<PbBoardEntry>();
     }
 
+    // 档案账号状态 (由云端 /api/profile 的 account_status 提供)
+    public sealed class CloudAccountStatus
+    {
+        public string Status = "good";
+        public string Reason = "";
+        public bool Banned;
+        public bool Permanent;
+        public long BanUntilAtMs;
+        public long CooldownUntilMs;
+        public bool CooldownActive;
+        public long RemainingMs;
+        public int CooldownStage;
+        public bool Marked;
+        public int Warnings;
+        public int StrikesInCycle;
+        public int HardHits;
+        public int BlockingHits;
+        public int SuspiciousRows;
+        public int ForceWinEvents;
+        public long LastExploitAtMs;
+        public string LastExploitKinds = "";
+        public long LastRecordAtMs;
+        public string LastReasons = "";
+        public readonly List<KeyValuePair<string, int>> KindCounts = new List<KeyValuePair<string, int>>();
+    }
+
+    // 定向系统邮件
+    public sealed class CloudInboxMessage
+    {
+        public string Id = "";
+        public string Title = "";
+        public string Body = "";
+        public string Type = "SYSTEM";
+        public bool Markdown;
+        public long CreatedAtMs;
+    }
+
     // 云端个人档案 (原 CloudProfile)
     public sealed class CloudProfile
     {
@@ -130,6 +175,7 @@ namespace PeakCSR
         public string Country = PcsrCountries.Unset;
         public int GlobalRank;
         public bool Loaded;
+        public CloudAccountStatus AccountStatus;
 
         public string DisplayName
         {
@@ -202,6 +248,10 @@ namespace PeakCSR
         public long CumMs;
         public bool Estimated;
         public bool Reached;
+        // 非真实篝火打卡 (进度点兜底/天底入口过渡/完赛段): 曲线不画营火
+        public bool NoCampfire;
+        // 天底段记录的进入天底入口时刻 (仅 NADIR 段携带), 供网页直接算天底单段净用时
+        public long NadirEntryMs;
     }
 
     public sealed class CsrHistoryEntry
@@ -213,12 +263,19 @@ namespace PeakCSR
         public int SeedType = -1;
         public bool Won;
         public bool IsVoid;
+        // 云端完赛原因 (summit / loser_died / loser_forfeit / loser_left / void) 与作废原因码
+        public string EndReason = "";
+        public string VoidReason = "";
+        public string VerifyMethod = "";
+        public bool MyEnteredNadir;
+        public bool OppEnteredNadir;
         public string OpponentSteamId = "";
         // 云端 history 现在 LEFT JOIN players 带回对手昵称, 老库没留行时为空
         public string OpponentName = "";
         public int Delta;
         public int EloBefore;
         public int EloAfter;
+        public int OpponentEloAfter;
         public int LevelIndex;
         public string BiomeLabel = "";
         public int Ascent;
@@ -235,6 +292,7 @@ namespace PeakCSR
     public sealed class PresenceSnapshot
     {
         public int Online;
+        public int Lobby;
         public int Waiting;
         public int Active;
         public int Spectating;
