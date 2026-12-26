@@ -1,10 +1,13 @@
-import { esc, flag, icon } from "../../core/dom.js";
+import { createElementFromHtml, esc, flag, icon, reconcileKeyedList, setSlotHtml } from "../../core/dom.js";
 import { clockMs, integer, percent } from "../../core/format.js";
-import { biomeByKey, formatInfo, resolveProgressSegments, tierInfo } from "../../core/game.js";
+import {
+  biomeByKey, formatInfo, isNadirEligibleMatch, resolveProgressSegments,
+  seedTypeHex, seedTypeItemKey, seedTypeStartName, tierInfo
+} from "../../core/game.js";
 import { estimatePlayerStakes, formatStakeDelta } from "../../core/rating.js";
 import { renderSegmentedBar } from "../match/detail.js";
-import { gradePill } from "../../core/grade.js";
-import { getItemAtlasState, renderItemSlotHtml } from "../../core/items.js";
+import { gradePill, mountGradeStars } from "../../core/grade.js";
+import { getItemAtlasState, mountItemSprites, renderItemSlotHtml, renderItemSpriteHtml } from "../../core/items.js";
 import { buildLiveClimbModel, mountClimbCurve, renderClimbCurveShell } from "../../core/climb-curve.js";
 import {
   AFFLICTION_DEFS,
@@ -264,25 +267,26 @@ function renderStaminaBar(player) {
   }
   const labelRight = chipItems.join("");
 
-  const showBonusBar = extra > 0 || petValue > 0;
-  const bonusAria = petValue > 0
-    ? `额外体力 ${extra}% · 石化 ${petValue}%`
-    : `额外体力 ${extra}%`;
-  const bonusBarHtml = showBonusBar
-    ? `<div class="live-stamina-bonus-track" aria-label="${esc(bonusAria)}">${bonusWidth > 0 ? `<span class="live-stamina-bonus" style="width:${bonusWidth}%"></span>` : ""}${petValue > 0 && petDef ? `<span class="live-stamina-petrify" style="width:${petValue}%;--seg-fill:${petDef.color};--seg-shadow:${petDef.shadow}"></span>` : ""}</div>`
-    : "";
-
   return `<div class="live-stamina" data-tip="体力与状态" data-tip-sub="${esc(tipParts.join(" · "))}">
     <div class="live-stamina-head">
-      <span class="live-stamina-label">体力 <strong class="mono">${main}%</strong>${extra > 0 ? `<em class="live-stamina-extra mono">+${extra}%</em>` : ""}</span>
+      <span class="live-stamina-label">体力 <strong class="mono">${main}%</strong><em class="live-stamina-extra mono"${extra > 0 ? "" : " hidden"}>+${extra}%</em></span>
       <span class="live-stamina-chips">${labelRight}</span>
     </div>
     <div class="live-stamina-track" role="meter" aria-label="${esc(player.name)} 体力 ${main}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${main}">
       <span class="live-stamina-main" style="width:${mainWidth}%"></span>
       ${affSegs.length ? `<span class="live-stamina-affs">${affHtml}</span>` : ""}
     </div>
-    ${bonusBarHtml}
+    ${renderBonusTrackHtml(L)}
   </div>`;
+}
+
+// 额外体力/石化副条常驻 DOM (不用时 visibility:hidden 占位), 避免出现/消失时卡片高度突变
+function renderBonusTrackHtml(layout) {
+  const { extra, petValue, petDef, bonusWidth } = layout;
+  const show = extra > 0 || petValue > 0;
+  const bonusAria = petValue > 0 ? `额外体力 ${extra}% · 石化 ${petValue}%` : `额外体力 ${extra}%`;
+  const inner = `${bonusWidth > 0 ? `<span class="live-stamina-bonus" style="width:${bonusWidth}%"></span>` : ""}${petValue > 0 && petDef ? `<span class="live-stamina-petrify" style="width:${petValue}%;--seg-fill:${petDef.color};--seg-shadow:${petDef.shadow}"></span>` : ""}`;
+  return `<div class="live-stamina-bonus-track${show ? "" : " is-inactive"}" aria-label="${esc(bonusAria)}"${show ? "" : ' aria-hidden="true"'}>${inner}</div>`;
 }
 
 // 单包内的平滑插值时长 (60FPS rAF 缓动), 与推送包间隔解耦
@@ -384,12 +388,12 @@ function queueStaminaUpdate(slot, player) {
   }, STAMINA_BUFFER_MS);
 }
 
-// 仅当体力条结构 (异常段集合/额外体力/石化出现与否) 变化时才重建 DOM, 否则原地增量刷新
-// 保持 .live-stamina-track 节点稳定, 这样透明度/背景闪烁动画不会被 innerHTML 重建打断
+// 仅当主条异常段结构变化时才重建体力 DOM; 额外体力/石化出现与否由常驻副条承载, 不再触发整块重建
 function staminaStructSig(layout) {
   const { affSegs, affWidths, extra, petValue } = layout;
-  const affSig = affSegs.map((seg, idx) => `${seg.key}:${(affWidths[idx]?.width || 0) >= 11 ? 1 : 0}`).join(",");
-  return `${affSig}|${extra > 0 ? 1 : 0}|${petValue > 0 ? 1 : 0}`;
+  // chip 集合 (额外体力/石化是否存在) 也属于结构签名: 一旦出现/消失必须触发重建, 否则增量只改旧 chip 数字会漏渲染石化数值
+  const chipSig = `${extra > 0 ? "ex1" : "ex0"}|${petValue > 0 ? "pet1" : "pet0"}`;
+  return chipSig + "|" + affSegs.map((seg, idx) => `${seg.key}:${(affWidths[idx]?.width || 0) >= 11 ? 1 : 0}`).join(",");
 }
 
 function patchStaminaSlot(slot, player, layout) {
@@ -401,7 +405,10 @@ function patchStaminaSlot(slot, player, layout) {
   const labelStrong = root.querySelector(".live-stamina-label strong");
   if (labelStrong) labelStrong.textContent = `${main}%`;
   const extraEm = root.querySelector(".live-stamina-extra");
-  if (extraEm) extraEm.textContent = `+${extra}%`;
+  if (extraEm) {
+    extraEm.textContent = `+${extra}%`;
+    extraEm.hidden = extra <= 0;
+  }
 
   root.querySelectorAll(".live-aff-chip").forEach((chip) => {
     const b = chip.querySelector("b");
@@ -428,6 +435,20 @@ function patchStaminaSlot(slot, player, layout) {
   if (track) {
     track.setAttribute("aria-label", `${player.name} 体力 ${main}%`);
     track.setAttribute("aria-valuenow", String(main));
+  }
+
+  const bonusTrack = root.querySelector(".live-stamina-bonus-track");
+  if (bonusTrack) {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = renderBonusTrackHtml(layout);
+    const nextBonus = tmp.firstElementChild;
+    if (nextBonus) {
+      bonusTrack.className = nextBonus.className;
+      bonusTrack.setAttribute("aria-label", nextBonus.getAttribute("aria-label") || "");
+      if (nextBonus.getAttribute("aria-hidden")) bonusTrack.setAttribute("aria-hidden", "true");
+      else bonusTrack.removeAttribute("aria-hidden");
+      setSlotHtml(bonusTrack, nextBonus.innerHTML);
+    }
   }
   return true;
 }
@@ -508,6 +529,14 @@ function flashTrackOnce(track, duration = STAMINA_FLASH_MS) {
   } catch {}
 }
 
+// 主道具栏固定 3 格、背包固定 4 格: 空槽位也始终画出占位, 不随上报数组长度增减
+const HAND_SLOT_COUNT = 3;
+const BAG_SLOT_COUNT = 4;
+
+function hasSlotItem(slot) {
+  return Boolean(slot && typeof slot === "object" && (slot.k || slot.id !== undefined));
+}
+
 function renderInventory(player) {
   const inv = player?.inv;
   if (!inv) {
@@ -518,37 +547,38 @@ function renderInventory(player) {
   }
 
   const sel = Number.isInteger(inv.sel) ? inv.sel : -1;
-  const hasHeld = Boolean(inv.held && typeof inv.held === "object" && (inv.held.k || inv.held.id !== undefined));
+  const hasHeld = hasSlotItem(inv.held);
   const rawSlots = Array.isArray(inv.slots) ? inv.slots : [];
-  const slotCount = Math.max(3, Math.min(4, rawSlots.length));
   const handSlots = [];
-  for (let i = 0; i < slotCount; i += 1) {
-    handSlots.push(renderItemSlotHtml(rawSlots[i] || null, { selected: !hasHeld && sel === i }));
+  for (let i = 0; i < HAND_SLOT_COUNT; i += 1) {
+    const slot = rawSlots[i] || null;
+    // 只有该槽位确实有道具时才高亮, 避免道具被消耗后空槽位残留选中态方块
+    const selected = !hasHeld && sel === i && hasSlotItem(slot);
+    handSlots.push(renderItemSlotHtml(slot, { selected }));
   }
 
-  const heldHtml = `<div class="live-held${hasHeld ? " has-item" : ""}" data-tip="${hasHeld ? "槽位外额外手持" : "槽位外额外手持 (空)"}"><span class="live-bag-tag">手持</span>${renderItemSlotHtml(hasHeld ? inv.held : null, { selected: hasHeld })}</div>`;
+  const heldHtml = `<div class="live-held${hasHeld ? " has-item" : ""}" data-tip="${hasHeld ? "槽位外额外手持" : "槽位外额外手持 (空)"}"><span class="live-bag-tag">手持</span><span class="live-slot-mount">${renderItemSlotHtml(hasHeld ? inv.held : null, { selected: hasHeld })}</span></div>`;
 
   let bagHtml = "";
   if (inv.hasBag) {
     const rawBag = Array.isArray(inv.bag) ? inv.bag : [];
     const bagItems = [];
-    const bagCount = Math.max(4, Math.min(6, rawBag.length));
-    for (let i = 0; i < bagCount; i += 1) {
+    for (let i = 0; i < BAG_SLOT_COUNT; i += 1) {
       bagItems.push(renderItemSlotHtml(rawBag[i] || null));
     }
-    bagHtml = `<div class="live-bag" data-tip="背包槽位"><span class="live-bag-tag">背包</span><div class="live-bag-slots">${bagItems.join("")}</div></div>`;
+    bagHtml = `<div class="live-bag" data-tip="背包槽位"><span class="live-bag-tag">背包</span><div class="live-bag-slots">${bagItems.map((b) => `<span class="live-slot-mount">${b}</span>`).join("")}</div></div>`;
   }
 
-  return `<div class="live-inv">
+  return `<div class="live-inv" data-has-bag="${inv.hasBag ? 1 : 0}">
     <div class="live-inv-main">
       ${heldHtml}
-      <div class="live-hand-slots" aria-label="${esc(player.name)} 物品栏">${handSlots.join("")}</div>
+      <div class="live-hand-slots" aria-label="${esc(player.name)} 物品栏">${handSlots.map((h) => `<span class="live-slot-mount">${h}</span>`).join("")}</div>
     </div>
     ${bagHtml}
   </div>`;
 }
 
-// 仅依据双方已打卡分段与当前已到达群系构造多段群系进度条 (未到达段保持未知占位，不剧透后续路线)
+// 依据双方已打卡分段/当前群系 + 客户端上传的直线轴边界构造分段进度条; 天底局自动带天底段
 function resolveLiveSegments(match) {
   const players = Array.isArray(match?.players) ? match.players : [];
   const collectReached = (player) => {
@@ -556,23 +586,66 @@ function resolveLiveSegments(match) {
     for (const sp of Array.isArray(player?.splits) ? player.splits : []) {
       if (sp?.k) out.push({ key: sp.k });
     }
-    if (player?.biome) out.push({ key: player.biome });
+    if (player?.biome && player.biome !== "NADIR") out.push({ key: player.biome });
     return out;
   };
-  return resolveProgressSegments(
-    { format: match?.format },
-    {
-      mySplits: collectReached(players[0]),
-      oppSplits: collectReached(players[1])
-    },
-    { observedOnly: true }
-  );
+  const meta = { format: match?.format, ascent: match?.ascent, route: match?.route, segmentWeights: match?.segmentWeights || null };
+  const anyNadir = players.some((p) => Boolean(p?.nadir)) || Number(match?.ascent) >= 8;
+  // 进行中严守盲打只标已到达群系; 结算后解除限制, 让 G->W / V->K 成对补齐与分组名回填生效
+  const observedOnly = match?.state !== "finished";
+  const detail = {
+    mySplits: collectReached(players[0]),
+    oppSplits: collectReached(players[1])
+  };
+  let segments = resolveProgressSegments(meta, detail, { observedOnly, includeNadir: anyNadir });
+
+  // 兼容旧版客户端: 火山/熔炉与雾沼/城塞共用同一个 BiomeType,
+  // 旧客户端按 biome 匹配会把已进入城塞/熔炉的玩家错报成 GLOOM/CALDERA。
+  // 若第 4 槽位分支已确定 (G 或 V), 且某玩家进度已进入第 5 槽位区间, 则第 5 段必为对应成对群系 (W 或 K), 不涉及剧透。
+  if (observedOnly && Number(meta.format) !== 2 && segments.length >= 5 && !segments[4].known) {
+    const branch = segments[3]?.sig;
+    const pairedSig = branch === "G" ? "W" : branch === "V" ? "K" : "";
+    const fifthStart = Number(segments[4].start) || 0;
+    const reachedFifth = players.some((p) => {
+      if (p?.nadir) return false;
+      const b = biomeByKey(p?.biome);
+      const pProg = Number(p?.progress) || 0;
+      return (b && b.sig !== branch) || pProg > fifthStart + 0.005;
+    });
+    if (pairedSig && reachedFifth) {
+      const info = biomeByKey(pairedSig === "W" ? "THE CITADEL" : "THE KILN");
+      detail.mySplits = [...detail.mySplits, { key: info.en }];
+      segments = resolveProgressSegments(meta, detail, { observedOnly: true, includeNadir: anyNadir });
+    }
+  }
+  return segments;
+}
+
+// 校正当前所在群系胶囊: 若玩家进度已深入后段, 而 biome 仍是前一槽位旧值 (旧客户端城塞/熔炉共用 BiomeType 误报), 按已确认槽位段名纠正
+function resolveDisplayBiome(player, segments, match) {
+  const biome = biomeByKey(player?.biome);
+  if (player?.nadir || Number(match?.format) === 2 || !Array.isArray(segments) || segments.length < 5) return biome;
+  const progress = Number(player?.progress) || 0;
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i];
+    if (!seg || !seg.known || seg.isNadir) continue;
+    if (progress >= (Number(seg.start) || 0) + 0.005 && progress <= (Number(seg.end) || 1) + 0.02) {
+      const segBiome = biomeByKey(seg.sig);
+      if (segBiome && segBiome.sig !== "P" && biome && segBiome.sig !== biome.sig) {
+        const segIdx = seg.index;
+        const oldIdx = biome.sig === "G" || biome.sig === "V" ? 3 : -1;
+        if (segIdx > oldIdx) return segBiome;
+      }
+      return biome;
+    }
+  }
+  return biome;
 }
 
 function renderPlayerPanel(match, player, sideIndex, stakeDelta, segments) {
   const isWinner = match.state === "finished" && match.winnerId && match.winnerId === player.steamId;
   const tier = tierInfo(player.tier);
-  const biome = biomeByKey(player.biome);
+  const biome = resolveDisplayBiome(player, segments, match);
   const progress = Math.min(1, Math.max(0, Number(player.progress) || 0));
   const statusPills = buildPlayerStatusPills(match, player, isWinner);
 
@@ -584,39 +657,37 @@ function renderPlayerPanel(match, player, sideIndex, stakeDelta, segments) {
     ? `<span class="live-streak mono" data-tip="当前连胜">${integer(player.streak)}连胜</span>`
     : "";
 
-  const stakeHtml = stakeDelta && match.state !== "finished"
-    ? `<span class="live-stake mono" data-tip="若胜 / 若负预计 ELO 变化"><span class="live-stake-win">胜 <b>${esc(formatStakeDelta(stakeDelta.win))}</b></span><span class="live-stake-lose">负 <b>${esc(formatStakeDelta(stakeDelta.lose))}</b></span></span>`
-    : "";
+  const stakeHtml = renderStakeInner(stakeDelta, match);
 
   const segSig = segments.map((s) => `${s.sig || "?"}:${s.ratio.toFixed(3)}`).join("|");
 
   return `<div class="live-player ${sideIndex === 0 ? "is-left" : "is-right"}${isWinner ? " is-winner" : ""}${Number(player.deaths) > 0 ? " is-fallen" : ""}" data-live-side="${sideIndex}">
     <div class="live-player-head">
       <div class="live-player-id">
-        ${flag(player.country)}
+        <span class="live-flag-slot">${flag(player.country)}</span>
         <a class="live-player-name" href="#/player/${encodeURIComponent(player.steamId)}">${esc(player.name || "匿名攀登者")}</a>
-        ${streakHtml}
+        <span class="live-streak-slot">${streakHtml}</span>
       </div>
       <div class="live-player-elo mono">
         <span class="live-tier-dot" style="background:${tier.hex}" data-tip="${esc(tier.name)}"></span>
-        <span class="live-elo-val">${integer(player.elo, 1000)}</span>
-        ${stakeHtml}
+        <span class="live-elo-val" data-elo="${integer(player.elo, 1000)}">${integer(player.elo, 1000)}</span>
+        <span class="live-stake-slot">${stakeHtml}</span>
       </div>
     </div>
     <div class="live-progress-row">
       ${biomeBadge}
-      <div class="live-pbar-slot" data-seg-sig="${esc(segSig)}">${renderSegmentedBar(segments, progress, player.name || "匿名攀登者")}</div>
+      <div class="live-pbar-slot" data-seg-sig="${esc(segSig)}">${renderSegmentedBar(segments, progress, player.name || "匿名攀登者", { nadirActive: Boolean(player.nadir) })}</div>
       <span class="live-progress-pct mono">${percent(progress)}</span>
     </div>
-    <div class="live-pstates"${statusPills.length ? "" : " hidden"}>${statusPills.join("")}</div>
-    <div class="live-stamina-slot">${renderStaminaBar(player)}</div>
+    <div class="live-pstates" data-sig="${esc(statusPills.join(""))}"${statusPills.length ? "" : " hidden"}>${statusPills.join("")}</div>
+    <div class="live-stamina-slot" data-sig="${esc(player.stamina ? JSON.stringify(player.stamina) : "null")}">${renderStaminaBar(player)}</div>
     <div class="live-inv-slot">${renderInventory(player)}</div>
   </div>`;
 }
 
-function alignLiveSplits(leftSplits, rightSplits) {
-  const left = Array.isArray(leftSplits) ? leftSplits : [];
-  const right = Array.isArray(rightSplits) ? rightSplits : [];
+function alignLiveSplits(leftSplits, rightSplits, segments = null, ensureNadir = false) {
+  const left = (Array.isArray(leftSplits) ? leftSplits : []).filter((s) => String(s?.k || "").toUpperCase() !== "NADIR");
+  const right = (Array.isArray(rightSplits) ? rightSplits : []).filter((s) => String(s?.k || "").toUpperCase() !== "NADIR");
   const rightByKey = new Map();
   for (const s of right) {
     const k = String(s?.k || "").toUpperCase();
@@ -624,58 +695,172 @@ function alignLiveSplits(leftSplits, rightSplits) {
   }
   const seen = new Set();
   const rows = [];
+  const order = Array.isArray(segments) ? segments.map((s) => s.key || "").filter(Boolean) : [];
+  const pushKey = (k, l, r) => {
+    if (!k || seen.has(k)) return;
+    seen.add(k);
+    rows.push({ key: k, left: l || null, right: r || null });
+  };
+  // 先按段模型顺序排已知 key, 其余按已记录出现顺序排
+  for (const k of order) {
+    const l = left.find((x) => String(x?.k || "").toUpperCase() === k) || null;
+    const r = rightByKey.get(k) || null;
+    if (l || r) pushKey(k, l, r);
+  }
   for (const l of left) {
     const k = String(l?.k || "").toUpperCase();
-    if (!k) continue;
-    seen.add(k);
-    rows.push({ key: k, left: l, right: rightByKey.get(k) || null });
+    if (k) pushKey(k, l, rightByKey.get(k));
   }
   for (const r of right) {
     const k = String(r?.k || "").toUpperCase();
-    if (!k || seen.has(k)) continue;
-    seen.add(k);
-    rows.push({ key: k, left: null, right: r });
+    if (k) pushKey(k, null, r);
+  }
+
+  const leftNadir = (Array.isArray(leftSplits) ? leftSplits : []).find((s) => String(s?.k || "").toUpperCase() === "NADIR") || null;
+  const rightNadir = (Array.isArray(rightSplits) ? rightSplits : []).find((s) => String(s?.k || "").toUpperCase() === "NADIR") || null;
+  if (leftNadir || rightNadir || ensureNadir) {
+    rows.push({ key: "NADIR", left: leftNadir, right: rightNadir });
   }
   return rows;
 }
 
-function renderLiveSplitsDrawer(match, pA, pB) {
-  const rows = alignLiveSplits(pA?.splits, pB?.splits);
+// 从累计打卡时间推导每段单段净用时 (天底段按 nadirEntryMs 起点计算)
+function buildLiveSegMap(splits, nadirEntryMs = 0) {
+  const map = new Map();
+  let prev = 0;
+  for (const sp of Array.isArray(splits) ? splits : []) {
+    const k = String(sp?.k || "").toUpperCase();
+    const cum = Number(sp?.ms) || 0;
+    if (!k || cum <= 0) continue;
+    if (!map.has(k)) {
+      const base = k === "NADIR" && Number(sp.ne || nadirEntryMs) > 0 ? Number(sp.ne || nadirEntryMs) : prev;
+      map.set(k, { cum, seg: Math.max(0, cum - base) });
+      prev = cum;
+    }
+  }
+  return map;
+}
+
+function nadirSideState(player, match, clockNow) {
+  const ne = Number(player?.nadirEntryMs) || 0;
+  const peakMs = Number(player?.peakMs) || 0;
+  if (peakMs > 0 && (player?.nadir || peakMs > 0)) {
+    // 已完赛: 若已知进入天底时刻则给天底单段用时, 累计仍给总用时
+    return { inNadir: Boolean(player?.nadir), entryMs: ne, singleMs: ne > 0 && ne < peakMs ? peakMs - ne : 0, cumMs: peakMs, done: true };
+  }
+  if (player?.nadir || ne > 0) {
+    const startedAt = Number(match?.startedAt) || 0;
+    const elapsed = startedAt > 0 && clockNow > startedAt ? clockNow - startedAt : 0;
+    const entry = ne > 0 ? ne : 0;
+    return { inNadir: true, entryMs: entry, singleMs: elapsed > entry ? elapsed - entry : 0, cumMs: elapsed, done: false, startedAt };
+  }
+  return { inNadir: false, entryMs: 0, singleMs: 0, cumMs: 0, done: false };
+}
+
+function renderLiveSplitsDrawer(match, pA, pB, mode = "cum", segments = null, serverNow = Date.now()) {
+  const ensureNadir = isNadirEligibleMatch(match) || Boolean(pA?.nadir || pB?.nadir);
+  const rows = alignLiveSplits(pA?.splits, pB?.splits, segments, ensureNadir);
   if (!rows.length) {
     return `<div class="live-splits-empty">双方暂未点亮首个篝火，打卡后将实时显示分段领先差。</div>`;
   }
 
+  const clockNow = Number(match?.serverNowOverride) || serverNow || Date.now();
+  const lNadir = nadirSideState(pA, match, clockNow);
+  const rNadir = nadirSideState(pB, match, clockNow);
+  const showSeg = mode === "seg";
+  const lSegMap = buildLiveSegMap(pA?.splits, lNadir.entryMs);
+  const rSegMap = buildLiveSegMap(pB?.splits, rNadir.entryMs);
+
   const rowsHtml = rows.map((row) => {
     const biome = biomeByKey(row.key);
     const label = biome ? biome.name : row.key;
-    const lMs = Number(row.left?.ms) || 0;
-    const rMs = Number(row.right?.ms) || 0;
-    const hasBoth = lMs > 0 && rMs > 0;
-    // 只要有一方有记录就可以高亮领先 (另一方未到达自然更慢, 保持 — 占位)
-    const leftLead = lMs > 0 && (!hasBoth || lMs < rMs - 50);
-    const rightLead = rMs > 0 && (!hasBoth || rMs < lMs - 50);
+    const isNadir = row.key === "NADIR";
+    const lCum = isNadir ? lNadir.cumMs : (Number(row.left?.ms) || 0);
+    const rCum = isNadir ? rNadir.cumMs : (Number(row.right?.ms) || 0);
+    const lSegVal = isNadir ? lNadir.singleMs : (lSegMap.get(row.key)?.seg || 0);
+    const rSegVal = isNadir ? rNadir.singleMs : (rSegMap.get(row.key)?.seg || 0);
+    const lMs = showSeg ? lSegVal : lCum;
+    const rMs = showSeg ? rSegVal : rCum;
+    const lVisible = isNadir ? lNadir.inNadir || lMs > 0 : lMs > 0;
+    const rVisible = isNadir ? rNadir.inNadir || rMs > 0 : rMs > 0;
+    const hasBoth = lVisible && rVisible && lMs > 0 && rMs > 0;
+    const leftLead = lVisible && lMs > 0 && (!hasBoth || lMs < rMs - 50);
+    const rightLead = rVisible && rMs > 0 && (!hasBoth || rMs < lMs - 50);
     const leftLag = hasBoth && rightLead ? compactLag(lMs - rMs) : "";
     const rightLag = hasBoth && leftLead ? compactLag(rMs - lMs) : "";
 
+    const renderTime = (ms, visible, isLiveNadir, leftSide, lead, est) => {
+      const cls = `svs-time is-${leftSide ? "left" : "right"} mono${lead ? " is-lead" : ""}${!visible ? " is-empty" : ""}${isLiveNadir ? " is-nadir-live" : ""}`;
+      if (!visible) return `<span class="${cls}">—</span>`;
+      // 进行中的天底行: 绑定 data-live-clock 为绝对进入时刻时间戳, 交给页面 1s 秒表持续刷新
+      if (isLiveNadir && Number(match?.startedAt) > 0) {
+        const sideNadir = leftSide ? lNadir : rNadir;
+        if (!sideNadir.done && sideNadir.entryMs > 0) {
+          const absStart = Number(match.startedAt) + sideNadir.entryMs;
+          const shown = showSeg ? Math.max(0, clockNow - absStart) : Math.max(ms, clockNow - absStart);
+          return `<span class="${cls}" data-live-clock="${absStart}" data-cum-elapsed="1" data-tip="${showSeg ? "天底段进行中用时" : "天底累计实时时刻"}">${esc(compactSplitTime(shown))}</span>`;
+        }
+      }
+      return `<span class="${cls}">${ms > 0 ? `${esc(compactSplitTime(ms))}${est ? '<sup class="svs-est">~</sup>' : ""}` : "—"}</span>`;
+    };
+
     return `<div class="svs-row">
       <span class="svs-lag is-left mono">${esc(leftLag)}</span>
-      <span class="svs-time is-left mono${leftLead ? " is-lead" : ""}${lMs <= 0 ? " is-empty" : ""}">${lMs > 0 ? `${esc(compactSplitTime(lMs))}${row.left?.est ? '<sup class="svs-est">~</sup>' : ""}` : "—"}</span>
+      ${renderTime(lMs, lVisible, isNadir && !lNadir.done, true, leftLead, row.left?.est)}
       <span class="svs-dot-slot">${leftLead ? '<i class="svs-dot is-left" aria-hidden="true"></i>' : ""}</span>
-      <span class="svs-biome">${esc(label)}</span>
+      <span class="svs-biome${isNadir ? " is-nadir-label" : ""}">${esc(label)}</span>
       <span class="svs-dot-slot">${rightLead ? '<i class="svs-dot is-right" aria-hidden="true"></i>' : ""}</span>
-      <span class="svs-time is-right mono${rightLead ? " is-lead" : ""}${rMs <= 0 ? " is-empty" : ""}">${rMs > 0 ? `${esc(compactSplitTime(rMs))}${row.right?.est ? '<sup class="svs-est">~</sup>' : ""}` : "—"}</span>
+      ${renderTime(rMs, rVisible, isNadir && !rNadir.done, false, rightLead, row.right?.est)}
       <span class="svs-lag is-right mono">${esc(rightLag)}</span>
     </div>`;
   }).join("");
 
-  return `<div class="svs-board live-svs-board" role="table" aria-label="实时篝火分段对比">
-    <div class="svs-players">
-      <span class="svs-player is-left"><i class="svs-dot is-left" aria-hidden="true"></i><span>${esc(pA?.name || "选手 A")}</span></span>
-      <span class="svs-player-sep" aria-hidden="true"></span>
-      <span class="svs-player is-right"><span>${esc(pB?.name || "选手 B")}</span><i class="svs-dot is-right" aria-hidden="true"></i></span>
+  return `<div class="live-splits-wrap">
+    <div class="live-splits-head">
+      <span class="mcard-section-title">${ensureNadir ? "实时赛段用时对比" : "实时篝火分段对比"}</span>
+      <div class="split-mode-switch" role="group" aria-label="计时口径">
+        <button type="button" class="split-mode-btn${!showSeg ? " selected" : ""}" aria-pressed="${!showSeg}" data-live-split-mode="cum">累计</button>
+        <button type="button" class="split-mode-btn${showSeg ? " selected" : ""}" aria-pressed="${showSeg}" data-live-split-mode="seg">单段</button>
+      </div>
     </div>
-    <div class="svs-body">${rowsHtml}</div>
+    <div class="svs-board live-svs-board" role="group" aria-label="实时篝火分段对比">
+      <div class="svs-players">
+        <span class="svs-player is-left"><i class="svs-dot is-left" aria-hidden="true"></i><span>${esc(pA?.name || "选手 A")}</span></span>
+        <span class="svs-player-sep" aria-hidden="true"></span>
+        <span class="svs-player is-right"><span>${esc(pB?.name || "选手 B")}</span><i class="svs-dot is-right" aria-hidden="true"></i></span>
+      </div>
+      <div class="svs-body">${rowsHtml}</div>
+    </div>
   </div>`;
+}
+
+// 单段 / 累计切换: 用卡片缓存的对局与选手重绘分段区
+export function setLiveSplitMode(card, mode) {
+  if (!card) return;
+  const next = mode === "seg" ? "seg" : "cum";
+  const slot = card.querySelector(".live-splits-slot");
+  if (slot && (slot.dataset.splitMode || "cum") === next) return;
+  if (slot) {
+    slot.dataset.splitMode = next;
+    slot.dataset.sig = "";
+  }
+  const match = card._liveMatch;
+  const players = card._livePlayers;
+  if (slot && match && Array.isArray(players) && players.length) {
+    const pA = players[0] || {};
+    const pB = players[1] || {};
+    const segments = resolveLiveSegments(match);
+    slot.innerHTML = renderLiveSplitsDrawer(match, pA, pB, next, segments);
+    slot.dataset.sig = liveSplitSig(next, pA, pB);
+  }
+}
+
+function liveSplitSig(mode, pA, pB) {
+  return JSON.stringify([
+    mode, pA?.splits || [], pB?.splits || [],
+    pA?.nadirEntryMs || 0, pB?.nadirEntryMs || 0, Boolean(pA?.nadir), Boolean(pB?.nadir),
+    pA?.peakMs || 0, pB?.peakMs || 0
+  ]);
 }
 
 function resolveLivePlayerAffStats(player, affBySteamId) {
@@ -703,13 +888,53 @@ function renderLiveAffDrawer(pA, pB, affBySteamId) {
   });
 }
 
+function renderStakeInner(stakeDelta, match) {
+  if (!stakeDelta || match.state === "finished") return "";
+  if (Number(stakeDelta.antiBoost) <= 0.01) {
+    return `<span class="live-stake mono is-void" data-tip="本局触发防刷分限制（近期与同一对手交手过密或分差过大等），双方预计均不结算 ELO"><span class="live-stake-lose">本局防刷分 · 不计 ELO</span></span>`;
+  }
+  return `<span class="live-stake mono" data-tip="若胜 / 若负预计 ELO 变化"><span class="live-stake-win">胜 <b>${esc(formatStakeDelta(stakeDelta.win))}</b></span><span class="live-stake-lose">负 <b>${esc(formatStakeDelta(stakeDelta.lose))}</b></span></span>`;
+}
+
+function renderLiveTagsInner(match, isFeatured) {
+  const fmt = formatInfo(match.format);
+  const isPure = Number(match.playstyle) === 1;
+  const gemType = Number(match.seedType);
+  const hasGem = match.seedType !== undefined && match.seedType !== null && Number.isFinite(gemType) && gemType >= 0;
+  return `${stateBadge(match)}
+    <span class="tag tag-format">${esc(fmt.name)}</span>
+    ${hasGem ? `<span class="tag live-gem-tag" style="--gem-c:${seedTypeHex(gemType)}" data-tip="本局开局宝石">${renderItemSpriteHtml(seedTypeItemKey(gemType), { size: 14, className: "gem-icon" })}${esc(seedTypeStartName(gemType))}</span>` : ""}
+    ${gradePill(match.ascent, { compact: true })}
+    ${isPure ? '<span class="tag tag-pure">纯体术</span>' : ""}
+    ${match.rated === false ? '<span class="tag tag-warn">不计分</span>' : ""}
+    ${isFeatured ? '<span class="live-featured-tag">焦点对决</span>' : ""}`;
+}
+
+function liveTagsSig(match, isFeatured) {
+  return JSON.stringify([
+    match.state, match.format, match.seedType ?? null, match.ascent ?? null,
+    Number(match.playstyle) === 1, match.rated === false, Boolean(isFeatured), getItemAtlasState()
+  ]);
+}
+
+function renderClockInitial(match, pA, pB, serverNow) {
+  if (match.state === "finished") {
+    const finishMs = Math.max(Number(pA.peakMs) || 0, Number(pB.peakMs) || 0)
+      || (match.endedAt && match.startedAt ? Math.max(0, match.endedAt - match.startedAt) : 0);
+    return `<span class="live-clock mono is-done">${finishMs > 0 ? esc(formatLiveClock(finishMs)) : "已结束"}</span>`;
+  }
+  if (Number(match.startedAt) > 0) {
+    const elapsed = Math.max(0, serverNow - Number(match.startedAt));
+    return `<span class="live-clock mono" data-live-clock="${Number(match.startedAt)}">${esc(formatLiveClock(elapsed))}</span>`;
+  }
+  return `<span class="live-clock mono is-idle">准备中</span>`;
+}
+
 export function renderLiveMatchCard(match, { serverNow = Date.now(), expanded = false, affBySteamId = null } = {}) {
   const players = Array.isArray(match.players) ? match.players : [];
   const pA = players[0] || { steamId: "", name: "等待对手", elo: 1000, progress: 0 };
   const pB = players[1] || { steamId: "", name: "等待对手", elo: 1000, progress: 0 };
 
-  const fmt = formatInfo(match.format);
-  const isPure = Number(match.playstyle) === 1;
   const maxElo = Math.max(integer(pA.elo, 1000), integer(pB.elo, 1000));
   const isFeatured = maxElo >= 1500 && match.state !== "finished";
   const stakes = estimateEloStakes(match, pA, pB);
@@ -718,29 +943,13 @@ export function renderLiveMatchCard(match, { serverNow = Date.now(), expanded = 
     Array.isArray(pA.splits) ? pA.splits.length : 0,
     Array.isArray(pB.splits) ? pB.splits.length : 0
   );
-
-  let clockHtml = `<span class="live-clock mono is-idle">准备中</span>`;
-  if (match.state === "finished") {
-    const finishMs = Math.max(Number(pA.peakMs) || 0, Number(pB.peakMs) || 0)
-      || (match.endedAt && match.startedAt ? Math.max(0, match.endedAt - match.startedAt) : 0);
-    clockHtml = `<span class="live-clock mono is-done">${finishMs > 0 ? esc(formatLiveClock(finishMs)) : "已结束"}</span>`;
-  } else if (Number(match.startedAt) > 0) {
-    const elapsed = Math.max(0, serverNow - Number(match.startedAt));
-    clockHtml = `<span class="live-clock mono" data-live-clock="${Number(match.startedAt)}">${esc(formatLiveClock(elapsed))}</span>`;
-  }
+  const clockHtml = renderClockInitial(match, pA, pB, serverNow);
 
   return `<article class="live-card${isFeatured ? " is-featured" : ""}${match.state === "finished" ? " is-finished" : ""}${expanded ? " is-open" : ""}" data-live-id="${esc(match.id)}">
     <header class="live-card-head">
-      <div class="live-card-tags">
-        ${stateBadge(match)}
-        <span class="tag tag-format">${esc(fmt.name)}</span>
-        ${gradePill(match.ascent, { compact: true })}
-        ${isPure ? '<span class="tag tag-pure">纯体术</span>' : ""}
-        ${match.rated === false ? '<span class="tag tag-warn">不计分</span>' : ""}
-        ${isFeatured ? '<span class="live-featured-tag">焦点对决</span>' : ""}
-      </div>
+      <div class="live-card-tags" data-sig="${esc(liveTagsSig(match, isFeatured))}">${renderLiveTagsInner(match, isFeatured)}</div>
       <div class="live-card-meta">
-        ${integer(match.spectators) > 0 ? `<span class="live-spec-pill mono" data-tip="游戏内观战人数">${icon("eye")} ${integer(match.spectators)}</span>` : ""}
+        ${integer(match.spectators) > 0 ? `<span class="live-spec-pill mono" data-count="${integer(match.spectators)}" data-tip="游戏内观战人数">${icon("eye")} ${integer(match.spectators)}</span>` : ""}
         ${clockHtml}
       </div>
     </header>
@@ -754,12 +963,12 @@ export function renderLiveMatchCard(match, { serverNow = Date.now(), expanded = 
         <span>${splitCount > 0 ? `攀登曲线 · ${splitCount} 段篝火` : "攀登曲线与分段"}</span>
         <span class="live-toggle-chevron" aria-hidden="true">${icon("chevron")}</span>
       </button>
-      ${match.state === "finished" ? `<a class="text-link live-to-matches" href="#/matches">去战报页看完整结算 ${icon("arrow")}</a>` : ""}
+      <span class="live-to-matches-slot">${match.state === "finished" ? `<a class="text-link live-to-matches" href="#/matches">去战报页看完整结算 ${icon("arrow")}</a>` : ""}</span>
     </footer>
     <div class="live-splits-drawer"${expanded ? "" : " hidden"}>
       <div class="live-curve-slot">${renderClimbCurveShell({ live: match.state !== "finished", compact: true, heightToggle: true })}</div>
       <div class="live-aff-slot">${renderLiveAffDrawer(pA, pB, affBySteamId)}</div>
-      <div class="live-splits-slot">${renderLiveSplitsDrawer(match, pA, pB)}</div>
+      <div class="live-splits-slot" data-split-mode="cum" data-sig="${esc(liveSplitSig("cum", pA, pB))}">${renderLiveSplitsDrawer(match, pA, pB, "cum", segments, serverNow)}</div>
     </div>
   </article>`;
 }
@@ -859,6 +1068,45 @@ function renderLiveBodyHtml(all, visible, status, expandedIds, serverNow, affSta
   </div>`;
 }
 
+// 仅在有变化的槽位内写 innerHTML, 保留未变化物品格与悬浮提示
+function patchInventorySlot(invSlot, player) {
+  const inv = player?.inv || null;
+  const curRoot = invSlot.querySelector(".live-inv");
+  const curHasBag = curRoot?.dataset.hasBag === "1";
+  if (!inv || !curRoot || curHasBag !== Boolean(inv.hasBag)) {
+    setSlotHtml(invSlot, renderInventory(player));
+    return;
+  }
+  const mounts = curRoot.querySelectorAll(".live-slot-mount");
+  if (mounts.length < 1 + HAND_SLOT_COUNT + (inv.hasBag ? BAG_SLOT_COUNT : 0)) {
+    setSlotHtml(invSlot, renderInventory(player));
+    return;
+  }
+  const rawSlots = Array.isArray(inv.slots) ? inv.slots : [];
+  const hasHeld = hasSlotItem(inv.held);
+  const sel = Number.isInteger(inv.sel) ? inv.sel : -1;
+  const expected = [
+    renderItemSlotHtml(hasHeld ? inv.held : null, { selected: hasHeld })
+  ];
+  for (let i = 0; i < HAND_SLOT_COUNT; i += 1) {
+    const slot = rawSlots[i] || null;
+    expected.push(renderItemSlotHtml(slot, { selected: !hasHeld && sel === i && hasSlotItem(slot) }));
+  }
+  if (inv.hasBag) {
+    const rawBag = Array.isArray(inv.bag) ? inv.bag : [];
+    for (let i = 0; i < BAG_SLOT_COUNT; i += 1) expected.push(renderItemSlotHtml(rawBag[i] || null));
+  }
+  expected.forEach((html, idx) => setSlotHtml(mounts[idx], html));
+
+  const heldBox = curRoot.querySelector(".live-held");
+  if (heldBox) {
+    heldBox.classList.toggle("has-item", hasHeld);
+    heldBox.setAttribute("data-tip", hasHeld ? "槽位外额外手持" : "槽位外额外手持 (空)");
+  }
+  const handLabel = curRoot.querySelector(".live-hand-slots");
+  if (handLabel) handLabel.setAttribute("aria-label", `${player.name || ""} 物品栏`);
+}
+
 // 就地增量刷新卡片内部动态数据，避免重建卡片 DOM 导致闪烁、中断过渡或重置篝火动画
 function patchPlayerPanel(el, match, player, stakeDelta, segments) {
   if (!el || !player) return;
@@ -866,8 +1114,32 @@ function patchPlayerPanel(el, match, player, stakeDelta, segments) {
   el.classList.toggle("is-winner", Boolean(isWinner));
   el.classList.toggle("is-fallen", Number(player.deaths) > 0);
 
+  const flagSlot = el.querySelector(".live-flag-slot");
+  if (flagSlot) setSlotHtml(flagSlot, flag(player.country));
+
+  const nameEl = el.querySelector(".live-player-name");
+  if (nameEl) {
+    const nextName = player.name || "匿名攀登者";
+    if (nameEl.textContent !== nextName) nameEl.textContent = nextName;
+    const nextHref = `#/player/${encodeURIComponent(player.steamId || "")}`;
+    if (nameEl.getAttribute("href") !== nextHref) nameEl.setAttribute("href", nextHref);
+  }
+
+  const streakSlot = el.querySelector(".live-streak-slot");
+  if (streakSlot) {
+    const streak = integer(player.streak);
+    setSlotHtml(streakSlot, streak >= 3 ? `<span class="live-streak mono" data-tip="当前连胜">${streak}连胜</span>` : "");
+  }
+
+  const tier = tierInfo(player.tier);
+  const tierDot = el.querySelector(".live-tier-dot");
+  if (tierDot) {
+    if (tierDot.style.background !== tier.hex) tierDot.style.background = tier.hex;
+    if (tierDot.getAttribute("data-tip") !== tier.name) tierDot.setAttribute("data-tip", tier.name);
+  }
+
   const progress = Math.min(1, Math.max(0, Number(player.progress) || 0));
-  const biome = biomeByKey(player.biome);
+  const biome = resolveDisplayBiome(player, segments, match);
 
   const pbarSlot = el.querySelector(".live-pbar-slot");
   if (pbarSlot) {
@@ -875,7 +1147,7 @@ function patchPlayerPanel(el, match, player, stakeDelta, segments) {
     const segNodes = pbarSlot.querySelectorAll(".biome-pseg");
     if (pbarSlot.dataset.segSig !== segSig || segNodes.length !== segments.length) {
       pbarSlot.dataset.segSig = segSig;
-      pbarSlot.innerHTML = renderSegmentedBar(segments, progress, player.name || "匿名攀登者");
+      pbarSlot.innerHTML = renderSegmentedBar(segments, progress, player.name || "匿名攀登者", { nadirActive: Boolean(player.nadir) });
     } else {
       const pbar = pbarSlot.querySelector(".biome-pbar");
       if (pbar) pbar.setAttribute("aria-label", `${player.name || "匿名攀登者"} 攀爬进度 ${percent(progress)}`);
@@ -907,9 +1179,10 @@ function patchPlayerPanel(el, match, player, stakeDelta, segments) {
 
   const biomeEl = el.querySelector(".live-biome-pill");
   if (biomeEl) {
+    const nextBiomeKey = biome ? (biome.sig || biome.name || "") : "";
     const nextBiomeText = biome ? biome.name : "攀登中";
-    if (biomeEl.dataset.biomeKey !== (biome ? biome.en : "")) {
-      biomeEl.dataset.biomeKey = biome ? biome.en : "";
+    if (biomeEl.dataset.biomeKey !== nextBiomeKey) {
+      biomeEl.dataset.biomeKey = nextBiomeKey;
       biomeEl.classList.toggle("is-unknown", !biome);
       if (biome) {
         biomeEl.style.setProperty("--b-c", biome.hex);
@@ -943,16 +1216,18 @@ function patchPlayerPanel(el, match, player, stakeDelta, segments) {
     const invSig = `${JSON.stringify(player.inv || null)}|${Boolean(player.authoritative)}|${getItemAtlasState()}`;
     if (invSlot.dataset.sig !== invSig) {
       invSlot.dataset.sig = invSig;
-      invSlot.innerHTML = renderInventory(player);
+      patchInventorySlot(invSlot, player);
     }
   }
 
-  const stakeEl = el.querySelector(".live-stake");
-  if (stakeEl && stakeDelta && match.state !== "finished") {
-    stakeEl.innerHTML = `<span class="live-stake-win">胜 <b>${esc(formatStakeDelta(stakeDelta.win))}</b></span><span class="live-stake-lose">负 <b>${esc(formatStakeDelta(stakeDelta.lose))}</b></span>`;
+  const stakeSig = stakeDelta && match.state !== "finished"
+    ? `${formatStakeDelta(stakeDelta.win)}|${formatStakeDelta(stakeDelta.lose)}|${Number(stakeDelta.antiBoost)}`
+    : "";
+  const stakeSlot = el.querySelector(".live-stake-slot");
+  if (stakeSlot && el.dataset.stakeSig !== stakeSig) {
+    el.dataset.stakeSig = stakeSig;
+    setSlotHtml(stakeSlot, renderStakeInner(stakeDelta, match));
   }
-  el.dataset.stakeWin = stakeDelta ? String(stakeDelta.win) : "";
-  el.dataset.stakeLose = stakeDelta ? String(stakeDelta.lose) : "";
 }
 
 function destroyCardCurve(card) {
@@ -991,21 +1266,23 @@ function patchMatchCard(card, match, serverNow, { expanded = false, curveBySteam
   const isFeatured = maxElo >= 1500 && match.state !== "finished";
   card.classList.toggle("is-featured", isFeatured);
   card.classList.toggle("is-finished", match.state === "finished");
+  card._liveMatch = match;
+  card._livePlayers = [pA, pB];
 
-  const phaseEl = card.querySelector(".live-phase");
-  if (phaseEl && phaseEl.dataset.state !== match.state) {
-    const wrap = document.createElement("div");
-    wrap.innerHTML = stateBadge(match);
-    const nextPhase = wrap.firstElementChild;
-    if (nextPhase) {
-      nextPhase.dataset.state = match.state;
-      phaseEl.replaceWith(nextPhase);
+  const tagsEl = card.querySelector(".live-card-tags");
+  if (tagsEl) {
+    const tSig = liveTagsSig(match, isFeatured);
+    if (tagsEl.dataset.sig !== tSig) {
+      tagsEl.dataset.sig = tSig;
+      setSlotHtml(tagsEl, renderLiveTagsInner(match, isFeatured));
+      mountGradeStars(tagsEl);
+      mountItemSprites(tagsEl);
     }
   }
 
   const metaEl = card.querySelector(".live-card-meta");
   if (metaEl) {
-    const specEl = metaEl.querySelector(".live-spec-pill");
+    let specEl = metaEl.querySelector(".live-spec-pill");
     const specs = integer(match.spectators);
     if (specs > 0) {
       if (specEl) {
@@ -1033,9 +1310,19 @@ function patchMatchCard(card, match, serverNow, { expanded = false, curveBySteam
         clockEl.dataset.liveClock = String(Number(match.startedAt));
         clockEl.classList.remove("is-idle", "is-done");
         clockEl.textContent = formatLiveClock(Math.max(0, serverNow - Number(match.startedAt)));
+      } else {
+        clockEl.removeAttribute("data-live-clock");
+        clockEl.classList.add("is-idle");
+        clockEl.classList.remove("is-done");
+        clockEl.textContent = "准备中";
       }
     }
   }
+
+  setSlotHtml(
+    card.querySelector(".live-to-matches-slot"),
+    match.state === "finished" ? `<a class="text-link live-to-matches" href="#/matches">去战报页看完整结算 ${icon("arrow")}</a>` : ""
+  );
 
   const stakes = estimateEloStakes(match, pA, pB);
   const segments = resolveLiveSegments(match);
@@ -1066,48 +1353,53 @@ function patchMatchCard(card, match, serverNow, { expanded = false, curveBySteam
     toggleLabel.textContent = splitCount > 0 ? `攀登曲线 · ${splitCount} 段篝火` : "攀登曲线与分段";
   }
   const drawer = card.querySelector(".live-splits-drawer");
+  card.classList.toggle("is-open", Boolean(expanded));
   if (drawer) {
-    card.classList.toggle("is-open", Boolean(expanded));
     drawer.hidden = !expanded;
     const toggleBtn = card.querySelector(".live-splits-toggle");
     if (toggleBtn) toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
-
-    const affSlot = drawer.querySelector(".live-aff-slot");
-    if (affSlot) {
-      const sA = resolveLivePlayerAffStats(pA, affBySteamId);
-      const sB = resolveLivePlayerAffStats(pB, affBySteamId);
-      const affSig = JSON.stringify([pA.name || "", sA, pB.name || "", sB]);
-      if (affSlot.dataset.sig !== affSig) {
-        const hadPrev = Boolean(affSlot.dataset.sig);
-        const prevBump = hadPrev ? captureAffCounts(affSlot) : null;
-        affSlot.dataset.sig = affSig;
-        affSlot.innerHTML = renderLiveAffDrawer(pA, pB, affBySteamId);
-        if (prevBump) applyAffCountAnimations(affSlot, prevBump);
+    // 折叠状态的抽屉不可见, 跳过内部统计/分段 DOM 重建, 展开时立即同步最新数据
+    if (expanded) {
+      const affSlot = drawer.querySelector(".live-aff-slot");
+      if (affSlot) {
+        const sA = resolveLivePlayerAffStats(pA, affBySteamId);
+        const sB = resolveLivePlayerAffStats(pB, affBySteamId);
+        const affSig = JSON.stringify([pA.name || "", sA, pB.name || "", sB]);
+        if (affSlot.dataset.sig !== affSig) {
+          const hadPrev = Boolean(affSlot.dataset.sig);
+          const prevBump = hadPrev ? captureAffCounts(affSlot) : null;
+          affSlot.dataset.sig = affSig;
+          setSlotHtml(affSlot, renderLiveAffDrawer(pA, pB, affBySteamId));
+          if (prevBump) applyAffCountAnimations(affSlot, prevBump);
+        }
       }
-    }
-    const splitsSlot = drawer.querySelector(".live-splits-slot");
-    if (splitsSlot) {
-      const splitSig = JSON.stringify([pA.splits || [], pB.splits || []]);
-      if (splitsSlot.dataset.sig !== splitSig) {
-        splitsSlot.dataset.sig = splitSig;
-        splitsSlot.innerHTML = renderLiveSplitsDrawer(match, pA, pB);
+      const splitsSlot = drawer.querySelector(".live-splits-slot");
+      if (splitsSlot) {
+        const mode = splitsSlot.dataset.splitMode === "seg" ? "seg" : "cum";
+        const splitSig = liveSplitSig(mode, pA, pB);
+        if (splitsSlot.dataset.sig !== splitSig) {
+          splitsSlot.dataset.sig = splitSig;
+          setSlotHtml(splitsSlot, renderLiveSplitsDrawer(match, pA, pB, mode, segments, serverNow));
+        }
       }
+      syncCardCurve(card, match, segments, curveBySteamId, eventsBySteamId, serverNow, expanded);
     }
-    syncCardCurve(card, match, segments, curveBySteamId, eventsBySteamId, serverNow, expanded);
   }
 }
 
-// 仅在首次挂载外框；后续全部就地更新，零闪烁
-function buildCardStructSig(match) {
-  const players = Array.isArray(match?.players) ? match.players : [];
-  const pA = players[0] || { elo: 1000 };
-  const pB = players[1] || { elo: 1000 };
-  const maxElo = Math.max(integer(pA.elo, 1000), integer(pB.elo, 1000));
-  const finished = match?.state === "finished" ? 1 : 0;
-  const rated = match?.rated ? 1 : 0;
-  const featured = maxElo >= 1500 && !finished ? 1 : 0;
-  const roster = players.map((p) => `${p.steamId}:${p.name}:${p.elo}:${p.country || ""}:${p.streak || 0}`).join("|");
-  return `${roster}#f${finished}r${rated}h${featured}`;
+// 预置新挂载卡片的体力缓存状态, 避免首次 SSE 推送时因 _targetSt 为空而多重建一次体力条
+function primeCardStaminaState(card, match) {
+  if (!card || !match) return;
+  const players = Array.isArray(match.players) ? match.players : [];
+  card.querySelectorAll("[data-live-side]").forEach((panel) => {
+    const idx = Number(panel.dataset.liveSide);
+    const player = players[idx];
+    const slot = panel.querySelector(".live-stamina-slot");
+    if (!slot || !player?.stamina) return;
+    slot._targetSt = player.stamina;
+    slot.dataset.sig = JSON.stringify(player.stamina);
+    slot._staminaStruct = staminaStructSig(computeStaminaLayout(player.stamina));
+  });
 }
 
 export function patchLiveSection(slot, {
@@ -1131,7 +1423,10 @@ export function patchLiveSection(slot, {
     visibleInit.forEach((match) => {
       const card = slot.querySelector(`.live-card[data-live-id="${CSS.escape(match.id)}"]`);
       if (!card) return;
-      card.dataset.rosterSig = buildCardStructSig(match);
+      card._liveMatch = match;
+      card._livePlayers = Array.isArray(match.players) ? match.players : [];
+      primeCardStaminaState(card, match);
+      mountItemSprites(card);
       if (!expandedIds.has(match.id)) return;
       const segments = resolveLiveSegments(match);
       const curveBySteamId = curves instanceof Map ? curves.get(match.id) : null;
@@ -1208,33 +1503,16 @@ export function patchLiveSection(slot, {
     const affBySteamId = affStats instanceof Map ? affStats.get(match.id) : null;
     let card = existing.get(match.id);
     if (card) {
-      // 当对手名单、终局态(战报链接/焦点标)、计分态(不计分徽章/预测ELO)发生变化时，重建单张卡片一次并保留展开状态
-      const rosterSig = buildCardStructSig(match);
-      if (card.dataset.rosterSig && card.dataset.rosterSig !== rosterSig) {
-        destroyCardCurve(card);
-        const tmp = document.createElement("div");
-        tmp.innerHTML = renderLiveMatchCard(match, { serverNow, expanded: isExpanded, affBySteamId });
-        const fresh = tmp.firstElementChild;
-        if (fresh) {
-          fresh.dataset.rosterSig = rosterSig;
-          card.replaceWith(fresh);
-          card = fresh;
-          if (isExpanded) {
-            syncCardCurve(card, match, resolveLiveSegments(match), curveBySteamId, eventsBySteamId, serverNow, true);
-          }
-          addedNew = true;
-        }
-      } else {
-        card.dataset.rosterSig = rosterSig;
-        patchMatchCard(card, match, serverNow, { expanded: isExpanded, curveBySteamId, eventsBySteamId, affBySteamId });
-      }
+      // 任何字段变化均走原地增量补丁, 永不整卡替换, 彻底避免卡片高度/动画/曲线重建跳变
+      patchMatchCard(card, match, serverNow, { expanded: isExpanded, curveBySteamId, eventsBySteamId, affBySteamId });
     } else {
-      const tmp = document.createElement("div");
-      tmp.innerHTML = renderLiveMatchCard(match, { serverNow, expanded: isExpanded, affBySteamId });
-      card = tmp.firstElementChild;
+      card = createElementFromHtml(renderLiveMatchCard(match, { serverNow, expanded: isExpanded, affBySteamId }));
       if (card) {
-        card.dataset.rosterSig = buildCardStructSig(match);
+        card._liveMatch = match;
+        card._livePlayers = Array.isArray(match.players) ? match.players : [];
+        primeCardStaminaState(card, match);
         listEl.appendChild(card);
+        mountItemSprites(card);
         if (isExpanded) {
           syncCardCurve(card, match, resolveLiveSegments(match), curveBySteamId, eventsBySteamId, serverNow, true);
         }
