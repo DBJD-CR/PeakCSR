@@ -123,6 +123,77 @@ namespace PeakCSR
             return plan;
         }
 
+        // 全山直线代价轴版本: 与 LineProgressRoute 主进度共用同一把尺,
+        // 单群系不调用本方法, 仍走上面的 Build (避免单群系止步比例回归)。
+        public static SegmentProgressPlan BuildLinear(List<BiomeSegment> segments, LineProgressAxis axis)
+        {
+            if (!axis.Valid || axis.Total <= 1f || segments == null || segments.Count == 0) return Invalid;
+
+            int usable = segments.Count;
+            while (usable > 0 && string.Equals(segments[usable - 1].Key, "NADIR", StringComparison.Ordinal))
+            {
+                usable--;
+            }
+            if (usable <= 0) return Invalid;
+
+            SegmentProgressPlan plan = new SegmentProgressPlan(usable);
+            plan.Total = axis.Total;
+            if (!TryLineCostAt(axis, segments[0], true, out plan.Bound[0])) return Invalid;
+            for (int i = 0; i < usable; i++)
+            {
+                float endCost;
+                if (!TryLineCostAt(axis, segments[i], false, out endCost)) return Invalid;
+                plan.Bound[i + 1] = endCost;
+            }
+            plan.Bound[plan.Count] = axis.Total;
+            NormalizeBounds(plan, axis.Total);
+            return plan;
+        }
+
+        private static bool TryLineCostAt(LineProgressAxis axis, BiomeSegment seg, bool atStart, out float cost)
+        {
+            cost = 0f;
+            if (atStart && !seg.HasStartPos) return false;
+            if (!atStart && !seg.HasEndPos) return false;
+
+            // 边界坐标与玩家坐标同尺: LineProgressAxis.CostAt 含 |Tx - x| 项,
+            // 用真实 X 投影才能与 lineAxis.Compute(center.x, ...) 严格对齐
+            float x = atStart ? seg.StartX : seg.EndX;
+            float z = atStart ? seg.StartZ : seg.EndZ;
+            float y = atStart ? seg.StartY : seg.EndY;
+            cost = axis.CostAt(x, y, z);
+            return true;
+        }
+
+        private static void NormalizeBounds(SegmentProgressPlan plan, float total)
+        {
+            for (int i = 0; i <= plan.Count; i++)
+            {
+                if (float.IsNaN(plan.Bound[i])) plan.Bound[i] = 0f;
+                if (plan.Bound[i] < 0f) plan.Bound[i] = 0f;
+                if (plan.Bound[i] > total) plan.Bound[i] = total;
+            }
+            for (int i = plan.Count - 1; i >= 0; i--)
+            {
+                float limit = plan.Bound[i + 1] - MinSpanCost;
+                if (plan.Bound[i] > limit) plan.Bound[i] = limit;
+            }
+            if (plan.Bound[0] < 0f)
+            {
+                plan.Valid = false;
+                return;
+            }
+            for (int i = 1; i <= plan.Count; i++)
+            {
+                if (plan.Bound[i] <= plan.Bound[i - 1])
+                {
+                    plan.Valid = false;
+                    return;
+                }
+            }
+            plan.Valid = true;
+        }
+
         // 段端点 -> 累计代价
         //
         // 端点坐标缺失时返回 false: 宁可整份快照作废也不外推
