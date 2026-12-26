@@ -95,8 +95,8 @@ namespace PeakCSR
                     return;
                 }
 
-                PcsrLog.LogWarning("[PeakCSR] 玩家已离开对局地图，无法再续局，立即作废本局。");
-                _owner.Settlement.ConcludeVoid(session, CsrLoc.T("status.void_left_map"));
+                PcsrLog.LogWarning("[PeakCSR] 玩家已离开对局地图，无法再续局，按本机掉线处理。");
+                _owner.Settlement.ConcludeDisconnect(session, CsrLoc.T("status.void_left_map"), true, "left_map");
                 return;
             }
 
@@ -187,7 +187,7 @@ namespace PeakCSR
 
             try
             {
-                if (_gw.SendChat(PcsrProtocol.EncodeVoid()))
+                if (_gw.SendChat(PcsrProtocol.EncodeVoid(session.VoidReason)))
                 {
                     session.VoidBroadcasted = true;
                     PcsrLog.LogInfo("[PeakCSR] 作废协议已送达对手。");
@@ -196,6 +196,19 @@ namespace PeakCSR
             catch
             {
             }
+        }
+
+        // ===== FORFEIT 协议补发 =====
+        public void TickForfeitResend(MatchSession session)
+        {
+            if (session == null) return;
+            if (session.ForfeitBroadcasted) return;
+            if (session.ForfeitResendUntil <= 0f) return;
+            float now = Time.realtimeSinceStartup;
+            if (now > session.ForfeitResendUntil) return;
+            if (now < session.NextForfeitResendAt) return;
+            session.NextForfeitResendAt = now + MatchSession.ForfeitResendIntervalSeconds;
+            session.SendForfeit();
         }
 
         // ===== 房主侧对手移除兜底 (默认关闭) =====
@@ -424,7 +437,7 @@ namespace PeakCSR
                 + MatchSession.HandshakeGraceSeconds + "s 仍无任何实时证据 (房间 "
                 + session.InviteCode + ")，判定为幽灵开赛，本局作废并退回匹配。");
             _gw.PushSystemChat(CsrLoc.T("chat.void.ghost_start"));
-            _owner.Settlement.ConcludeVoid(session, CsrLoc.T("status.void_ghost_start"));
+            _owner.Settlement.ConcludeVoid(session, CsrLoc.T("status.void_ghost_start"), "ghost_start");
         }
 
         // 只在"本局确实在跑、双方都还没定结果"时才有意义
@@ -604,13 +617,12 @@ namespace PeakCSR
                 return;
             }
 
-            PcsrLog.LogWarning("[PeakCSR] 观察窗到期仍未恢复，本局作废（双方不计分、不计胜负）。");
-            // 作废播报放在这里: 只有真正到期才播, 避免抖动期误报
+            PcsrLog.LogWarning("[PeakCSR] 观察窗到期仍未恢复，按本机掉线处理（落后超门槛判负，其余作废）。");
             _gw.PushSystemChat(CsrLoc.T("chat.void.announced"));
-            // 本机掉线导致的作废也要有声音
             PcsrSfx.Play(PcsrSfxId.Disconnect);
-            _owner.Settlement.ConcludeVoid(session,
-                CsrLoc.T("status.void_disconnect", PlayerFacingReason.Describe(session.DisconnectReason)));
+            _owner.Settlement.ConcludeDisconnect(session,
+                CsrLoc.T("status.void_disconnect", PlayerFacingReason.Describe(session.DisconnectReason)), true,
+                string.IsNullOrEmpty(session.DisconnectReason) ? "disconnect" : "disconnect_" + session.DisconnectReason);
         }
         private bool IsRecoveryEvidenced(MatchSession session)
         {
