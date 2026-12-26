@@ -48,12 +48,31 @@ namespace PeakCSR
             if (s.RoomOpInFlight && s.RoomOpStartedAt > 0f
                 && now - s.RoomOpStartedAt > MatchSession.RoomOpTimeoutSeconds)
             {
+                string timedOutKind = s.LastLobbyOpKind;
                 s.RoomOpInFlight = false;
                 s.RoomOpStartedAt = -1f;
                 s.TransitionInFlight = false;
                 // 递增代际: 在飞的请求稍后即使成功也视为迟到结果并丢弃
                 s.RoomOpGeneration++;
                 PcsrLog.LogWarning("[PeakCSR] 房间操作超时未回调，强制解锁并作废该请求 (状态 " + s.State + ")。");
+
+                // 邀请码加入在超时后绝不能留在 WaitingOpponent 触发收敛搬房或大厅搜索, 直接回 Idle 并退掉可能迟到的入房
+                if (timedOutKind == "join_invite")
+                {
+                    s.StatusMessage = CsrLoc.T("status.error", "timeout");
+                    _owner.TearDownSession("invite_join_timeout");
+                    try
+                    {
+                        if (_gw.InRace || _gw.RaceIsOver) _gw.LeaveRace();
+                    }
+                    catch (Exception ex)
+                    {
+                        PcsrLog.LogWarning("[PeakCSR] 邀请码超时退房异常: " + ex.Message);
+                    }
+                    s.Notify();
+                    return;
+                }
+
                 if (s.State == CsMatchState.SearchingLobby) s.NextLobbyPollTime = now;
             }
         }
@@ -100,6 +119,62 @@ namespace PeakCSR
             }
         }
 
+        // ===== 邀请码直连加入 =====
+        public void JoinInviteCode(MatchSession session, string cleanCode)
+        {
+            if (!IsStillCurrent(session)) return;
+
+            // 邀请码直连绝不能停留在 SearchingLobby 且 RoomOpInFlight=false:
+            // 否则下一帧 TickQueuePoll 会在 join 请求还在飞时搜大厅, 搜不到就自动建公开房
+            session.State = CsMatchState.WaitingOpponent;
+            // 邀请码直连默认保守视作邀请房; 进房后若 RaceInfo 明确标明公开则由 RegisterRoomEntry 校准
+            session.IsPrivateLobby = true;
+            session.StatusMessage = CsrLoc.T("status.joining_code", cleanCode);
+
+            int gen = BeginRoomOp(session, "join_invite");
+            session.Notify();
+
+            _gw.JoinRace(cleanCode, race =>
+            {
+                if (!IsStillCurrent(session) || gen != session.RoomOpGeneration)
+                {
+                    // 玩家已取消/另起会话: 迟到的 join 成功不能把人留在新房间里
+                    PcsrLog.LogWarning("[PeakCSR] 邀请码加入结果迟到 (房间 "
+                        + (race != null ? race.InviteCode : "?") + ")，退出并忽略。");
+                    try
+                    {
+                        if (_gw.InRace || _gw.RaceIsOver) _gw.LeaveRace();
+                    }
+                    catch (Exception ex)
+                    {
+                        PcsrLog.LogWarning("[PeakCSR] 清理迟到的邀请码入房失败: " + ex.Message);
+                    }
+                    return;
+                }
+
+                session.RoomOpInFlight = false;
+                session.RoomOpStartedAt = -1f;
+                if (race == null)
+                {
+                    session.StatusMessage = CsrLoc.T("status.error", "join failed");
+                    _owner.TearDownSession("invite_join_empty");
+                    session.Notify();
+                    return;
+                }
+                _owner.OnRaceJoined(session, race);
+            }, err =>
+            {
+                if (!IsStillCurrent(session) || gen != session.RoomOpGeneration) return;
+                session.RoomOpInFlight = false;
+                session.RoomOpStartedAt = -1f;
+                // 邀请码加入失败统一干净拆会话回到 Idle 提示, 不进入排队重试或搜房分支
+                session.StatusMessage = CsrLoc.T("status.error", err);
+                PcsrLog.LogWarning("[PeakCSR] 邀请码加入房间 [" + cleanCode + "] 失败: " + err);
+                _owner.TearDownSession("invite_join_failed");
+                session.Notify();
+            });
+        }
+
         // ===== 排队主轮询 (SearchingLobby 阶段) =====
         public void TickQueuePoll(MatchSession session)
         {
@@ -110,7 +185,7 @@ namespace PeakCSR
 
             session.LobbyFetchInFlight = true;
             session.LobbyFetchStartedAt = Time.realtimeSinceStartup;
-            session.NextLobbyPollTime = Time.realtimeSinceStartup + MatchSession.LobbyPollIntervalSeconds;
+            session.NextLobbyPollTime = Time.realtimeSinceStartup + VpsTrafficGuard.LobbyPollSeconds(MatchSession.LobbyPollIntervalSeconds);
             _gw.FetchLobbies((entries, total) =>
             {
                 session.LobbyFetchInFlight = false;
@@ -203,7 +278,7 @@ namespace PeakCSR
                 PcsrLog.LogWarning("[PeakCSR] 检测到同赛制 PCSR 房间但地图集不一致, 本机 mapSetHash="
                     + _gw.MapSetHash + ", gameVersion=" + _gw.GameVersion);
                 session.Notify();
-                session.NextLobbyPollTime = Time.realtimeSinceStartup + MatchSession.LobbyPollIntervalSeconds;
+                session.NextLobbyPollTime = Time.realtimeSinceStartup + VpsTrafficGuard.LobbyPollSeconds(MatchSession.LobbyPollIntervalSeconds);
                 return;
             }
 
@@ -471,6 +546,7 @@ namespace PeakCSR
         {
             CsrQueueStats q = QueueStats;
             q.OnlinePlayers = snap.Online;
+            q.LobbyPlayers = snap.Lobby;
             q.WaitingPlayers = snap.Waiting;
             q.ActivePlayers = snap.Active;
             q.SpectatingPlayers = snap.Spectating;
@@ -527,7 +603,9 @@ namespace PeakCSR
             MatchSession s = _owner.CurrentSession;
             if (s == null)
             {
-                q.ResetToSelf(0, 0, 0);
+                // 本地兜底: 本机在线且不在对局/匹配中, 至少把自己算进大厅
+                q.ResetToSelf(1, 0, 0);
+                q.LobbyPlayers = 1;
                 q.HasData = false;
                 return;
             }
@@ -721,7 +799,7 @@ namespace PeakCSR
                     PcsrLog.LogWarning("[PeakCSR] 房间操作失败 (" + op + "): " + err);
                     _owner.TearDownSession("room_op_failed");
                 }
-                session.NextLobbyPollTime = Time.realtimeSinceStartup + MatchSession.LobbyPollIntervalSeconds;
+                session.NextLobbyPollTime = Time.realtimeSinceStartup + VpsTrafficGuard.LobbyPollSeconds(MatchSession.LobbyPollIntervalSeconds);
                 session.Notify();
                 return;
             }
