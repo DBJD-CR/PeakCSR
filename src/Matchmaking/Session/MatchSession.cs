@@ -53,6 +53,10 @@ namespace PeakCSR
         // VOID 协议重发窗口: 作废那一刻 socket 往往正在抖动, 单次发送很容易丢
         public const float VoidResendSeconds = 15f;
         public const float VoidResendIntervalSeconds = 0.5f;
+        // 投降协议重发窗口: 投降方立刻走 /finish(aborted), 服务端快照会把对手标成 dnf,
+        // 单次 WS 发送丢失时对手只能播成"阵亡"而不是"投降"
+        public const float ForfeitResendSeconds = 5f;
+        public const float ForfeitResendIntervalSeconds = 0.5f;
 
         // PEAK 送达放弃阈值: 连续这么久都没能把登顶宣告交给实时连接
         // 才承认"本局无法用双端仲裁", 之后才允许按单方事实判胜
@@ -156,6 +160,8 @@ namespace PeakCSR
         public CsMatchState State = CsMatchState.SearchingLobby;
         public float QueueStartTime = -1f;
         public float MatchStartTime = -1f;
+        // 本局权威开赛时刻 (优先取服务端 RaceInfo.StartAt 毫秒时间戳), 防刷分窗口参考时刻
+        public long MatchStartAtUnixMs;
         public float RoomEnteredAt;
 
         // ===== 轮询/收敛 =====
@@ -295,11 +301,21 @@ namespace PeakCSR
         // ===== 作废 / 断线 =====
         public bool MatchVoided;
         public string VoidReason = "";
+        // 稳定作废原因短码 (ASCII, 上报云端 voidReason 用; 与本地化显示文案 VoidReason 分离)
+        public string VoidCode = "";
         public bool VoidSubmitted;
         // VOID 协议是否已确认交给实时连接 (未送达时由 Guardian 持续补发)
         public bool VoidBroadcasted;
         public float NextVoidResendAt;
         public float VoidResendUntil;
+        // 投降协议是否已确认交给实时连接 (未送达时由 Guardian 持续补发)
+        public bool ForfeitBroadcasted;
+        // 本机是否真的通过投降按钮主动认输 (区分登顶判负/收房超时)
+        public bool SelfForfeitedVoluntarily;
+        // 收到过对手明确的 FORFEIT 协议包
+        public bool OppForfeitReceived;
+        public float NextForfeitResendAt;
+        public float ForfeitResendUntil;
         // 房主侧对手移除是否已尝试过 (只做一次, 避免每帧调用服务端)
         public bool OpponentRemovalAttempted;
         public bool DisconnectConfirmed;
@@ -491,6 +507,8 @@ namespace PeakCSR
 
         // 当前本局的段边界快照; 未登记时返回 Invalid, 调用方必须放弃计算止步比例
         public SegmentProgressPlan CurrentSegmentPlan { get { return _segmentPlanner.CurrentSegmentPlan; } }
+        public long NadirEntryMs { get { return _segmentPlanner.NadirEntryMs; } }
+        public long OppNadirEntryMs;
 
         // 每帧安全: 未构建成功且不在退避期时才真正尝试
         public void TickSegmentPlan() { _segmentPlanner.TickSegmentPlan(); }
@@ -547,8 +565,50 @@ namespace PeakCSR
             }
         }
 
-        // 投票解锁门槛: 双方都已进图且开赛满 15 秒 (换图与平局共用)
-        public const float RerollVoteMinElapsedSeconds = 15f;
+        // 投票/投降/ESC 退出统一解锁门槛: 双方都已进图且开赛满 60 秒
+        public const float RerollVoteMinElapsedSeconds = BehaviorRules.ActionUnlockSeconds;
+
+        // 投降是否已解锁 (开赛满 60 秒)
+        public bool CanForfeit
+        {
+            get
+            {
+                if (State == CsMatchState.WaitingOpponent) return true;
+                if (State != CsMatchState.Running && State != CsMatchState.Countdown) return false;
+                if (MatchStartTime < 0f) return false;
+                return Now() - MatchStartTime >= BehaviorRules.ActionUnlockSeconds;
+            }
+        }
+
+        public int ForfeitUnlockRemainingSeconds
+        {
+            get
+            {
+                if (State != CsMatchState.Running || MatchStartTime < 0f) return 0;
+                float remain = BehaviorRules.ActionUnlockSeconds - (Now() - MatchStartTime);
+                return remain <= 0f ? 0 : Mathf.CeilToInt(remain);
+            }
+        }
+
+        public bool CanLeaveNow
+        {
+            get
+            {
+                if (State != CsMatchState.Running && State != CsMatchState.Countdown) return true;
+                if (MatchStartTime < 0f) return true;
+                return Now() - MatchStartTime >= BehaviorRules.ActionUnlockSeconds;
+            }
+        }
+
+        public int LeaveUnlockRemainingSeconds
+        {
+            get
+            {
+                if (State != CsMatchState.Running || MatchStartTime < 0f) return 0;
+                float remain = BehaviorRules.ActionUnlockSeconds - (Now() - MatchStartTime);
+                return remain <= 0f ? 0 : Mathf.CeilToInt(remain);
+            }
+        }
 
         // 地图身份变化后等多久才允许登记赛段区间 (留出读图/切场景时间)
         public const float MapReloadSettleSeconds = 20f;
@@ -757,17 +817,25 @@ namespace PeakCSR
             SelfDiedConcluded = false;
             OppDiedReceived = false;
             OppDeaths = 0;
+            ForfeitBroadcasted = false;
+            NextForfeitResendAt = 0f;
+            ForfeitResendUntil = 0f;
             OpponentLastPacketAt = -1f;
             RoomClosingAnnounced = false;
             // 换图/重开一局: 上一局的结算时刻与结论不能留到新一局
             SettledAt = -1f;
             SettledWinnerSteamId = "";
             SettledEndReason = "";
+            VoidCode = "";
+            VoidReason = "";
+            MatchVoided = false;
+            VoidSubmitted = false;
             OpponentHeartbeatStaleSince = -1f;
             OpponentHeartbeatStaleProbeCount = 0;
             NextHeartbeatStaleCheck = 0f;
             OpponentSlotSeenAt = -1f;
             MatchStartTime = -1f;
+            MatchStartAtUnixMs = 0L;
             StartCountdownUntil = -1f;
             HostStartRequested = false;
             StartAttemptAt = -1f;
@@ -805,37 +873,34 @@ namespace PeakCSR
         private const long TimerTamperToleranceMs = 10000L;
 
         // 采样双方当前进度到攀爬曲线 (仅 Running 阶段; 由房间快照同步每次调用)
-        // 过滤与 ApplySelfProgress 同口径: 未完赛却报 100% 的帧是旧版强制值污染, 不入曲线;
+        // 采样瞬时进度以保留真实回落 (绕路/摔落), 孤立毛刺由 ClimbCurveTracker.DropIsolatedDips 负责剔除;
         // 已完赛一方的终点由结算时 Seal*Finish 用权威用时补写
         public void RecordClimbSamples(RaceParticipant self, RaceParticipant opp)
         {
             if (State != CsMatchState.Running || MatchStartTime < 0f) return;
             long elapsed = WallClockElapsedMs();
             if (elapsed <= 0L) return;
-
-            // 用已做单调/天底校正的最佳进度采样, 避免瞬时快照回落 (如传送/重连归零)
-            // 在曲线里留下单点骤降毛刺; 已完赛一方的终点由 Seal*Finish 补写
             if (self != null && self.State != "finished")
             {
-                Curves.RecordSelf(elapsed, MyBestProgress);
+                Curves.RecordSelf(elapsed, SelfProgress);
             }
             if (opp != null && opp.State != "finished")
             {
-                Curves.RecordOpp(elapsed, OppBestProgress);
+                Curves.RecordOpp(elapsed, OpponentProgress);
             }
             if (SelfDeaths > _curveLastSelfDeaths)
             {
                 _curveLastSelfDeaths = SelfDeaths;
-                Curves.RecordSelfEvent("death", elapsed, MyBestProgress);
+                Curves.RecordSelfEvent("death", elapsed, SelfProgress);
             }
             if (OppDeaths > _curveLastOppDeaths)
             {
                 _curveLastOppDeaths = OppDeaths;
-                Curves.RecordOppEvent("death", elapsed, OppBestProgress);
+                Curves.RecordOppEvent("death", elapsed, OpponentProgress);
             }
             if (OpponentDown && !_curveLastOppDown)
             {
-                Curves.RecordOppEvent("down", elapsed, OppBestProgress);
+                Curves.RecordOppEvent("down", elapsed, OpponentProgress);
             }
             _curveLastOppDown = OpponentDown;
             AffStats.ObserveOpp(OpponentDown, OppDeaths);
@@ -979,7 +1044,7 @@ namespace PeakCSR
         }
 
         // 我方点亮篝火: 把权威分段用时当场发给对手
-        public void AnnounceLocalSplit(int boundaryIndex, long elapsedMs)
+        public void AnnounceLocalSplit(int boundaryIndex, long elapsedMs, string segmentKey = null)
         {
             if (State != CsMatchState.Running) return;
             if (MatchVoided || DisconnectConfirmed || VoidSubmitted) return;
@@ -987,7 +1052,7 @@ namespace PeakCSR
             if (boundaryIndex < 0 || elapsedMs <= 0) return;
             try
             {
-                _gw.SendChat(PcsrProtocol.EncodeSplit(boundaryIndex, elapsedMs));
+                _gw.SendChat(PcsrProtocol.EncodeSplit(boundaryIndex, elapsedMs, segmentKey));
             }
             catch (Exception ex)
             {
@@ -995,25 +1060,97 @@ namespace PeakCSR
             }
         }
 
+        private bool _nadirEnterAnnounced;
+
+        public void AnnounceSelfNadirEntry(long elapsedMs)
+        {
+            if (_nadirEnterAnnounced || elapsedMs <= 0) return;
+            _nadirEnterAnnounced = true;
+            try
+            {
+                _gw.SendChat(PcsrProtocol.EncodeNadirEnter(elapsedMs));
+            }
+            catch { }
+        }
+
+        // 收到对手进入天底宣告: 记录主山末段完成时间, 标记对手已进入天底
+        public void NoteOpponentNadirEntry(long elapsedMs)
+        {
+            if (string.IsNullOrEmpty(OpponentSteamId) || elapsedMs <= 0) return;
+            try
+            {
+                EnsureRouteSpanRegistered();
+                OppEnteredNadir = true;
+                OppNadirEntryMs = elapsedMs;
+                int boundary = Splits.PreFinalBoundaryIndex >= 0 ? Splits.PreFinalBoundaryIndex : 4;
+                string key = null;
+                List<BiomeSegment> segs = BuildRouteSegments();
+                if (segs != null && segs.Count >= 2)
+                {
+                    BiomeSegment pre = segs[segs.Count - 2];
+                    boundary = pre.LastPointIdx;
+                    key = pre.Key;
+                }
+                Splits.ObserveCampfire(OpponentSteamId, key, boundary, elapsedMs);
+                MatchSettlementService.RefreshOpponentSplitsInPostMatch(this);
+            }
+            catch { }
+        }
+
         // 收到对手的篝火分段打卡: 以篝火优先级写入, 覆盖进度点投影值
-        public void NoteOpponentSplit(int boundaryIndex, long elapsedMs)
+        public void NoteOpponentSplit(int boundaryIndex, long elapsedMs, string segmentKey = null)
         {
             if (string.IsNullOrEmpty(OpponentSteamId)) return;
             if (boundaryIndex < 0 || elapsedMs <= 0) return;
             try
             {
                 EnsureRouteSpanRegistered();
-                if (Splits.RouteStartIndex >= 0 && boundaryIndex < Splits.RouteStartIndex) return;
-                if (Splits.RouteEndIndex >= 0 && boundaryIndex > Splits.RouteEndIndex) return;
-                // 终段只认 PEAK 包, 避免和完赛用时抢占同一槽位
-                if (Splits.FinalBoundaryIndex >= 0 && boundaryIndex >= Splits.FinalBoundaryIndex) return;
+                List<BiomeSegment> segs = BuildRouteSegments();
+                bool matchedSeg = false;
+                string segKey = null;
+                if (segs != null)
+                {
+                    string cleanKey = PcsrProtocol.SanitizeSegmentKey(segmentKey);
+                    if (!string.IsNullOrEmpty(cleanKey))
+                    {
+                        for (int i = 0; i < segs.Count; i++)
+                        {
+                            if (!string.Equals(segs[i].Key, cleanKey, StringComparison.Ordinal)) continue;
+                            if (segs[i].IsFinal || string.Equals(segs[i].Key, "NADIR", StringComparison.Ordinal)) return;
+                            boundaryIndex = segs[i].LastPointIdx;
+                            segKey = segs[i].Key;
+                            matchedSeg = true;
+                            break;
+                        }
+                    }
+                    if (!matchedSeg)
+                    {
+                        for (int i = 0; i < segs.Count; i++)
+                        {
+                            if (segs[i].LastPointIdx != boundaryIndex) continue;
+                            segKey = segs[i].Key;
+                            matchedSeg = true;
+                            // 天底段的边界与终段槽位独立, 主山段只要不是 IsFinal 就接收
+                            if (string.Equals(segKey, "NADIR", StringComparison.Ordinal)) return;
+                            if (segs[i].IsFinal) return;
+                            break;
+                        }
+                    }
+                }
+                if (!matchedSeg)
+                {
+                    if (Splits.RouteStartIndex >= 0 && boundaryIndex < Splits.RouteStartIndex) return;
+                    if (Splits.RouteEndIndex >= 0 && boundaryIndex > Splits.RouteEndIndex) return;
+                    // 终段只认 PEAK 包, 避免和完赛用时抢占同一槽位
+                    if (Splits.FinalBoundaryIndex >= 0 && boundaryIndex >= Splits.FinalBoundaryIndex) return;
+                    ProgressPointInfo[] pts = _gw.GetProgressPoints();
+                    if (pts == null || boundaryIndex >= pts.Length) return;
+                    segKey = SplitCapturePatch.ResolveCaptureKey(pts[boundaryIndex].Title);
+                }
+                if (string.IsNullOrEmpty(segKey)) return;
+                if (string.Equals(segKey, "NADIR", StringComparison.Ordinal)) return;
 
-                ProgressPointInfo[] pts = _gw.GetProgressPoints();
-                if (pts == null || boundaryIndex >= pts.Length) return;
-                string key = SplitCapturePatch.ResolveCaptureKey(pts[boundaryIndex].Title);
-                if (string.IsNullOrEmpty(key)) return;
-
-                Splits.ObserveCampfire(OpponentSteamId, key, boundaryIndex, elapsedMs);
+                Splits.ObserveCampfire(OpponentSteamId, segKey, boundaryIndex, elapsedMs);
                 // 战报已经弹出过: 立刻刷新对手半边
                 MatchSettlementService.RefreshOpponentSplitsInPostMatch(this);
             }
@@ -1039,6 +1176,14 @@ namespace PeakCSR
             }
         }
 
+        // 我方主动退出对局 (ESC -> 返回主菜单): 与阵亡区分, 不发 DIED 包
+        public void AnnounceSelfLeave()
+        {
+            if (SelfDnfAnnounced) return;
+            SelfDnfAnnounced = true;
+            _gw.PushSystemChat(CsrLoc.T("chat.leave.self"));
+        }
+
         // 阵亡宣告重发 (对手可能因连接抖动漏收, 与 PEAK 同样策略)
         public void SendDied()
         {
@@ -1048,6 +1193,22 @@ namespace PeakCSR
                 if (_gw.SendChat(PcsrProtocol.EncodeDied(SelfDeaths)))
                 {
                     SelfDiedBroadcasted = true;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // 投降宣告重发 (与 PEAK/DIED 同样策略: 单次发送容易因 socket 抖动丢失)
+        public void SendForfeit()
+        {
+            if (ForfeitBroadcasted) return;
+            try
+            {
+                if (_gw.SendChat(PcsrProtocol.EncodeForfeit()))
+                {
+                    ForfeitBroadcasted = true;
                 }
             }
             catch
@@ -1065,15 +1226,26 @@ namespace PeakCSR
             // 自己的连接抖动不该让这条确定性证据失效, 由结算侧决定如何用
         }
 
-        // opp 传 null 表示"调用方已确认对手是真实阵亡", 只做播报不做状态复核
-        public void AnnounceOpponentDnf(RaceParticipant opp = null)
+        // 对手落败播报: 按结束原因区分 阵亡 / 投降 / 主动退出
+        public void AnnounceOpponentElimination(string endReason, RaceParticipant opp = null)
         {
             if (OppDnfAnnounced) return;
             if (opp != null && opp.State != "dnf") return;
             // 心跳停止的 dnf 是掉线, 交给掉线分支处理, 不能当成"对手阵亡"
             if (OppDcAnnounced) return;
             OppDnfAnnounced = true;
-            _gw.PushSystemChat(CsrLoc.T("chat.match.opp_dnf", OpponentName));
+            string key = string.Equals(endReason, "loser_forfeit", StringComparison.OrdinalIgnoreCase)
+                ? "chat.match.opp_forfeit"
+                : (string.Equals(endReason, "loser_left", StringComparison.OrdinalIgnoreCase)
+                    ? "chat.match.opp_left"
+                    : "chat.match.opp_dnf");
+            _gw.PushSystemChat(CsrLoc.T(key, OpponentName));
+        }
+
+        // opp 传 null 表示"调用方已确认对手是真实阵亡", 只做播报不做状态复核
+        public void AnnounceOpponentDnf(RaceParticipant opp = null)
+        {
+            AnnounceOpponentElimination("loser_died", opp);
         }
 
         // 对手掉线/消失
@@ -1133,11 +1305,17 @@ namespace PeakCSR
                         Func<int, string> keyAt = delegate (int idx)
                         {
                             if (pts == null || idx < 0 || idx >= pts.Length) return "";
-                            return BiomeSegmenter.NormalizeTitle(pts[idx].Title);
+                            return SplitCapturePatch.ResolveCaptureKey(pts[idx].Title);
                         };
                         Func<int, bool> inRoute = delegate (int idx)
                         {
                             if (spanStart >= 0 && idx < spanStart) return false;
+                            // 天底段不允许进度点索引投影写入 (Flags>>4 在天底为独立坐标系)
+                            if (idx >= Splits.PreFinalBoundaryIndex && Splits.PreFinalBoundaryIndex >= 0
+                                && string.Equals(Splits.FinalSegmentKey, "NADIR", StringComparison.Ordinal))
+                            {
+                                return false;
+                            }
                             if (spanEnd >= 0 && idx > spanEnd) return false;
                             return true;
                         };
