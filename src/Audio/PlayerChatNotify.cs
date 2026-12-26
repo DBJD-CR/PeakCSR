@@ -66,6 +66,9 @@ namespace PeakCSR
             // 避免将来过滤补丁失效时聊天音跟着刷屏
             if (entry.Body.StartsWith(PcsrProtocol.PacketPrefix, System.StringComparison.Ordinal)) return;
 
+            // 房间玩家发言只在房间频道可见时才响, 防止在全服频道听到提示音却看不到消息
+            if (LiveChatChannelController.CurrentChannel != LiveChatChannel.Room) return;
+
             PcsrSfx.Play(PcsrSfxId.ChatNotify);
         }
     }
