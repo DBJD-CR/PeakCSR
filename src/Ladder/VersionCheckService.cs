@@ -9,6 +9,7 @@ namespace PeakCSR
     public sealed class VersionCheckService
     {
         private readonly LadderSyncService _owner;
+        public static event Action<VersionCheckInfo> OnVersionEvaluated;
 
         // 云端最新版本快照; 拉取失败时保持 null, 所有判定都按"未知"放行
         private VersionCheckInfo _versionInfo;
@@ -67,6 +68,8 @@ namespace PeakCSR
                     {
                         EvaluateVersionInfo(info);
                         _versionInfo = info;
+                        Action<VersionCheckInfo> h = OnVersionEvaluated;
+                        if (h != null) h(info);
                     }
                     catch (Exception ex)
                     {
