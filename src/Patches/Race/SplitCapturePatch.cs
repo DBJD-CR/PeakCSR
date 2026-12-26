@@ -157,6 +157,27 @@ namespace PeakCSR
 
     }
 
+    // 天底激活(交付信物完成传送进入天底)的精确时刻: 比轮询 MapHandler.inNadir 更准,
+    // 保证主山末段终点/天底段起点严格落在交付信物激活天底这一刻
+    [HarmonyPatch(typeof(Peak.VoidBiome), "Activate")]
+    public static class VoidBiomeActivateSplitPatch
+    {
+        public static void Postfix()
+        {
+            try
+            {
+                if (!MatchCoordinator.IsCurrentCsrRun()) return;
+                RaceTimer timer = RaceTimer.Instance;
+                if (timer == null || timer.State != TimerState.Running) return;
+                MatchCoordinator mc = MatchCoordinator.Instance;
+                MatchSession s = mc != null ? mc.CurrentSession : null;
+                if (s == null || !s.IsNadirRequiredMatch) return;
+                s.RecordNadirEntrySplit(timer.CurrentElapsedMs);
+            }
+            catch { }
+        }
+    }
+
     // 换局/重进地图时把采集游标清干净
     [HarmonyPatch(typeof(MountainProgressHandler), "InitProgressPoints")]
     public static class SplitCaptureResetPatch
@@ -215,40 +236,49 @@ namespace PeakCSR
                 // updateSegment == false 的篝火 (LightWithoutReveal / 复活点) 不推进段, 不记段
                 if (!updateSegment) return;
 
-                // 推进到被并入终段的顶峰, 终段由真正的完赛信号(EndGame)写, 这里直接跳过。
-                // 注意: 这条篝火完成的是"最后一个真实段"(熔炉/城塞), 它的时间
-                // 必须等爬到顶点点信号棒 EndGame 才权威, 提前结算会把终段用时算短。
-                if (__instance.advanceToSegment == Segment.Peak)
+                MatchCoordinator coord = MatchCoordinator.Instance;
+                MatchSession sess = coord != null ? coord.CurrentSession : null;
+
+                // 非天底局: 推进到 Peak 的篝火只开启终段, 终段用时由完赛信号写入
+                // 天底局: 这条篝火正是主山最后一段(熔炉/城塞)的出口篝火, 必须在这里记段!
+                if (__instance.advanceToSegment == Segment.Peak
+                    && (sess == null || !sess.IsNadirRequiredMatch))
                 {
                     PcsrLog.LogInfo("[PeakCSR] 已推进至顶峰段, 终段交由完赛信号写入");
                     return;
                 }
 
-                // 完成段号 = advanceToSegment - 1。
-                // 证据: Campfire.Light_Rpc 调 MapHandler.GoToSegment(advanceToSegment),
-                // 而 GoToSegment 先 currentSegment++ 再 SetSegmentComplete(startSegment+1),
-                // 所以"刚完成的段"就是 advanceToSegment 的前一个。这条口径直接读
-                // 篝火自带的公开字段, 不依赖 MapHandler 的瞬时状态, 也不会被
-                // GetCurrentSegment() 在虚空段返回 Void 污染。
-                int completed;
-                int adv = (int)__instance.advanceToSegment;
-                if (adv > 0 && adv <= (int)Segment.Peak)
+                // Segment 是固定槽位枚举 (Beach/Tropics/Alpine/Caldera/TheKiln/Peak),
+                // 而 progressPoints 按本图真实群系排列 (长度与顺序都可能不同于 Segment 槽位)。
+                // 优先用 MapHandler 当前段号 (Prefix 时尚未 ++, 即刚完成的 MapSegment 槽位) 的 biome
+                // 在真实段模型中匹配; 兜底再退回 Segment 槽位 -> progressPoints 下标。
+                int completed = -1;
+                string key = null;
+                // 仅强制天底局走 MapSegment biome 精确匹配 (因为天底局出口篝火会推进到 Peak 段槽位);
+                // 非天底局保持原有 advanceToSegment - 1 口径不变, 避免误伤常规局分段
+                if (sess != null && sess.IsNadirRequiredMatch
+                    && TryResolveSegmentByMapSegment(sess, out completed, out key))
                 {
-                    completed = adv - 1;
+                    // 已按真实段模型解析
                 }
                 else
                 {
-                    // 兜底: 非标准推进, 退回 Prefix 时刻的当前段号
-                    // (Light_Rpc 里还没 currentSegment++, 此刻的段号就是已完成段)
-                    completed = (int)MapHandler.CurrentSegmentNumber;
-                    if (completed < 0 || completed == (int)Segment.Void)
+                    int adv = (int)__instance.advanceToSegment;
+                    if (adv > 0 && adv <= (int)Segment.Peak)
                     {
-                        PcsrLog.LogInfo("[PeakCSR] 篝火位于虚空/非法段, 不计入赛段");
-                        return;
+                        completed = adv - 1;
                     }
+                    else
+                    {
+                        completed = (int)MapHandler.CurrentSegmentNumber;
+                        if (completed < 0 || completed == (int)Segment.Void)
+                        {
+                            PcsrLog.LogInfo("[PeakCSR] 篝火位于虚空/非法段, 不计入赛段");
+                            return;
+                        }
+                    }
+                    key = ResolveSegmentNameByIndex(completed);
                 }
-
-                string key = ResolveSegmentNameByIndex(completed);
                 if (string.IsNullOrEmpty(key)) return;
 
                 _pendingValid = true;
@@ -342,8 +372,8 @@ namespace PeakCSR
                 {
                     session.Splits.ObserveCampfire(steamId, key, boundary, ms);
                     PcsrLog.LogInfo("[PeakCSR] 篝火赛段记录: " + key + " @ " + ms + "ms");
-                    // 权威时间当场同步给对手: 对手的进度点投影要等换段过场结束才推进, 会偏晚几秒
-                    session.AnnounceLocalSplit(boundary, ms);
+                    // 权威时间当场同步给对手: 附带真实段 key, 对手与观战端按 key 落槽不再受段号漂移影响
+                    session.AnnounceLocalSplit(boundary, ms, key);
                 }
             }
             catch (Exception ex)
@@ -367,6 +397,55 @@ namespace PeakCSR
             {
                 return false;
             }
+        }
+
+        // 用 Prefix 时刻的 MapHandler.currentSegment (MapSegment 槽位下标) 取 biome,
+        // 与 progressPoints 的 BiomeRaw 对齐后匹配段模型的非天底段
+        private static bool TryResolveSegmentByMapSegment(MatchSession session, out int segNo, out string key)
+        {
+            segNo = -1;
+            key = null;
+            try
+            {
+                MapHandler map = MapHandler.Instance;
+                if (map == null || map.segments == null) return false;
+                int cur = (int)MapHandler.CurrentSegmentNumber;
+                if (cur < 0 || cur >= map.segments.Length || map.segments[cur] == null) return false;
+                int targetBiome = (int)map.segments[cur].biome;
+
+                IRankedPeakGateway gw = session.Gateway;
+                ProgressPointInfo[] pts = gw != null ? gw.GetProgressPoints() : null;
+                if (pts == null || pts.Length == 0) return false;
+
+                List<BiomeSegment> segs = session.BuildRouteSegments();
+                if (segs == null || segs.Count == 0) return false;
+
+                // 该 biome 在 progressPoints 中首次出现的下标, 对应段模型的 FirstPointIdx
+                int firstPt = -1;
+                for (int i = 0; i < pts.Length; i++)
+                {
+                    if (pts[i].IsNadir || pts[i].BiomeRaw != targetBiome) continue;
+                    firstPt = i;
+                    break;
+                }
+                if (firstPt >= 0)
+                {
+                    for (int i = 0; i < segs.Count; i++)
+                    {
+                        if (string.Equals(segs[i].Key, "NADIR", StringComparison.Ordinal)) continue;
+                        if (segs[i].FirstPointIdx <= firstPt && segs[i].LastPointIdx >= firstPt)
+                        {
+                            segNo = segs[i].LastPointIdx;
+                            key = segs[i].Key;
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
         }
 
         // 把"篝火段号"对齐到本局段模型的 LastPointIdx
