@@ -449,6 +449,8 @@ namespace PeakCSR
             // 换图重开的自动重排必须放行: 那是流程自身的一步
             bool rematchRequeue = Rematch.InternalRematchTeardown || HasRematchExpectation;
             if (!rematchRequeue && BlockedByRerollFlow("发起匹配")) return;
+            // 手动点击匹配时即时刷新一次云端封禁缓存 (内部 15s 节流), 配合后台轮询保证封禁及时生效
+            if (!rematchRequeue && LadderSyncService.Instance != null) LadderSyncService.Instance.TryPreQueueBanCheck();
             // 观战态 / 已有在局: 一律不许再发起匹配
             if (BlockedBySpectatingOrInMatch()) return;
             // 版本过低直接拦在排队前: 让玩家先更新, 而不是进房才发现打不了
@@ -456,6 +458,8 @@ namespace PeakCSR
             // 模组门禁: 只有计分排队才拦, 非计分房放行
             bool ratedQueue = _preferredIsRated;
             if (BlockedByUnallowedMods(ratedQueue)) return;
+            // 行为惩罚匹配冷却 / 云端封禁
+            if (BlockedByBehaviorOrBan()) return;
             // 练习/离线门禁: 练习态或 Photon 离线时进不了图
             if (BlockedByPracticeOrOffline()) return;
             // 场景闸门: 停在原版的 Level_* 里排队会让本局无法重载到新图
@@ -483,6 +487,7 @@ namespace PeakCSR
             }
             if (BlockedByRerollFlow("创建私房")) return;
             if (BlockedByOutdatedVersion()) return;
+            if (CloudBanGuard.IsActive) { BlockedByBehaviorOrBan(); return; }
             if (BlockedByForeignScene()) return;
 
             StartNewSession(_preferredFormat, _preferredAscent, rated: false, strictRuleset: false);
@@ -500,6 +505,7 @@ namespace PeakCSR
             }
             if (BlockedByRerollFlow("邀请码加入")) return;
             if (BlockedByOutdatedVersion()) return;
+            if (CloudBanGuard.IsActive) { BlockedByBehaviorOrBan(); return; }
             // 邀请码进入的房可能是计分房: 按当前计分偏好判定
             if (BlockedByUnallowedMods(_preferredIsRated)) return;
             if (BlockedByForeignScene()) return;
@@ -513,14 +519,9 @@ namespace PeakCSR
 
             StartNewSession(_preferredFormat, _preferredAscent, _preferredIsRated, strictRuleset: false);
             MatchSession s = _currentSession;
-            // 邀请码直连默认保守视作邀请房; 进房后若 RaceInfo 明确标明公开则由 RegisterRoomEntry 校准
-            s.IsPrivateLobby = true;
             s.PendingPlaystyle = _preferredPlaystyle;
-            s.StatusMessage = CsrLoc.T("status.joining_code", cleanCode);
             PcsrLog.LogInfo("[PeakCSR] 正在通过邀请码加入 1v1 房间: " + cleanCode);
-            NotifyStateChanged();
-
-            Gateway.JoinRace(cleanCode, race => OnRaceJoined(s, race), err => Matchmaker.OnLobbyError(s, err));
+            Matchmaker.JoinInviteCode(s, cleanCode);
         }
 
         // ===== 练习模式交棒入口 =====
@@ -673,6 +674,53 @@ namespace PeakCSR
             Votes.RespondVote(s, PairVoteKind.Draw, accept);
         }
 
+        // ESC 退出 60 秒门槛: 返回 true 表示允许退出
+        public bool CanLeaveNow()
+        {
+            MatchSession s = _currentSession;
+            if (s == null) return true;
+            if (s.State == CsMatchState.Finished || s.MatchVoided || s.VoidSubmitted) return true;
+            if (s.SelfPeakMs > 0) return true;
+            return s.CanLeaveNow;
+        }
+
+        public void NotifyLeaveLocked()
+        {
+            MatchSession s = _currentSession;
+            int remain = s != null ? s.LeaveUnlockRemainingSeconds : 0;
+            string msg = remain > 0 ? CsrLoc.T("chat.leave.too_early", remain) : CsrLoc.T("chat.leave.too_early", 0);
+            PublishIdleStatus(msg);
+            try { Gateway.PushSystemChat(msg); } catch { }
+        }
+
+        // 投降是否可用
+        public bool CanForfeitNow
+        {
+            get
+            {
+                MatchSession s = _currentSession;
+                return s != null && s.CanForfeit;
+            }
+        }
+
+        public int ForfeitUnlockRemainingSeconds
+        {
+            get
+            {
+                MatchSession s = _currentSession;
+                return s != null ? s.ForfeitUnlockRemainingSeconds : 0;
+            }
+        }
+
+        public void NotifyForfeitLocked()
+        {
+            MatchSession s = _currentSession;
+            int remain = s != null ? s.ForfeitUnlockRemainingSeconds : 0;
+            string msg = CsrLoc.T("chat.forfeit.too_early", remain);
+            PublishIdleStatus(msg);
+            try { Gateway.PushSystemChat(msg); } catch { }
+        }
+
         // 主动退出宣告 (ESC -> 返回主菜单)
         //
         // 不做任何广播的情况 (保持现状):
@@ -747,14 +795,20 @@ namespace PeakCSR
                 return;
             }
 
+            // 开赛 60 秒内禁止投降
+            if (!s.CanForfeit)
+            {
+                NotifyForfeitLocked();
+                return;
+            }
+
             // 主动通知对手我方投降, 免得对方只能等轮询 DNF
-            try
-            {
-                Gateway.SendChat(PcsrProtocol.EncodeForfeit());
-            }
-            catch
-            {
-            }
+            // 立刻发一次, 未送达时由 Guardian.TickForfeitResend 在窗口内补发
+            s.SelfForfeitedVoluntarily = true;
+            s.ForfeitBroadcasted = false;
+            s.NextForfeitResendAt = Time.realtimeSinceStartup;
+            s.ForfeitResendUntil = Time.realtimeSinceStartup + MatchSession.ForfeitResendSeconds;
+            s.SendForfeit();
 
             if (Gateway.InRace)
             {
@@ -792,8 +846,23 @@ namespace PeakCSR
                 return;
             }
 
-            // 取消等待中的公开房时先置私密
-            if (s != null && s.State == CsMatchState.WaitingOpponent && Gateway.IsHost)
+            // 邀请码加入请求还在途时取消: 递增代际作废在途请求 (迟到成功后由回调自动 LeaveRace), 直接拆会话回待机
+            if (s != null && s.RoomOpInFlight && s.LastLobbyOpKind == "join_invite")
+            {
+                s.RoomOpGeneration++;
+                s.RoomOpInFlight = false;
+                s.RoomOpStartedAt = -1f;
+                if (Gateway.InRace || Gateway.RaceIsOver) Gateway.LeaveRace();
+                TearDownSession("leave");
+                PublishIdleStatus(CsrLoc.T("status.ready"));
+                PcsrLog.LogInfo("[PeakCSR] 已取消在途的邀请码加入并返回待机状态。");
+                NotifyStateChanged();
+                return;
+            }
+
+            // 取消等待中的公开房时先置私密 (仅当前已进房且持有房号时执行, 避免对无关房间发 SetPublic)
+            if (s != null && s.State == CsMatchState.WaitingOpponent && !string.IsNullOrEmpty(s.InviteCode)
+                && Gateway.InRace && Gateway.IsHost)
             {
                 try
                 {
@@ -964,8 +1033,9 @@ namespace PeakCSR
             _currentSession = null;
             // 会话销毁: 旧局遗留的换图流程锁必须一起清掉, 否则会卡住下次取消/匹配
             Rematch.ClearRerollFlowLock();
-            // 会话销毁 = 不再排队/不再对局: 立刻主动下线
-            if (Presence != null) Presence.ReportOffline();
+            // 会话销毁 = 不再排队/不再对局: 立刻补报当前状态 (回到大厅后会计入 lobby)
+            if (Presence != null) Presence.SyncWithState();
+            if (Presence != null) Presence.MarkDirty();
         }
 
         // 排队前门禁 (委托 MatchGateEvaluator)
@@ -974,6 +1044,28 @@ namespace PeakCSR
         private bool BlockedByForeignScene() { return Gates.BlockedByForeignScene(); }
         private bool BlockedByUnallowedMods(bool rated) { return Gates.BlockedByUnallowedMods(rated); }
         private bool BlockedByPracticeOrOffline() { return Gates.BlockedByPracticeOrOffline(); }
+
+        // 行为惩罚匹配冷却 + 云端封禁门禁
+        private bool BlockedByBehaviorOrBan()
+        {
+            if (CloudBanGuard.IsActive)
+            {
+                string msg = CsrLoc.T("status.banned", CloudBanGuard.Describe());
+                PublishIdleStatus(msg);
+                try { Gateway.PushSystemChat(msg); } catch { }
+                return true;
+            }
+            BehaviorPenaltyService svc = BehaviorPenaltyService.Instance;
+            if (svc != null && svc.IsInCooldown)
+            {
+                int remain = svc.CooldownRemainingMinutes;
+                string msg = CsrLoc.T("status.behavior_cooldown", BehaviorRules.FormatMinutes(remain));
+                PublishIdleStatus(msg);
+                try { Gateway.PushSystemChat(msg); } catch { }
+                return true;
+            }
+            return false;
+        }
 
         // Idle 状态下的最后一次可见文案 (错误提示/幽灵房跳过提示等)
         private string _idleStatusMessage = "";
@@ -1003,6 +1095,10 @@ namespace PeakCSR
                 return cur.State == CsMatchState.SearchingLobby || cur.State == CsMatchState.WaitingOpponent;
             }
         }
+
+        // 观战让位的首次观测时刻: 防止观战标记因本地死房间残留导致自动回城无限让位
+        private float _watchYieldSince = -1f;
+        private const float WatchYieldMaxSeconds = 30f;
 
         // 只要发起了排队/建房/进房, 就刷新一次意图窗口
         private void MarkQueueIntent()
@@ -1198,8 +1294,16 @@ namespace PeakCSR
                 float waited = Time.realtimeSinceStartup - s.SettledAt;
                 if (waited < MatchSession.AutoReturnAfterSettleSeconds) return;
 
-                // 例外: 本机正在主动观战就让位, 但"点了匹配的观战者"不能算例外
-                if (PcsrLiveRaceGate.IsWatchingOthers() && !HasPendingMatchIntent()) return;
+                // 例外: 本机正在有效观看进行中的对局才让位, 最多让位 30 秒 (死房间观战标记不再无限让位)
+                if (PcsrLiveRaceGate.IsEffectivelyWatchingLiveRace() && !HasPendingMatchIntent())
+                {
+                    if (_watchYieldSince < 0f) _watchYieldSince = Time.realtimeSinceStartup;
+                    if (Time.realtimeSinceStartup - _watchYieldSince < WatchYieldMaxSeconds) return;
+                }
+                else
+                {
+                    _watchYieldSince = -1f;
+                }
 
                 PcsrLog.LogWarning("[PeakCSR] 结算完成已 " + (int)waited
                     + "s 仍未退房 (服务端 AutoEndMs 尚未到期)，强制执行返回主菜单。");
@@ -1255,6 +1359,20 @@ namespace PeakCSR
                     TearDownSession("race_closed");
                     PublishIdleStatus(CsrLoc.T("status.closed"));
                     NotifyStateChanged();
+                }
+                return;
+            }
+
+            // 房号守卫: 非当前会话房间的快照绝不写进会话 (换房过渡期由 JoinConvergeTarget 回调显式登记新房号)
+            if (!string.IsNullOrEmpty(s.InviteCode)
+                && !string.IsNullOrEmpty(race.InviteCode)
+                && !string.Equals(s.InviteCode, race.InviteCode, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!s.SwitchingRerollRoom && !s.RerollMigrating)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 忽略非当前会话房号的 RaceUpdated: 会话房="
+                        + s.InviteCode + ", 快照房=" + race.InviteCode);
+                    return;
                 }
                 return;
             }
@@ -1414,6 +1532,7 @@ namespace PeakCSR
                 Guardian.TickRetireLobby(s);
                 // VOID 未送达时持续补发, 且房主侧主动把掉线对手移出房间
                 Guardian.TickVoidResend(s);
+                Guardian.TickForfeitResend(s);
                 Guardian.TickHostOpponentRemoval(s);
                 // 收尾回主菜单也走全局管道
                 TickAutoReturnToMainMenu(s);
@@ -1537,7 +1656,7 @@ namespace PeakCSR
             if (s.State == CsMatchState.WaitingOpponent && s.OpponentVerified && !s.HostStartRequested)
             {
                 RaceInfo race = Gateway.CurrentRace;
-                if (race != null && race.RunnerCount >= 2)
+                if (race != null && PcsrLiveRaceGate.CountActiveRunners(race) >= 2)
                 {
                     s.HostStartRequested = true;
                     BeginStartCountdown(s);
