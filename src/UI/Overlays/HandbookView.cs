@@ -366,7 +366,8 @@ namespace PeakCSR
             flow.Paragraph(CsrLoc.T("handbook.quick.step2"));
             flow.Paragraph(CsrLoc.T("handbook.quick.step3"));
             flow.Paragraph(CsrLoc.T("handbook.quick.step4"));
-            flow.Paragraph(CsrLoc.T("handbook.quick.step5"), 19f, null, 30f);
+            flow.Paragraph(CsrLoc.T("handbook.quick.step5"));
+            flow.Paragraph(CsrLoc.T("handbook.quick.step6"), 19f, null, 30f);
 
             EndFlow(area, flow);
         }
@@ -386,15 +387,14 @@ namespace PeakCSR
                 double mult = EloEngine.GetModeMultiplier(PcsrRuleFormat.StandardAllPeak, ascent);
                 flow.AppendTableRow(name, mult.ToString("F2") + "x");
             }
-            // 单群系冲刺: 普通路线与火山/雾沼 (顶峰收尾) 两条口径
+            // 单群系冲刺: 按路线号分别列出 (1 海岸 / 2 雨林·森蕈 / 3 雪山·方山 / 4 火山·雾沼)
             int sprintAscent = 0;
-            flow.AppendTableRow(
-                CsrLoc.T("handbook.rules.mult.sprint"),
-                EloEngine.GetModeMultiplier(PcsrRuleFormat.BiomeSprint, sprintAscent).ToString("F2") + "x");
-            flow.AppendTableRow(
-                CsrLoc.T("handbook.rules.mult.sprint_summit"),
-                EloEngine.GetModeMultiplier(PcsrRuleFormat.BiomeSprint, sprintAscent, EloEngine.SummitRouteMin)
-                    .ToString("F2") + "x");
+            for (int route = 1; route <= EloEngine.SprintRouteMax; route++)
+            {
+                flow.AppendTableRow(
+                    CsrLoc.T("handbook.rules.mult.sprint_r" + route),
+                    EloEngine.GetModeMultiplier(PcsrRuleFormat.BiomeSprint, sprintAscent, route).ToString("F2") + "x");
+            }
             flow.Paragraph(CsrLoc.T("handbook.rules.mult.sprint_remap"));
             flow.Gap(12f);
 
@@ -416,7 +416,11 @@ namespace PeakCSR
 
             // 五、公平竞赛与防刷分机制
             flow.Paragraph(CsrLoc.T("handbook.rules.anti.title"), 22f, PeakWindowStyle.Heading, 12f, true);
-            flow.Paragraph(CsrLoc.T("handbook.rules.anti.body"), 19f, null, 30f);
+            flow.Paragraph(CsrLoc.T("handbook.rules.anti.body"));
+
+            // 六、全服聊天室、官方通告与高光播报
+            flow.Paragraph(CsrLoc.T("handbook.rules.social.title"), 22f, PeakWindowStyle.Heading, 12f, true);
+            flow.Paragraph(CsrLoc.T("handbook.rules.social.body"), 19f, null, 30f);
 
             EndFlow(area, flow);
         }
@@ -491,6 +495,73 @@ namespace PeakCSR
                     g.Slider(CsrLoc.T("handbook.set.vol.title"), CsrLoc.T("handbook.set.vol.desc"),
                         delegate { return plugin.SfxVolume.Value; },
                         delegate (float v) { plugin.SfxVolume.Value = v; });
+                }));
+
+            // 观战体验设置
+            flow.Advance(BuildSettingGroup(flow,
+                CsrLoc.T("handbook.set.sec.spectator"),
+                delegate (PcsrSettingsFlow g)
+                {
+                    if (plugin == null) return;
+                    g.Note(CsrLoc.T("handbook.set.spectator.hint"), 16f, PeakWindowStyle.TextMuted, 14f);
+
+                    g.Choice(CsrLoc.T("handbook.set.spec.dist.title"), CsrLoc.T("handbook.set.spec.dist.desc"),
+                        new string[] { "0 (FP)", "9", "15" },
+                        delegate
+                        {
+                            float v = plugin.SpectatorDefaultAttachDistance != null ? plugin.SpectatorDefaultAttachDistance.Value : 9f;
+                            if (v < 4.5f) return 0;
+                            if (v < 12f) return 1;
+                            return 2;
+                        },
+                        delegate (int i)
+                        {
+                            if (plugin.SpectatorDefaultAttachDistance != null)
+                            {
+                                plugin.SpectatorDefaultAttachDistance.Value = i == 0 ? 0f : (i == 1 ? 9f : 15f);
+                            }
+                        }, 88f);
+
+                    g.Toggle(CsrLoc.T("handbook.set.spec.ghost.title"), CsrLoc.T("handbook.set.spec.ghost.desc"),
+                        delegate { return plugin.SpectatorHideGhostAtZeroDistance == null || plugin.SpectatorHideGhostAtZeroDistance.Value; },
+                        delegate (bool v) { if (plugin.SpectatorHideGhostAtZeroDistance != null) plugin.SpectatorHideGhostAtZeroDistance.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.spec.fp.title"), CsrLoc.T("handbook.set.spec.fp.desc"),
+                        delegate { return plugin.SpectatorFirstPersonLook != null && plugin.SpectatorFirstPersonLook.Value; },
+                        delegate (bool v) { if (plugin.SpectatorFirstPersonLook != null) plugin.SpectatorFirstPersonLook.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.spec.hud.title"), CsrLoc.T("handbook.set.spec.hud.desc"),
+                        delegate { return plugin.SpectatorSyncNativeHud != null && plugin.SpectatorSyncNativeHud.Value; },
+                        delegate (bool v) { if (plugin.SpectatorSyncNativeHud != null) plugin.SpectatorSyncNativeHud.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.spec.hudsfx.title"), CsrLoc.T("handbook.set.spec.hudsfx.desc"),
+                        delegate { return plugin.SpectatorHudStaminaSfx != null && plugin.SpectatorHudStaminaSfx.Value; },
+                        delegate (bool v) { if (plugin.SpectatorHudStaminaSfx != null) plugin.SpectatorHudStaminaSfx.Value = v; });
+                }));
+
+            // 全服聊天室与播报设置
+            flow.Advance(BuildSettingGroup(flow,
+                CsrLoc.T("handbook.set.sec.chatroom"),
+                delegate (PcsrSettingsFlow g)
+                {
+                    if (plugin == null) return;
+                    g.Note(CsrLoc.T("handbook.set.chatroom.hint"), 16f, PeakWindowStyle.TextMuted, 14f);
+
+                    g.Toggle(CsrLoc.T("handbook.set.gchat.title"), CsrLoc.T("handbook.set.gchat.desc"),
+                        delegate { return plugin.EnableGlobalChat != null && plugin.EnableGlobalChat.Value; },
+                        delegate (bool v) { if (plugin.EnableGlobalChat != null) plugin.EnableGlobalChat.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.gsfx.title"), CsrLoc.T("handbook.set.gsfx.desc"),
+                        delegate { return plugin.EnableGlobalChatSfx != null && plugin.EnableGlobalChatSfx.Value; },
+                        delegate (bool v) { if (plugin.EnableGlobalChatSfx != null) plugin.EnableGlobalChatSfx.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.ghl.title"), CsrLoc.T("handbook.set.ghl.desc"),
+                        delegate { return plugin.EnableGlobalHighlightDisplay != null && plugin.EnableGlobalHighlightDisplay.Value; },
+                        delegate (bool v) { if (plugin.EnableGlobalHighlightDisplay != null) plugin.EnableGlobalHighlightDisplay.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.sharehl.title"), CsrLoc.T("handbook.set.sharehl.desc"),
+                        delegate { return plugin.EnableShareHighlights != null && plugin.EnableShareHighlights.Value; },
+                        delegate (bool v) { if (plugin.EnableShareHighlights != null) plugin.EnableShareHighlights.Value = v; });
                 }));
 
             flow.Advance(BuildSettingGroup(flow,
@@ -578,23 +649,46 @@ namespace PeakCSR
                 return;
             }
 
-            g.Note(CsrLoc.T("handbook.set.dev.preview"), 17f, PeakWindowStyle.Heading, 12f);
-            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.allpeak"),
-                delegate { PbBreakToast.ShowPreview(PbCategory.AllPeak); }, 260f);
-            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.ascent"),
-                delegate { PbBreakToast.ShowPreview(PbCategory.Ascent); }, 260f);
-            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.sprint"),
-                delegate { PbBreakToast.ShowPreview(PbCategory.SprintBiome); }, 260f);
-            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.segment"),
-                delegate { PbBreakToast.ShowPreview(PbCategory.BiomeSegment); }, 260f);
+            g.Note(CsrLoc.T("handbook.set.dev.behavior.group"), 16f, PeakWindowStyle.TextMuted, 8f);
+            g.ActionButtonGrid(new[]
+            {
+                CsrLoc.T("handbook.set.dev.behavior.warn"),
+                CsrLoc.T("handbook.set.dev.behavior.cool"),
+                CsrLoc.T("handbook.set.dev.behavior.marked_warn"),
+                CsrLoc.T("handbook.set.dev.behavior.marked_cool"),
+                CsrLoc.T("handbook.set.dev.behavior.malicious"),
+                CsrLoc.T("handbook.set.dev.broadcast")
+            }, new Action[]
+            {
+                delegate { BehaviorPenaltyToast.ShowPreview(0); },
+                delegate { BehaviorPenaltyToast.ShowPreview(1); },
+                delegate { BehaviorPenaltyToast.ShowPreview(2); },
+                delegate { BehaviorPenaltyToast.ShowPreview(3); },
+                delegate { BehaviorPenaltyToast.ShowPreview(4); },
+                delegate { BroadcastNoticeToast.ShowPreview(); }
+            }, 3);
 
-            // 纯体术样例: 验证玩法标签与标题样式
-            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.purebody_allpeak"),
-                delegate { PbBreakToast.ShowPreview(PbCategory.AllPeak, PcsrPlaystyle.PureBody); }, 260f);
-            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.purebody_ascent"),
-                delegate { PbBreakToast.ShowPreview(PbCategory.Ascent, PcsrPlaystyle.PureBody); }, 260f);
-            g.ActionButton(CsrLoc.T("handbook.set.dev.pb.purebody_segment"),
-                delegate { PbBreakToast.ShowPreview(PbCategory.BiomeSegment, PcsrPlaystyle.PureBody); }, 260f);
+            g.Gap(4f);
+            g.Note(CsrLoc.T("handbook.set.dev.preview"), 16f, PeakWindowStyle.TextMuted, 8f);
+            g.ActionButtonGrid(new[]
+            {
+                CsrLoc.T("handbook.set.dev.pb.allpeak"),
+                CsrLoc.T("handbook.set.dev.pb.ascent"),
+                CsrLoc.T("handbook.set.dev.pb.sprint"),
+                CsrLoc.T("handbook.set.dev.pb.segment"),
+                CsrLoc.T("handbook.set.dev.pb.purebody_allpeak"),
+                CsrLoc.T("handbook.set.dev.pb.purebody_ascent"),
+                CsrLoc.T("handbook.set.dev.pb.purebody_segment")
+            }, new Action[]
+            {
+                delegate { PbBreakToast.ShowPreview(PbCategory.AllPeak); },
+                delegate { PbBreakToast.ShowPreview(PbCategory.Ascent); },
+                delegate { PbBreakToast.ShowPreview(PbCategory.SprintBiome); },
+                delegate { PbBreakToast.ShowPreview(PbCategory.BiomeSegment); },
+                delegate { PbBreakToast.ShowPreview(PbCategory.AllPeak, PcsrPlaystyle.PureBody); },
+                delegate { PbBreakToast.ShowPreview(PbCategory.Ascent, PcsrPlaystyle.PureBody); },
+                delegate { PbBreakToast.ShowPreview(PbCategory.BiomeSegment, PcsrPlaystyle.PureBody); }
+            }, 3);
         }
 
         private void OnDevPasswordCommit(string value)
@@ -698,7 +792,9 @@ namespace PeakCSR
             // ---- 免责声明 ----
             flow.Paragraph(CsrLoc.T("handbook.about.notice.title"), 22f, PeakWindowStyle.Heading, 12f, true);
             flow.Paragraph(CsrLoc.T("handbook.about.notice.affiliation"));
-            flow.Paragraph(CsrLoc.T("handbook.about.notice.sfx"), 19f, null, 30f);
+            flow.Paragraph(CsrLoc.T("handbook.about.notice.sfx"));
+            flow.LinkRow(CsrLoc.T("handbook.about.notice.credits"), GitHubUrl + "/blob/main/docs/THIRD_PARTY_NOTICES.md");
+            flow.Gap(24f);
 
             EndFlow(area, flow);
         }
