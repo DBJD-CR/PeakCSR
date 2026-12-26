@@ -1,6 +1,6 @@
 # PeakCSR 云端全服天梯（Cloudflare Worker + D1）保姆级部署教程 🐾
 
-无需购买任何服务器、无需域名、无需绑定信用卡，只需 **3 分钟** 即可在 Cloudflare 免费开通支持**「双端签名共识 + 原版 RaceService 交叉验证」**的全服天梯后端！
+无需购买任何服务器、无需域名、无需绑定信用卡，只需 **3 分钟** 即可在 Cloudflare 免费开通全服天梯后端！
 
 ---
 
@@ -22,7 +22,7 @@
 > 评分参数直接 import 仓库根目录的 [`shared/rating-rules.json`](../shared/rating-rules.json)
 > 单一事实源，因此推荐用 wrangler 命令行部署（在线编辑器无法粘贴多文件模块）。
 
-**方式 A：wrangler 命令行（推荐）**
+**方式 A：wrangler 命令行（推荐）**：
 
 > `wrangler.toml` 被 `.gitignore` 忽略（里面含个人的 D1 `database_id`），
 > 所以全新 clone 的仓库里没有它。部署前先在 `cloudflare/` 下建一个：
@@ -38,9 +38,6 @@ binding = "DB"
 database_name = "peakcsr-db"
 database_id = "把第一步建库拿到的 ID 填这里"
 
-# 每 5 分钟落一次在线人数趋势快照 (/api/presence/trend)
-[triggers]
-crons = ["*/5 * * * *"]
 
 # 可选: Workers 原生限流绑定 (未配置时自动回落到 isolate 内存桶)
 # [[ratelimits]]
@@ -59,10 +56,6 @@ crons = ["*/5 * * * *"]
 # name = "ADMIN_LIMITER"
 # namespace_id = "1004"
 # simple = { limit = 5, period = 60 }
-# [[ratelimits]]
-# name = "PRESENCE_LIMITER"
-# namespace_id = "1005"
-# simple = { limit = 60, period = 60 }
 ```
 
 ```powershell
@@ -96,16 +89,18 @@ npx wrangler deploy src/index.js   # 显式入口, 不依赖 wrangler.toml 也�
 
 ---
 
-## 第三步补充：配置两个机密变量（强烈推荐）
+## 第三步补充：配置机密变量
 
 仓库是公开的，**所有密钥都必须用 Worker 的加密变量注入，绝不能写进代码**。
 
-在 Worker 详情页进入 **设置 (Settings)** -> **变量和机密 (Variables and Secrets)**，点击 **添加 (Add)** -> 类型选 **机密 (Secret)**，逐个添加：
+在 Worker 详情页进入 **设置 (Settings)** -> **变量和机密 (Variables and Secrets)**，点击 **添加 (Add)**：
 
 | 名称 | 用途 | 不配置的后果 |
 | --- | --- | --- |
-| `UPSTREAM_API_KEY` | 「原版 RANKED 后端交叉验证」通道，防止一方强退逃单 | 只走「双端签名共识」，双方都上报且胜利者一致才结算 |
-| `ADMIN_TOKEN` | 后台后门 `/api/admin`，人工处理恶意拔线 / 误判纠正 | `/api/admin` 全部返回 403，后门关闭 |
+| `PCSR_RANKED_API_KEY` | （可选，普通变量/机密均可）Worker 向 VPS `/internal/races/{code}` 回查房态时的 `X-API-Key`；默认与客户端公开 key 一致，只有你在 VPS 自定义了 `PCSR_RANKED_API_KEY` 环境变量时才需要覆盖 | 使用默认公开 key 回查 VPS |
+| `ADMIN_TOKEN` | （机密）后台后门 `/api/admin`，人工处理恶意拔线 / 误判纠正 | `/api/admin` 全部返回 403，后门关闭 |
+
+> 旧的 `UPSTREAM_API_KEY`（回查原版 RANKED `followme-peak.ddns.net`）已不再使用：结算交叉验证已改为回查我们自己的 VPS Go 房态快照（含完赛 `totalMs` 比对、投降/阵亡 `finishReason`、离房 `removed` 墓碑与 30 分钟归档），原版 RANKED 炸服不再影响 PCSR 结算核验。
 
 添加完点击 **部署 (Deploy)**。
 
@@ -181,8 +176,8 @@ DROP TABLE IF EXISTS admin_audit;
 | `/api/matches/recent` | `limit`(档位 5/20/40/100, 默认20) | 全服公开战报流（已过滤作废局） |
 | `/api/stats` | 无 | 全服概览：玩家数 / 总局数 / 近24h对局 / 平均ELO |
 | `/api/search` | `q`(2~32 字符) | 按昵称或 Steam 名模糊搜索玩家 |
-| `/api/presence/summary` | 无 | 全服实时在线聚合人数 |
-| `/api/presence/trend` | `hours`(1~72, 默认24) | 5 分钟粒度在线人数趋势 |
+| `/api/presence/summary` | 无 | 透明代理到 VPS Go 的实时在线聚合 |
+| `/api/presence/trend` | `hours`(1~72, 默认24) | 透明代理到 VPS Go 的 5 分钟粒度在线人数趋势（本地 JSON 持久化） |
 | `/api/version` | 无 | 模组版本公告：`latest` / `minSupported` / `protocolVersion` |
 | `/api/endpoints` | 无 | 模组接入点下发：`relays` / `primary` / `fallback`，客户端靠它换通道而无需发新版 |
 
@@ -209,6 +204,9 @@ Invoke-RestMethod -Uri "https://你的地址/api/admin" -Method Post `
 | --- | --- | --- |
 | `recent` | `limit`（可选，默认 20） | 列出最近结算的对局，用来找要作废的 `matchKey` |
 | `void` | `matchKey`，或 `inviteCode` + `seed` | 作废某场对局，回滚双方 ELO 与胜负场次 |
+| `void-batch` | `steamIds`（两人时只回滚彼此交手）、`matchKeys`（可选）、`sinceMs`/`untilMs`（可选）、`dryRun`（默认 `true`，传 `false` 执行） | 批量作废并按时间从新到旧回滚 |
+| `send-message` | `steamId`、`title`、`body`（可选 `type`、`markdown`、`expiresInDays`） | 给指定玩家的游戏内收件箱投递定向系统邮件（只通知，不封禁） |
+| `list-messages` | `steamId`（可选） | 查看已投递的定向邮件 |
 | `set-elo` | `steamId`、`elo` | 直接改某人的 ELO（会同时更新 Peak） |
 | `list-pbs` | `steamId` | 列出某人的全部 PB，定位要修的 `category`/`subKey` |
 | `delete-pb` | `steamId`、`category`、`subKey`（可选） | 删除某人的 PB（不传 `subKey` 则删该类别全部） |
