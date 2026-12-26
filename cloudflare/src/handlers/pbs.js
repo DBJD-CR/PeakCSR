@@ -150,13 +150,48 @@ export async function handlePbsPost(body, env) {
     return jsonResp({ ok: true, status: "empty", applied: 0 }, 200);
   }
 
+  // 变速局 PB 拦截: 若 PB 关联的种子(seed)对局存在 clock_speedup 标记或 clock_ratio 偏离 1.0±5%,
+  // 则拒绝该条 PB 入库 (正常未登顶的赛段 PB 不受影响, 只挡变速证据确凿的局)
+  // 走 idx_settled_seed 索引分片查询, 避免 D1 单语句 100 绑定参数上限与全表扫
+  let cleanEntries = entries;
+  try {
+    const seeds = [];
+    for (const e of entries) if (e.seed > 0 && seeds.indexOf(e.seed) < 0) seeds.push(e.seed);
+    const badSeeds = new Set();
+    for (let start = 0; start < seeds.length; start += 40) {
+      const slice = seeds.slice(start, start + 40);
+      const placeholders = slice.map(function () { return "?"; }).join(",");
+      const badSeedRows = await env.DB.prepare(
+        `SELECT DISTINCT s.seed FROM settled_matches s
+         WHERE s.seed IN (${placeholders})
+           AND EXISTS (
+             SELECT 1 FROM match_integrity mi
+             WHERE mi.match_key = s.match_key
+               AND mi.submitter_steam_id = ?
+               AND (mi.reason LIKE '%clock_speedup%' OR ABS(mi.clock_ratio - 1.0) > 0.05)
+           )`,
+      ).bind(...slice, steamId).all();
+      for (const r of badSeedRows.results || []) badSeeds.add(Number(r.seed));
+    }
+    if (badSeeds.size > 0) {
+      cleanEntries = entries.filter(function (e) { return !badSeeds.has(Number(e.seed)); });
+      console.warn(`[pbs] 拒绝变速对局产出的 PB steamId=${steamId} filtered=${entries.length - cleanEntries.length}`);
+    }
+  } catch (err) {
+    console.warn("[pbs] 变速 PB 复核异常(放行): " + (err && err.message ? err.message : err));
+  }
+
+  if (cleanEntries.length === 0) {
+    return jsonResp({ ok: true, status: "rejected_speedhack", applied: 0 }, 200);
+  }
+
   const now = Date.now();
   // 每条 PB 合并为单条原子 UPSERT (含 playstyle 复合主键):
   //   - PB 成绩列只在 excluded.time_ms < player_pbs.time_ms 时覆盖;
   //     更新时客户端没带 achievedAt(0) 则保留库里原有达成时间, 首次插入才回退为 now
   //   - finishes/total_ms 只在 excluded.finishes > player_pbs.finishes 时单调推进
   //   - WHERE 守卫保证两项都无变化时 0 磁盘写
-  const statements = entries.map(function (e) {
+  const statements = cleanEntries.map(function (e) {
     const insertAchievedAt = e.achievedAt > 0 ? e.achievedAt : now;
     return env.DB.prepare(
       `INSERT INTO player_pbs (steam_id, category, sub_key, playstyle, time_ms, level_index, seed, ascent, format, achieved_at, finishes, total_ms)
@@ -192,5 +227,5 @@ export async function handlePbsPost(body, env) {
   });
 
   await env.DB.batch(statements);
-  return jsonResp({ ok: true, status: "updated", applied: entries.length }, 200);
+  return jsonResp({ ok: true, status: "updated", applied: cleanEntries.length }, 200);
 }
