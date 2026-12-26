@@ -14,10 +14,11 @@ namespace PeakCSR
     public sealed class LocalReportArchive
     {
         private const int MaxEntries = 1000;
-        // v2 增补了 ELO 明细字段; v3 增补止步比例 (fraction)
-        private const int CurrentVersion = 3;
+        // v2 增补了 ELO 明细字段; v3 增补止步比例 (fraction); v4 增补完赛/作废原因码与异常摘要
+        private const int CurrentVersion = 4;
         private const int MinSupportedVersion = 1;
         private const string FileName = "report_archive.json";
+        private string _ownerSteamId = "";
 
         private sealed class SplitDto
         {
@@ -34,6 +35,8 @@ namespace PeakCSR
             // 未到达时的段内爬升比例: 不落盘回看就只能退化成"未到达"
             [JsonProperty("myf")] public float MyFraction;
             [JsonProperty("oppf")] public float OppFraction;
+            [JsonProperty("nc", DefaultValueHandling = DefaultValueHandling.Ignore)] public bool MyNoCampfire;
+            [JsonProperty("onc", DefaultValueHandling = DefaultValueHandling.Ignore)] public bool OppNoCampfire;
         }
 
         private sealed class ReportDto
@@ -45,6 +48,7 @@ namespace PeakCSR
             [JsonProperty("won")] public bool Won;
             [JsonProperty("void")] public bool IsVoid;
             [JsonProperty("reason")] public string Reason;
+            [JsonProperty("localDetail")] public string LocalDetail;
             [JsonProperty("oppName")] public string OpponentName;
             [JsonProperty("oppElo")] public int OpponentElo;
             [JsonProperty("lv")] public int LevelIndex;
@@ -72,8 +76,45 @@ namespace PeakCSR
             [JsonProperty("oppMs")] public long OppTotalMs;
             [JsonProperty("myProg")] public float MyProgress;
             [JsonProperty("oppProg")] public float OppProgress;
+            [JsonProperty("ne", DefaultValueHandling = DefaultValueHandling.Ignore)] public long NadirEntryMs;
+            [JsonProperty("one", DefaultValueHandling = DefaultValueHandling.Ignore)] public long OppNadirEntryMs;
             [JsonProperty("at")] public long CreatedAtMs;
+            [JsonProperty("endReason")] public string EndReason;
+            [JsonProperty("voidCode")] public string VoidCode;
+            [JsonProperty("verifyMethod")] public string VerifyMethod;
+            [JsonProperty("antiBoostWeight")] public double? AntiBoostWeight;
+            [JsonProperty("integrity")] public IntegrityDto Integrity;
+            [JsonProperty("softKinds")] public string[] SoftExploitKinds;
+            [JsonProperty("cloudIntegrity")] public List<CloudIntegrityDto> CloudIntegrity;
             [JsonProperty("splits")] public List<SplitDto> Splits;
+        }
+
+        // 归档紧凑序列化 ( Newtonsoft 直接内联 MatchIntegritySummary 即可, 但为兼容与瘦身用显式小 DTO 只存判定相关字段 )
+        private sealed class IntegrityDto
+        {
+            [JsonProperty("p")] public bool Present;
+            [JsonProperty("r")] public string Reason = "";
+            [JsonProperty("e")] public string[] ExploitKinds;
+            [JsonProperty("f")] public string[] ForeignItemSamples;
+            [JsonProperty("cs")] public string[] ConsoleSamples;
+            [JsonProperty("s")] public bool Suspicious;
+            [JsonProperty("b")] public bool Blocking;
+            [JsonProperty("cr")] public double ClockRatio = 1.0;
+            [JsonProperty("ft")] public int FlaggedTicks;
+            [JsonProperty("tt")] public int TotalTicks;
+            [JsonProperty("ge")] public long GameElapsedMs;
+            [JsonProperty("re")] public long RealElapsedMs;
+        }
+
+        private sealed class CloudIntegrityDto
+        {
+            [JsonProperty("id")] public string SubmitterSteamId = "";
+            [JsonProperty("self")] public bool IsSelf;
+            [JsonProperty("r")] public string Reason = "";
+            [JsonProperty("e")] public string ExploitKinds = "";
+            [JsonProperty("cs")] public string ConsoleSamples = "";
+            [JsonProperty("s")] public bool Suspicious;
+            [JsonProperty("b")] public bool Blocking;
         }
 
         private sealed class FileDto
@@ -83,10 +124,11 @@ namespace PeakCSR
         }
 
         private readonly List<ReportDto> _reports = new List<ReportDto>();
-        private bool _loaded;
 
-        // 数据放 config: plugins 目录是部署产物, 升级时会被整体清理
-        private static string SavePath { get { return PcsrDataPaths.Resolve(FileName); } }
+        private static string SavePath(string steamId)
+        {
+            return PcsrDataPaths.ResolvePlayer(FileName, steamId);
+        }
 
         public static LocalReportArchive Instance { get; private set; }
 
@@ -94,7 +136,37 @@ namespace PeakCSR
         {
             if (Instance != null) return;
             Instance = new LocalReportArchive();
-            Instance.Load();
+            Instance.EnsureLoaded();
+        }
+
+        // Steam 身份就绪或换号时切换到对应玩家的归档目录; 返回是否已绑定有效身份
+        public bool EnsureLoaded()
+        {
+            string current = "";
+            try { current = RankedPeak.Services.SteamIdentity.GetSteamId64() ?? ""; } catch { }
+            current = current.Trim();
+            if (current.Length == 0) return false;
+            if (string.Equals(_ownerSteamId, current, StringComparison.Ordinal)) return true;
+
+            _reports.Clear();
+            _ownerSteamId = current;
+            BackupLegacyArchiveOnce();
+            Load();
+            return true;
+        }
+
+        private void BackupLegacyArchiveOnce()
+        {
+            try
+            {
+                string legacy = PcsrDataPaths.Resolve(FileName);
+                if (File.Exists(legacy))
+                {
+                    string bak = legacy + ".shared_legacy.bak";
+                    if (!File.Exists(bak)) File.Copy(legacy, bak, false);
+                }
+            }
+            catch { }
         }
 
         // 归档键: 与云端 match_key 同构 (房间号|种子), 双方一致
@@ -106,6 +178,7 @@ namespace PeakCSR
         public void Append(CsrPostMatchData data)
         {
             if (data == null) return;
+            if (!EnsureLoaded()) return;
             // 作废局也存, 回看时能看到"本局作废"的完整信息
             string code = data.InviteCode ?? "";
             if (string.IsNullOrEmpty(code)) return;
@@ -139,6 +212,7 @@ namespace PeakCSR
                 Won = data.IWon,
                 IsVoid = data.IsVoid,
                 Reason = data.Reason ?? "",
+                LocalDetail = data.LocalDetail ?? "",
                 OpponentName = data.OpponentName ?? "",
                 OpponentElo = data.OpponentElo,
                 LevelIndex = data.LevelIndex,
@@ -162,6 +236,15 @@ namespace PeakCSR
                 OppTotalMs = data.OppTotalMs,
                 MyProgress = data.MyProgress,
                 OppProgress = data.OppProgress,
+                NadirEntryMs = data.NadirEntryMs,
+                OppNadirEntryMs = data.OppNadirEntryMs,
+                EndReason = data.EndReason ?? "",
+                VoidCode = data.VoidCode ?? "",
+                VerifyMethod = data.VerifyMethod ?? "",
+                AntiBoostWeight = data.AntiBoostWeight,
+                SoftExploitKinds = data.SoftExploitKinds,
+                Integrity = PackIntegrity(data.Integrity),
+                CloudIntegrity = PackCloudIntegrity(data.CloudIntegrity),
                 // 优先用快照自带的真实发生时刻, 缺失时(老调用方)再退回当前时间
                 CreatedAtMs = data.CreatedAtMs > 0
                     ? data.CreatedAtMs
@@ -187,7 +270,9 @@ namespace PeakCSR
                         OppEstimated = row.OppEstimated,
                         OppReached = row.OppReached,
                         MyFraction = row.MyFraction,
-                        OppFraction = row.OppFraction
+                        OppFraction = row.OppFraction,
+                        MyNoCampfire = row.MyNoCampfire,
+                        OppNoCampfire = row.OppNoCampfire
                     });
                 }
             }
@@ -198,6 +283,7 @@ namespace PeakCSR
         public List<CsrPostMatchData> ExportAll()
         {
             List<CsrPostMatchData> result = new List<CsrPostMatchData>();
+            if (!EnsureLoaded()) return result;
             for (int i = 0; i < _reports.Count; i++)
             {
                 CsrPostMatchData data = ToPostMatch(_reports[i]);
@@ -209,6 +295,7 @@ namespace PeakCSR
         // 查本地是否有该局完整战报, 命中则投影成回看用数据
         public CsrReportLookup TryFind(string inviteCode, int seed)
         {
+            if (!EnsureLoaded()) return CsrReportLookup.Miss();
             for (int i = 0; i < _reports.Count; i++)
             {
                 ReportDto r = _reports[i];
@@ -228,6 +315,9 @@ namespace PeakCSR
                 IWon = r.Won,
                 IsVoid = r.IsVoid,
                 Reason = r.Reason ?? "",
+                // 旧版归档只有 Reason (当时存的是本地中文详细句): 放到 LocalDetail 供括号补充展示
+                LocalDetail = !string.IsNullOrEmpty(r.LocalDetail) ? r.LocalDetail
+                    : (r.EndReason == null && !string.IsNullOrEmpty(r.Reason) && r.Reason.IndexOf(':') < 0 ? r.Reason : ""),
                 OpponentName = r.OpponentName ?? "",
                 OpponentElo = r.OpponentElo,
                 InviteCode = r.InviteCode ?? "",
@@ -257,9 +347,19 @@ namespace PeakCSR
                 OppTotalMs = r.OppTotalMs,
                 MyProgress = r.MyProgress,
                 OppProgress = r.OppProgress,
+                NadirEntryMs = r.NadirEntryMs,
+                OppNadirEntryMs = r.OppNadirEntryMs,
+                EndReason = r.EndReason ?? "",
+                VoidCode = r.VoidCode ?? "",
+                VerifyMethod = r.VerifyMethod ?? "",
+                AntiBoostWeight = r.AntiBoostWeight.HasValue ? r.AntiBoostWeight.Value : InferLegacyAntiBoostWeight(r),
+                SoftExploitKinds = r.SoftExploitKinds ?? new string[0],
+                Integrity = UnpackIntegrity(r.Integrity),
                 // 还原原始发生时刻: 历史重扫据此写回正确的 PB 达成时间, 而不是"今天"
                 CreatedAtMs = r.CreatedAtMs
             };
+            List<CloudIntegrityEntry> restoredCloud = UnpackCloudIntegrity(r.CloudIntegrity);
+            data.CloudIntegrity.AddRange(restoredCloud);
 
             if (r.Splits != null)
             {
@@ -281,7 +381,9 @@ namespace PeakCSR
                         OppEstimated = s.OppEstimated,
                         OppReached = s.OppReached,
                         OppFraction = s.OppFraction,
-                        IsFinal = i == r.Splits.Count - 1
+                        MyNoCampfire = s.MyNoCampfire || i == r.Splits.Count - 1 || string.Equals(s.Key, "NADIR", StringComparison.Ordinal),
+                        OppNoCampfire = s.OppNoCampfire || i == r.Splits.Count - 1 || string.Equals(s.Key, "NADIR", StringComparison.Ordinal),
+                        IsFinal = i == r.Splits.Count - 1 || string.Equals(s.Key, "NADIR", StringComparison.Ordinal)
                     };
                     data.Splits.Add(row);
                 }
@@ -289,14 +391,107 @@ namespace PeakCSR
             return data;
         }
 
+        private static double InferLegacyAntiBoostWeight(ReportDto r)
+        {
+            if (r == null || r.IsVoid || !r.IsRatedMatch) return 0.0;
+            string note = r.AntiBoostNote ?? "";
+            if (note.Contains("antiboost.") || note.IndexOf("0 ELO", StringComparison.OrdinalIgnoreCase) >= 0
+                || note.Contains("不计 ELO") || note.Contains("不计分")) return 0.0;
+            if (note.IndexOf("减半", StringComparison.Ordinal) >= 0 || note.IndexOf("weight", StringComparison.OrdinalIgnoreCase) >= 0)
+                return 0.5;
+            return 1.0;
+        }
+
+        private static IntegrityDto PackIntegrity(MatchIntegritySummary s)
+        {
+            if (s == null) return null;
+            return new IntegrityDto
+            {
+                Present = s.Present,
+                Reason = s.Reason ?? "",
+                ExploitKinds = s.ExploitKinds,
+                ForeignItemSamples = s.ForeignItemSamples,
+                ConsoleSamples = s.ConsoleSamples,
+                Suspicious = s.Suspicious,
+                Blocking = s.Blocking,
+                ClockRatio = s.ClockRatio,
+                FlaggedTicks = s.FlaggedTicks,
+                TotalTicks = s.TotalTicks,
+                GameElapsedMs = s.GameElapsedMs,
+                RealElapsedMs = s.RealElapsedMs
+            };
+        }
+
+        private static MatchIntegritySummary UnpackIntegrity(IntegrityDto d)
+        {
+            if (d == null) return null;
+            return new MatchIntegritySummary
+            {
+                Present = d.Present,
+                Reason = d.Reason ?? "",
+                ExploitKinds = d.ExploitKinds ?? new string[0],
+                ForeignItemSamples = d.ForeignItemSamples ?? new string[0],
+                ConsoleSamples = d.ConsoleSamples ?? new string[0],
+                Suspicious = d.Suspicious,
+                Blocking = d.Blocking,
+                ClockRatio = d.ClockRatio,
+                FlaggedTicks = d.FlaggedTicks,
+                TotalTicks = d.TotalTicks,
+                GameElapsedMs = d.GameElapsedMs,
+                RealElapsedMs = d.RealElapsedMs
+            };
+        }
+
+        private static List<CloudIntegrityDto> PackCloudIntegrity(List<CloudIntegrityEntry> list)
+        {
+            if (list == null || list.Count == 0) return null;
+            List<CloudIntegrityDto> result = new List<CloudIntegrityDto>();
+            for (int i = 0; i < list.Count; i++)
+            {
+                CloudIntegrityEntry c = list[i];
+                if (c == null) continue;
+                result.Add(new CloudIntegrityDto
+                {
+                    SubmitterSteamId = c.SubmitterSteamId,
+                    IsSelf = c.IsSelf,
+                    Reason = c.Reason,
+                    ExploitKinds = c.ExploitKinds,
+                    ConsoleSamples = c.ConsoleSamples,
+                    Suspicious = c.Suspicious,
+                    Blocking = c.Blocking
+                });
+            }
+            return result.Count > 0 ? result : null;
+        }
+
+        private static List<CloudIntegrityEntry> UnpackCloudIntegrity(List<CloudIntegrityDto> list)
+        {
+            List<CloudIntegrityEntry> result = new List<CloudIntegrityEntry>();
+            if (list == null) return result;
+            for (int i = 0; i < list.Count; i++)
+            {
+                CloudIntegrityDto c = list[i];
+                if (c == null) continue;
+                result.Add(new CloudIntegrityEntry
+                {
+                    SubmitterSteamId = c.SubmitterSteamId ?? "",
+                    IsSelf = c.IsSelf,
+                    Reason = c.Reason ?? "",
+                    ExploitKinds = c.ExploitKinds ?? "",
+                    ConsoleSamples = c.ConsoleSamples ?? "",
+                    Suspicious = c.Suspicious,
+                    Blocking = c.Blocking
+                });
+            }
+            return result;
+        }
+
         private void Load()
         {
-            if (_loaded) return;
-            _loaded = true;
             try
             {
-                string path = SavePath;
-                if (!File.Exists(path)) return;
+                string path = SavePath(_ownerSteamId);
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
                 FileDto dto = JsonConvert.DeserializeObject<FileDto>(File.ReadAllText(path));
                 if (dto == null || dto.Reports == null) return;
                 // 低版本仍然可读: 缺失的明细字段反序列化后为 0/默认值,
@@ -316,7 +511,9 @@ namespace PeakCSR
 
         private void Save()
         {
-            string path = PcsrDataPaths.PrepareSave(FileName);
+            if (!EnsureLoaded()) return;
+            string path = PcsrDataPaths.PrepareSavePlayer(FileName, _ownerSteamId);
+            if (string.IsNullOrEmpty(path)) return;
             string tmpPath = path + ".tmp";
             try
             {
