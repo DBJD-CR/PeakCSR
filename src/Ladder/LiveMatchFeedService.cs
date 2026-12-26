@@ -22,8 +22,12 @@ namespace PeakCSR
         public static LiveMatchFeedService Instance { get; private set; }
 
         private const string SharedCloudSalt = "PEAKCSR_CLOUD_V1_2026";
-        private const float ActivePushIntervalSeconds = 2.5f;
+        // 基础心跳与曲线采样间隔 (1.5s): 与服务端 curveBaseGapMs 及网页 CURVE_SAMPLE_GAP_MS 对齐
+        private const float ActivePushIntervalSeconds = 1.5f;
         private const float MinEventPushIntervalSeconds = 0.6f;
+        private const float MinPushIntervalByGuardSeconds = 6f;
+        private float _minPushIntervalSeconds = MinEventPushIntervalSeconds;
+        private float _activePushIntervalSeconds = ActivePushIntervalSeconds;
         private const float SpectatorPushIntervalSeconds = 15f;
         private const int RequestTimeoutSeconds = 5;
         private static readonly float[] RetryBackoffSeconds = { 5f, 15f, 30f, 60f };
@@ -37,12 +41,12 @@ namespace PeakCSR
         private float _nextAffSampleAt;
         private int _consecutiveFailures;
 
-        // 上次上报的状态指纹: 变化时立刻触发 0 延迟补推 (受 MinEventPushIntervalSeconds 防抖与失败退避约束)
+        // 上次上报的事件指纹 (不含纯进度): 变化时立刻触发快速补推 (受 MinEventPushIntervalSeconds 防抖与失败退避约束)
         private string _lastRoomCode = "";
         private string _lastPhase = "";
         private string _lastEventSig = "";
+        private string _lastHardEventSig = "";
         private string _ackedFinishedRoomCode = "";
-        private int _lastReportedProgressBucket = -1;
 
         // 遥测采样缓存: CaptureTelemetry 涉及反射读背包/体征, 不能每帧跑
         private LiveTelemetrySnapshot _snapCache;
@@ -55,6 +59,8 @@ namespace PeakCSR
         private MatchSession _lastEventSession;
         private bool _lastSelfDown;
         private int _lastSelfPetPct;
+        private MatchSession _segmentWeightsSession;
+        private JArray _segmentWeightsCache;
 
         public void Initialize(PlayerProfileBridge profile)
         {
@@ -151,7 +157,6 @@ namespace PeakCSR
             {
                 _ackedFinishedRoomCode = "";
                 _lastEventSig = "";
-                _lastReportedProgressBucket = -1;
                 _lastEventSession = null;
                 _lastSelfDown = false;
                 _lastSelfPetPct = 0;
@@ -170,14 +175,14 @@ namespace PeakCSR
                 return;
             }
 
-            // 每 ~0.5s 采样一次本机浮点异常增量与昏迷次数 (比 2.5s 网络推送更精准, 避免漏掉短暂异常跳升)
+            // 每 ~0.5s 采样一次本机浮点异常增量与昏迷次数 (比 1.5s 网络推送更精准, 避免漏掉短暂异常跳升)
             if ((phase == "running" || phase == "finishing") && now >= _nextAffSampleAt)
             {
                 _nextAffSampleAt = now + 0.5f;
                 SampleSelfAfflictionStats(s);
             }
 
-            // 遥测采集限频到 0.2s: 2.5s 推送节奏下完全够用, 彻底消除每帧反射读背包/体征的开销
+            // 遥测采集限频到 0.2s: 1.5s 推送节奏下完全够用, 彻底消除每帧反射读背包/体征的开销
             bool snapFresh = ReferenceEquals(s, _snapCacheSession)
                 && string.Equals(phase, _snapCachePhase, StringComparison.Ordinal)
                 && now - _snapCacheAt < TelemetrySampleSeconds;
@@ -231,29 +236,38 @@ namespace PeakCSR
                 return;
             }
 
-            int progBucket = Mathf.RoundToInt(snap.Progress * 200f); // 每 0.5% 进度变动感知一次
-
-            bool importantChanged =
+            // 纯进度变化走 1.5s 基础心跳, 保证曲线点距均匀; 仅死亡/倒地/打卡/切群系/体征/阶段等事件走 0.6s 快推
+            bool hardEventChanged =
                 !string.Equals(roomCode, _lastRoomCode, StringComparison.OrdinalIgnoreCase)
                 || phase != _lastPhase
                 || (phase == "finished" && !finishedAcked)
-                || !string.Equals(snap.EventSignature, _lastEventSig, StringComparison.Ordinal)
-                || (phase == "running" && Math.Abs(progBucket - _lastReportedProgressBucket) >= 2);
+                || !string.Equals(snap.HardEventSignature, _lastHardEventSig, StringComparison.Ordinal);
+            bool softChanged = !string.Equals(snap.EventSignature, _lastEventSig, StringComparison.Ordinal);
 
-            if (importantChanged)
+            if (hardEventChanged)
             {
-                if (now - _lastSentAt < MinEventPushIntervalSeconds && phase != "finished") return;
+                // 死亡/倒地/石化/登顶/分段/换群系/背包切换走 0.6s 快推, 不受节能降频影响
+                if (now - _lastSentAt < _minPushIntervalSeconds && phase != "finished") return;
+            }
+            else if (softChanged)
+            {
+                // 纯体力/进度数值变化按基础心跳节奏发, 避免攀爬时因体力微变退化成 1s 内连推
+                if (now < _nextPushAt) return;
             }
             else if (now < _nextPushAt)
             {
                 return;
             }
 
+            float pushInterval = VpsTrafficGuard.LivePushIntervalSeconds(ActivePushIntervalSeconds);
+            _activePushIntervalSeconds = pushInterval;
+            _minPushIntervalSeconds = Mathf.Min(MinPushIntervalByGuardSeconds, MinEventPushIntervalSeconds * (pushInterval / ActivePushIntervalSeconds));
+
             JObject payload = BuildMatchPayload(s, mySteamId, roomCode, phase, snap);
             _lastEventSig = snap.EventSignature;
-            _lastReportedProgressBucket = progBucket;
+            _lastHardEventSig = snap.HardEventSignature;
 
-            Dispatch(liveBaseUrl, roomCode, phase, payload, ActivePushIntervalSeconds, now);
+            Dispatch(liveBaseUrl, roomCode, phase, payload, pushInterval, now);
         }
 
         private void Dispatch(string baseUrl, string roomCode, string phase, JObject payload, float baseInterval, float now)
@@ -284,6 +298,7 @@ namespace PeakCSR
                 req.timeout = RequestTimeoutSeconds;
 
                 yield return req.SendWebRequest();
+                try { VpsTrafficGuard.ObserveHeader(req.GetResponseHeader("X-PCSR-Traffic-Level")); } catch { }
                 ok = req.result == UnityWebRequest.Result.Success && req.responseCode >= 200 && req.responseCode < 300;
             }
 
@@ -320,7 +335,7 @@ namespace PeakCSR
                 return;
             }
             _retryAfterAt = 0f;
-            _nextPushAt = now + normalInterval;
+            _nextPushAt = now + Mathf.Max(normalInterval, VpsTrafficGuard.LivePushIntervalSeconds(ActivePushIntervalSeconds));
         }
 
         // 只往支持 Go 实时服务的节点发，绝不把高频实时包打到 Cloudflare Workers 消耗免费额度
@@ -456,6 +471,8 @@ namespace PeakCSR
                 ["sig"] = SignPush(roomCode, steamId, phase, ts)
             };
             if (_profile != null) root["games"] = _profile.TotalGames;
+            // 开局宝石类型: 仅在客户端已从雕像预测出来后上报, 未预测则不报
+            if (s.SeedType >= 0) root["seedType"] = s.SeedType;
 
             if (startedAtMs > 0) root["startedAtMs"] = startedAtMs;
             if (!string.IsNullOrEmpty(snap.CurrentBiome)) root["biome"] = snap.CurrentBiome;
@@ -463,6 +480,23 @@ namespace PeakCSR
             if (snap.StaminaJson != null) root["stamina"] = snap.StaminaJson;
             if (snap.InvJson != null) root["inv"] = snap.InvJson;
             if (snap.SplitsJson != null && snap.SplitsJson.Count > 0) root["splits"] = snap.SplitsJson;
+            if (s.NadirEntryMs > 0L) root["nadirEntryMs"] = s.NadirEntryMs;
+            if (!ReferenceEquals(_segmentWeightsSession, s))
+            {
+                _segmentWeightsSession = s;
+                _segmentWeightsCache = null;
+            }
+            if (_segmentWeightsCache == null && s.CurrentSegmentPlan != null && s.CurrentSegmentPlan.Valid)
+            {
+                int[] sw = PostMatchReportFactory.BuildSegmentWeights(s.CurrentSegmentPlan, s.BuildRouteSegments());
+                if (sw != null && sw.Length >= 2)
+                {
+                    JArray wArr = new JArray();
+                    for (int wi = 0; wi < sw.Length; wi++) wArr.Add(sw[wi]);
+                    _segmentWeightsCache = wArr;
+                }
+            }
+            if (_segmentWeightsCache != null) root["segmentWeights"] = _segmentWeightsCache;
             AffStatsDto affStats = s.AffStats != null ? s.AffStats.ExportSelf() : null;
             if (affStats != null)
             {
@@ -509,6 +543,7 @@ namespace PeakCSR
                 if (s.OppPeakMs > 0) hint["peakMs"] = s.OppPeakMs;
                 JArray oppSplits = ExportSplitsArray(s, s.OpponentSteamId);
                 if (oppSplits != null && oppSplits.Count > 0) hint["splits"] = oppSplits;
+                if (s.OppNadirEntryMs > 0L) hint["nadirEntryMs"] = s.OppNadirEntryMs;
                 root["oppHint"] = hint;
             }
 
@@ -597,6 +632,7 @@ namespace PeakCSR
             public JObject InvJson;
             public JArray SplitsJson;
             public string EventSignature;
+            public string HardEventSignature;
         }
 
         private static void SampleSelfAfflictionStats(MatchSession s)
@@ -675,12 +711,12 @@ namespace PeakCSR
                     st["st"] = new JObject { ["inj"] = Mathf.Clamp(100 - healthPct, 0, 100) };
                 }
                 snap.StaminaJson = st;
-                staminaSig = mainPct + ":" + healthPct;
             }
 
             int splitCount = snap.SplitsJson != null ? snap.SplitsJson.Count : 0;
-            snap.EventSignature = phase + "|" + snap.Down + "|" + s.SelfDeaths + "|" + s.SelfPeakMs + "|" + s.OppPeakMs
-                + "|" + splitCount + "|" + snap.CurrentBiome + "|" + invSig + "|" + staminaSig;
+            snap.HardEventSignature = phase + "|" + snap.Down + "|" + s.SelfDeaths + "|" + s.SelfPeakMs + "|" + s.OppPeakMs
+                + "|" + splitCount + "|" + snap.CurrentBiome + "|" + invSig + "|st" + s.SeedType;
+            snap.EventSignature = snap.HardEventSignature + "|" + staminaSig;
             return snap;
         }
 
@@ -700,24 +736,62 @@ namespace PeakCSR
         }
 
         // 当前场景所在段, 仅上报玩家已经身处其中的群系, 不剧透后续未到达段
+        // 注意: 城塞与雾沼共用 BiomeType.Swamp, 熔炉与火山共用 BiomeType.Volcano,
+        // 绝不能用 map.segments[cur].biome 去匹配 progressPoints (会把城塞误报成雾沼, 熔炉误报成火山)
         private static string ResolveSceneCurrentBiome(MatchSession s)
         {
             try
             {
                 if (s == null) return "";
                 if (s.State != CsMatchState.Running && s.State != CsMatchState.Finished) return "";
+
+                // 优先按段边界快照反查当前段名 (与 s.SelfProgress 同一把代价轴, 段 Key 取自真实 title)
+                string planKey = ResolveBiomeFromSegmentPlan(s);
+                if (!string.IsNullOrEmpty(planKey)) return planKey;
+
+                // 兜底: maxProgressPointReached 指向的进度点 title 本身就是真实段名 (THE CITADEL / THE KILN)
                 MountainProgressHandler handler = MountainProgressHandler.Instance;
-                if (handler == null || handler.progressPoints == null) return "";
-                int seg = (int)MapHandler.CurrentSegmentNumber;
-                if (seg < 0 || seg >= handler.progressPoints.Length) return "";
-                MountainProgressHandler.ProgressPoint p = handler.progressPoints[seg];
-                if (p == null) return "";
-                return SplitCapturePatch.ResolveCaptureKey(p.title);
+                if (handler != null && handler.progressPoints != null && handler.progressPoints.Length > 0)
+                {
+                    int reached = handler.maxProgressPointReached;
+                    if (reached >= 0 && reached < handler.progressPoints.Length)
+                    {
+                        MountainProgressHandler.ProgressPoint p = handler.progressPoints[reached];
+                        string key = p != null ? SplitCapturePatch.ResolveCaptureKey(p.title) : "";
+                        if (!string.IsNullOrEmpty(key)) return key;
+                    }
+                }
+                return "";
             }
             catch
             {
                 return "";
             }
+        }
+
+        private static string ResolveBiomeFromSegmentPlan(MatchSession s)
+        {
+            SegmentProgressPlan plan = s.CurrentSegmentPlan;
+            if (plan == null || !plan.Valid) return "";
+            List<BiomeSegment> segs = s.BuildRouteSegments();
+            if (segs == null || segs.Count == 0) return "";
+
+            float progress = Mathf.Clamp01(s.SelfProgress);
+            int usable = Mathf.Min(plan.Count, segs.Count);
+            int chosen = 0;
+            for (int i = 0; i < usable; i++)
+            {
+                float start01, end01;
+                if (!plan.TryGetProgressSpan(i, out start01, out end01)) continue;
+                if (progress >= start01) chosen = i;
+            }
+            for (int i = chosen; i >= 0; i--)
+            {
+                if (string.Equals(segs[i].Key, "NADIR", StringComparison.Ordinal)) continue;
+                string key = SplitCapturePatch.ResolveCaptureKey(segs[i].Key);
+                if (!string.IsNullOrEmpty(key)) return key;
+            }
+            return "";
         }
 
         private static JArray ExportSplitsArray(MatchSession s, string steamId)
@@ -738,6 +812,13 @@ namespace PeakCSR
                         ["ms"] = e.ElapsedMs
                     };
                     if (e.Estimated) row["est"] = true;
+                    if (!e.FromCampfire || e.Source == SplitSource.Completion) row["nc"] = true;
+                    if (string.Equals(e.Key, "NADIR", StringComparison.Ordinal))
+                    {
+                        long entryMs = string.Equals(steamId, s.Gateway != null ? s.Gateway.MySteamId : "", StringComparison.Ordinal)
+                            ? s.NadirEntryMs : s.OppNadirEntryMs;
+                        if (entryMs > 0) row["ne"] = entryMs;
+                    }
                     arr.Add(row);
                 }
                 return arr;
@@ -1341,11 +1422,14 @@ namespace PeakCSR
                     int itemId = ExtractItemId(prefabObj);
                     object instData = ReadMemberByName(slotObj, "data") ?? (item != null ? item.data : null);
                     int uses = ExtractItemUses(instData);
+                    int usePct = ExtractItemUsePercent(instData);
 
                     sig.Append('|').Append(key).Append(':').Append(uses);
+                    if (usePct >= 0) sig.Append('@').Append(usePct);
                     JObject obj = new JObject { ["k"] = key };
                     if (itemId >= 0) obj["id"] = itemId;
                     if (uses > 0) obj["u"] = uses;
+                    if (usePct >= 0) obj["p"] = usePct;
                     return obj;
                 }
                 catch
@@ -1436,10 +1520,13 @@ namespace PeakCSR
                 if (string.IsNullOrEmpty(key)) return null;
                 int id = ExtractItemId(item);
                 int uses = ExtractItemUses(item.data);
+                int usePct = ExtractItemUsePercent(item.data);
                 sig.Append('|').Append(key).Append(':').Append(uses);
+                if (usePct >= 0) sig.Append('@').Append(usePct);
                 JObject obj = new JObject { ["k"] = key };
                 if (id >= 0) obj["id"] = id;
                 if (uses > 0) obj["u"] = uses;
+                if (usePct >= 0) obj["p"] = usePct;
                 return obj;
             }
 
@@ -1495,6 +1582,26 @@ namespace PeakCSR
                 {
                 }
                 return 0;
+            }
+
+            // 与游戏内道具栏进度条同源: UseRemainingPercentage (0..1) 转为 0..100 整数百分比
+            private static int ExtractItemUsePercent(object instData)
+            {
+                try
+                {
+                    ItemInstanceData data = instData as ItemInstanceData;
+                    if (data == null || data.data == null) return -1;
+                    DataEntryValue raw;
+                    if (data.data.TryGetValue(DataEntryKey.UseRemainingPercentage, out raw))
+                    {
+                        FloatItemData pct = raw as FloatItemData;
+                        if (pct != null) return Mathf.Clamp(Mathf.RoundToInt(pct.Value * 100f), 0, 100);
+                    }
+                }
+                catch
+                {
+                }
+                return -1;
             }
         }
     }
