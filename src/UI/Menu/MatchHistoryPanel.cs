@@ -395,10 +395,15 @@ namespace PeakCSR
         private bool _boundLoading;
         private CsrLanguage _boundLang = CsrLanguage.ZhCn;
 
-        // 滚动后按当前可视起点重绘 (数据源用最新缓存)
+        // 滚动后按当前可视起点重绘 (数据源用最新缓存), 滚到底附近时自动加载下一页
         private void RefillFromCurrentScroll()
         {
-            FillRows(LadderSyncService.Instance);
+            LadderSyncService svc = LadderSyncService.Instance;
+            if (svc != null && _list != null && _list.IsNearBottom(3) && svc.TryFetchMoreHistory())
+            {
+                _boundCount = -1;
+            }
+            FillRows(svc);
         }
 
         // 滚动绕开 Refresh 的指纹判断, 直接重绘: 条数没变但可视起点变了
@@ -479,7 +484,8 @@ namespace PeakCSR
                     : PcsrBiomes.ColorizeSignature(h.BiomeLabel);
             }
 
-            string opp = string.IsNullOrEmpty(h.OpponentName) ? CsrLoc.T("common.anonymous") : h.OpponentName;
+            string opp = PcsrDisplayName.Resolve(h.OpponentSteamId, h.OpponentName);
+            if (string.IsNullOrEmpty(opp)) opp = CsrLoc.T("common.anonymous");
 
             rw.Verdict.text = PcsrColors.Wrap(verdictHex, verdict);
             rw.Mode.text = mode + "·" + biome;
