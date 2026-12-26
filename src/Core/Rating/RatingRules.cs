@@ -81,6 +81,12 @@ namespace PeakCSR
             public int WindowMinutes;
             public int MaxRecentAgainstSameOpponent;
             public double RepeatWeight;
+            public int FastLossWindowMinutes = 90;
+            public int FastLossMinEncounters = 4;
+            public int FastLossMinCount = 3;
+            public double FastLossMaxProgress = 0.1;
+            public int VolumeWindowMinutes = 180;
+            public int VolumeMaxEncounters = 16;
         }
 
         public sealed class SeedEloSection
@@ -91,20 +97,19 @@ namespace PeakCSR
             public double VanillaWeight;
         }
 
-        // 玩法维度倍率 (纯体术 1.25x 只作用于基础分权重, 不影响保底/进度补偿)
+        // 玩法维度倍率 (纯体术 1.20x 只作用于基础分权重, 不影响保底/进度补偿)
         public sealed class PlaystyleMultipliersSection
         {
             public double Standard = 1.0;
-            public double PureBody = 1.25;
+            public double PureBody = 1.2;
         }
 
         public EloSection Elo;
         public double[] AscentMultipliers;
         public double TenderfootMultiplier;
-        public double BiomeSprintFactor;
         public PlaystyleMultipliersSection PlaystyleMultipliers;
-        // 单群系顶峰收尾路线 (route >= 4, 火山/雾沼) 的额外倍率
-        public double BiomeSprintSummitRouteFactor;
+        // 单群系冲刺路线倍率 (1 海岸 0.16x / 2 雨林·森蕈 0.20x / 3 雪山·方山 0.26x / 4 火山·雾沼 0.40x)
+        public Dictionary<int, double> BiomeSprintRouteFactors;
         // 单群系冲刺下的天阶倍率映射 (如天阶 4 -> 3, 天阶 8 -> 7), 其他赛制不受影响
         public Dictionary<int, int> BiomeSprintAscentRemap;
         public int PlacementMatches;

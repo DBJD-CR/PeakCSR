@@ -5,7 +5,7 @@ namespace PeakCSR
     // 三个赛制并存, 但难度区间互不重叠:
     //   全山标准   : 菜鸟新人(-1) ~ 标准顶峰(0)
     //   高难天阶   : 天阶 1 ~ 8
-    //   单群系冲刺 : 沿用 -1 ~ 8 全区间 (走独立 0.22x 系数, 天阶 4/8 依次映射到 3/7 取难度倍率)
+    //   单群系冲刺 : 沿用 -1 ~ 8 全区间 (按路线取 0.16/0.20/0.26/0.40 系数, 天阶 4/8 依次映射到 3/7 取难度倍率)
     public static class AscentBounds
     {
         public static bool IsKnownFormat(PcsrRuleFormat format)

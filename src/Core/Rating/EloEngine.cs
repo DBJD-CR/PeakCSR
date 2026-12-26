@@ -51,22 +51,31 @@ namespace PeakCSR
             return ascent;
         }
 
-        // 单群系"顶峰收尾"路线的最小路线号
-        public const int SummitRouteMin = 4;
+        // 单群系冲刺路线号上限 (1 海岸 / 2 雨林·森蕈 / 3 雪山·方山 / 4 火山·雾沼)
+        public const int SprintRouteMax = 4;
 
-        // 玩法维度倍率: 纯体术在基础分权重上乘 1.25x, 不动保底与进度补偿
+        // 单群系路线倍率: 未知路线兜底 0.20x, 与 Worker/website 同口径
+        public static double GetBiomeSprintRouteFactor(int route)
+        {
+            Dictionary<int, double> table = R.BiomeSprintRouteFactors;
+            double factor;
+            if (table != null && table.TryGetValue(route, out factor) && factor > 0.0) return factor;
+            return 0.20;
+        }
+
+        // 玩法维度倍率: 纯体术在基础分权重上乘 1.20x, 不动保底与进度补偿
         public static double GetPlaystyleMultiplier(PcsrPlaystyle playstyle)
         {
             RatingRules.PlaystyleMultipliersSection section = R.PlaystyleMultipliers;
             if (section == null) return 1.0;
-            if (playstyle == PcsrPlaystyle.PureBody) return section.PureBody > 0 ? section.PureBody : 1.25;
+            if (playstyle == PcsrPlaystyle.PureBody) return section.PureBody > 0 ? section.PureBody : 1.20;
             return section.Standard > 0 ? section.Standard : 1.0;
         }
 
         // 计算模式与天阶难度 ELO 倍率：菜鸟新人(A-1)为 0.75x，全山顶峰(A0)为基准 1.00x，
-        // 天阶 1~8 递增，单群系冲刺乘 0.22x（天阶 4 按天阶 3、天阶 8 按天阶 7 计难度倍率），
-        // 其中顶峰收尾路线 (route >= 4) 再乘 1.80x；
-        // 玩法维度在全部倍率之后统一乘 (纯体术 1.25x)，与 Worker 保持同口径
+        // 天阶 1~8 递增，单群系冲刺按路线取倍率（1 海岸 0.16x / 2 雨林·森蕈 0.20x /
+        // 3 雪山·方山 0.26x / 4 火山·雾沼 0.40x；天阶 4 按天阶 3、天阶 8 按天阶 7 计难度倍率），
+        // 玩法维度在全部倍率之后统一乘 (纯体术 1.20x)，与 Worker 保持同口径
         //
         // route 省略时按全山 (0) 处理: 非单群系赛制不受 route 影响
         public static double GetModeMultiplier(PcsrRuleFormat format, int ascent)
@@ -85,8 +94,7 @@ namespace PeakCSR
             double mult = ascentMult;
             if (format == PcsrRuleFormat.BiomeSprint)
             {
-                double factor = R.BiomeSprintFactor;
-                if (route >= SummitRouteMin) factor *= R.BiomeSprintSummitRouteFactor;
+                double factor = GetBiomeSprintRouteFactor(route);
                 mult = factor * ascentMult;
             }
             mult *= GetPlaystyleMultiplier(playstyle);
