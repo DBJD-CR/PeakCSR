@@ -40,23 +40,49 @@ namespace PeakCSR
             }
         }
 
-        // 大厅响应里 participants 字段的解析缓存: inviteCode -> 参与者名单
-        // RaceService.ParseLobbies 不读这个字段, 由下面的 Postfix 统一捕获
-        private static readonly Dictionary<string, List<LobbyParticipantName>> _participantsByCode
-            = new Dictionary<string, List<LobbyParticipantName>>(StringComparer.OrdinalIgnoreCase);
+        // 大厅响应里 participants 字段的解析缓存: inviteCode -> (名单, 更新时间)
+        // 只保留最近一轮拉取刷新过的房间名单, 防止房号复用/旧快照残留导致标题玩家名对不上
+        private sealed class ParticipantCacheEntry
+        {
+            public List<LobbyParticipantName> List;
+            public float At;
+        }
+        private const float ParticipantCacheTtlSeconds = 15f;
+        private static readonly Dictionary<string, ParticipantCacheEntry> _participantsByCode
+            = new Dictionary<string, ParticipantCacheEntry>(StringComparer.OrdinalIgnoreCase);
         private static readonly object _participantsLock = new object();
 
         internal static void CacheParticipants(Dictionary<string, List<LobbyParticipantName>> map)
         {
+            if (map == null) return;
+            float now = Time.realtimeSinceStartup;
             lock (_participantsLock)
             {
-                _participantsByCode.Clear();
-                if (map == null) return;
+                // 淘汰超过 TTL 的旧条目 (上次打开窗口留下的残名单)
+                List<string> expired = null;
+                foreach (KeyValuePair<string, ParticipantCacheEntry> kv in _participantsByCode)
+                {
+                    if (kv.Value == null || now - kv.Value.At > ParticipantCacheTtlSeconds)
+                    {
+                        if (expired == null) expired = new List<string>();
+                        expired.Add(kv.Key);
+                    }
+                }
+                if (expired != null)
+                {
+                    for (int i = 0; i < expired.Count; i++) _participantsByCode.Remove(expired[i]);
+                }
                 foreach (KeyValuePair<string, List<LobbyParticipantName>> kv in map)
                 {
-                    if (!string.IsNullOrEmpty(kv.Key) && kv.Value != null) _participantsByCode[kv.Key] = kv.Value;
+                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
+                    _participantsByCode[kv.Key] = new ParticipantCacheEntry { List = kv.Value, At = now };
                 }
             }
+        }
+
+        internal static void MergeParticipants(Dictionary<string, List<LobbyParticipantName>> map)
+        {
+            CacheParticipants(map);
         }
 
         private static List<LobbyParticipantName> GetParticipants(string inviteCode)
@@ -64,8 +90,13 @@ namespace PeakCSR
             if (string.IsNullOrEmpty(inviteCode)) return null;
             lock (_participantsLock)
             {
-                List<LobbyParticipantName> list;
-                return _participantsByCode.TryGetValue(inviteCode, out list) ? list : null;
+                ParticipantCacheEntry e;
+                if (_participantsByCode.TryGetValue(inviteCode, out e) && e != null
+                    && Time.realtimeSinceStartup - e.At <= ParticipantCacheTtlSeconds)
+                {
+                    return e.List;
+                }
+                return null;
             }
         }
 
@@ -424,7 +455,27 @@ namespace PeakCSR
         {
             try
             {
-                LobbyBrowserRowRenderPatch.CacheParticipants(ParseParticipants(__0));
+                var parsed = ParseParticipants(__0);
+                LobbyBrowserRowRenderPatch.CacheParticipants(parsed);
+                // 单源拉取时同步标记已知 PCSR 房号, 加速后续加入/观战路由
+                if (parsed.Count > 0 && __0 != null && __0.IndexOf("1501", StringComparison.Ordinal) >= 0)
+                {
+                    try
+                    {
+                        JArray lobbies = JObject.Parse(__0)["lobbies"] as JArray;
+                        if (lobbies != null)
+                        {
+                            for (int i = 0; i < lobbies.Count; i++)
+                            {
+                                JToken it = lobbies[i];
+                                int ae = it != null && it["autoEndMs"] != null ? it["autoEndMs"].Value<int>() : 0;
+                                string code = it != null && it["inviteCode"] != null ? it["inviteCode"].ToString() : "";
+                                if (RoomMagicCodec.IsCurrentCsrMagicMs(ae)) RankedRelay.MarkPcsrRoom(code);
+                            }
+                        }
+                    }
+                    catch { }
+                }
             }
             catch
             {
