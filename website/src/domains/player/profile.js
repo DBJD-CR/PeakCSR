@@ -2,7 +2,7 @@ import { clockMs, dateTime, integer, modeWinRate, percent, record, streak, winRa
 import { esc, flag, icon } from "../../core/dom.js";
 import {
   biomeInfo, biomeLabel, computeBpt, displayName, formatInfo,
-  pbMap, playstyleInfo, resolveEndReason, tierInfo, TRACKABLE_BIOMES
+  pbMap, playstyleInfo, resolveEndReason, tierInfo, TRACKABLE_BIOMES, integrityReasonLabel, integrityReasonList
 } from "../../core/game.js";
 import { gradePill } from "../../core/grade.js";
 import { renderClockHtml, renderEloChangeHtml, renderMatchTimeHtml } from "../match/view.js";
@@ -20,13 +20,11 @@ export function profileHero(player, rank) {
       <div class="profile-id-row">
         <h1 class="profile-name" id="profile-name">${flagHtml}${esc(displayName(player))}</h1>
       </div>
-      <div class="profile-main-row">
-        <div class="profile-elo-block"><div class="profile-elo-label">当前 ELO</div><div class="profile-elo" style="color:${tier.hex}">${integer(player.elo)}</div></div>
+      <div class="profile-layout">
+        <div class="profile-elo-block profile-elo-current"><div class="profile-elo-label">当前 ELO</div><div class="profile-elo" style="color:${tier.hex}">${integer(player.elo)}</div></div>
         ${profileCells(player)}
-      </div>
-      <div class="profile-foot-row">
-        <div class="profile-peak"><span>历史最高 ELO</span><strong>${integer(player.peak_elo)}</strong></div>
-        ${player.tier ? `<div class="profile-tier-block"><div class="profile-tier" aria-label="段位进度 ${percent(progress)}"><i style="width:${percent(progress)}"></i></div><div class="profile-tier-note"><span>${floor} ELO</span><span>距离下一段位 · ${percent(progress)}</span><span>${ceiling} ELO</span></div></div>` : ""}
+        <div class="profile-elo-block profile-elo-peak-card"><div class="profile-elo-label">历史最高 ELO</div><div class="profile-peak-value">${integer(player.peak_elo)}</div></div>
+        ${player.tier ? `<div class="profile-tier-block"><div class="profile-tier" role="progressbar" aria-label="段位进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent(progress)}"><i style="width:${percent(progress)}"></i></div><div class="profile-tier-note"><span>${floor} ELO</span><span>距离下一段位 · ${percent(progress)}</span><span>${ceiling} ELO</span></div></div>` : ""}
       </div>
     </div>
   </section>`;
@@ -37,16 +35,87 @@ export function profileCells(player) {
   const wins = integer(player.wins);
   const losses = integer(player.losses);
   const played = wins + losses;
-  // 三态: 无对局(中性灰) / 全负(红) / 有胜(绿)
+  // 三态: 无对局(中性灰) / 全负(红) / 有胜(绿), 色值与模组 PcsrColors 对齐
   const rateTone = played === 0 ? "is-empty" : wins === 0 ? "is-loss" : "is-win";
   const state = streak(player.streak);
   const total = integer(player.wins) + integer(player.losses) + integer(player.draws);
   return `<div class="profile-quick-stats">
-    <div class="profile-cell"><span>总战绩</span><strong>${total} 场</strong><small>${esc(record(player))}</small></div>
-    <div class="profile-cell"><span>当前胜率</span><strong class="winrate-rate ${rateTone}">${rate}%</strong><div class="winrate-track ${rateTone}" aria-label="${played === 0 ? "暂无对局" : `胜率 ${rate}%`}"><i style="width:${rate}%"></i></div></div>
-    <div class="profile-cell"><span>近期表现</span><strong class="${state.className}">${state.icon} ${esc(state.text)}</strong></div>
-    <div class="profile-cell"><span>最长连胜</span><strong>${integer(player.best_streak)}</strong></div>
+    <div class="profile-cell"><span>总战绩</span><strong>${total} 场</strong><small class="cell-record"><b class="sub-win">${wins} 胜</b> · <b class="sub-loss">${losses} 负</b></small></div>
+    <div class="profile-cell"><span>当前胜率</span><strong class="winrate-rate ${rateTone}">${rate}%</strong><div class="winrate-track ${rateTone}" role="progressbar" aria-label="当前胜率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${rate}"><i style="width:${rate}%"></i></div></div>
+    <div class="profile-cell"><span>近期表现</span><strong class="profile-form-val ${state.className}">${state.icon} ${esc(state.text)}</strong><small class="cell-muted">当前走势</small></div>
+    <div class="profile-cell"><span>最长连胜</span><strong class="best-streak-val">${integer(player.best_streak)}</strong><small class="cell-muted">历史最高连胜</small></div>
   </div>`;
+}
+
+function durationText(ms) {
+  const n = Math.max(0, Math.ceil((Number(ms) || 0) / 60000));
+  if (n <= 0) return "0 分钟";
+  if (n < 60) return `${n} 分钟`;
+  if (n < 1440) return `${Math.floor(n / 60)} 小时${n % 60 ? ` ${n % 60} 分钟` : ""}`;
+  return `${Math.floor(n / 1440)} 天${Math.floor((n % 1440) / 60) ? ` ${Math.floor((n % 1440) / 60)} 小时` : ""}`;
+}
+
+export function accountStatusPanel(player) {
+  const s = player.account_status || {};
+  const now = Date.now();
+  let key = "good";
+  if (s.status === "banned" || s.banned) key = "banned";
+  else if (s.status === "cooldown" || (s.cooldownActive && Number(s.cooldownUntil) > now)) key = "cooldown";
+  else if (s.status === "marked" || s.marked) key = "marked";
+  const labels = { good: "信誉良好", cooldown: "违规行为冷却", banned: "PCSR 封禁", marked: "行为观察标记" };
+  const tones = { good: "is-good", cooldown: "is-warn", banned: "is-bad", marked: "is-warn" };
+
+  const meta = [];
+  if (key === "banned") {
+    meta.push(s.permanent || !Number(s.banUntilAt) ? "时长：永久封禁" : `解封时间：${esc(dateTime(s.banUntilAt))}`);
+    meta.push(`原因：${esc(String(s.reason || "违反 PCSR 排位规则"))}`);
+  } else if (key === "cooldown") {
+    const until = Number(s.cooldownUntil) || 0;
+    meta.push(`剩余时长：${esc(durationText(until - now))}（至 ${esc(dateTime(until))}）`);
+    if (s.reason) meta.push(`原因：${esc(String(s.reason))}`);
+  }
+  meta.push(`累计警告 ${integer(s.warnings)} 次 · 冷却阶段 ${integer(s.cooldownStage)} 阶 · 当前周期违规 ${integer(s.strikesInCycle)} 次`);
+
+  const ex = s.exploitStats || {};
+  const kinds = Array.isArray(ex.kinds) ? ex.kinds : [];
+  const kindText = kinds.length
+    ? kinds.map((k) => `<span class="acct-kind-tag">${esc(integrityReasonLabel(k.kind))} ×${integer(k.count)}</span>`).join("")
+    : `<span class="acct-none">无（未触发封堵补丁针对的特定漏洞）</span>`;
+
+  // 强胜卡片只显示强胜本身的记录时间, 不再混入时钟/传送等其他观测原因
+  const fwAt = Number(ex.lastForceWinAt) || 0;
+  const fwText = integer(ex.forceWinEvents) > 0
+    ? (fwAt > 0 ? `最近一次强胜信号：${esc(dateTime(fwAt))}` : `共捕获 ${integer(ex.forceWinEvents)} 次强胜信号`)
+    : "未检测到强胜指令（ForceWin）";
+
+  // 最近异常独立成行: 展示时钟/速度/传送/漏洞等全部可疑原因, 与漏洞种类分布分开
+  const lastSuspAt = Number(ex.lastSuspiciousAt) || Number(ex.lastRecordAt) || 0;
+  const suspArr = Array.isArray(ex.lastSuspiciousReasons) && ex.lastSuspiciousReasons.length
+    ? ex.lastSuspiciousReasons
+    : (Array.isArray(ex.lastReasons) ? ex.lastReasons : []);
+  const lastSuspText = lastSuspAt > 0 && suspArr.length
+    ? `${esc(dateTime(lastSuspAt))}：${esc(suspArr.map((r) => integrityReasonLabel(r)).join("、"))}`
+    : "暂无异常完整性记录";
+
+  return `<section class="acct-section notice-sheet enter" aria-labelledby="acct-title">
+    <div class="sheet-head"><div class="section-heading section-compact"><div><div class="eyebrow">ACCOUNT STANDING</div><h2 id="acct-title">账号状态与合规记录</h2>
+      <p>包含 PCSR 排位封禁、行为冷却、警告累计与客户端封堵漏洞的证据统计。</p></div></div>
+      <span class="acct-badge ${tones[key]}">${labels[key]}</span></div>
+    <div class="perforation" aria-hidden="true"></div>
+    <div class="acct-body">
+      <div class="acct-status-line"><strong>当前状态：${labels[key]}</strong>${s.marked && key !== "marked" ? `<span class="acct-tag is-warn">行为观察标记中</span>` : ""}</div>
+      <ul class="acct-meta">${meta.map((line) => `<li>${line}</li>`).join("")}</ul>
+      <div class="acct-grid">
+        <article class="acct-cell"><span>漏洞封堵命中</span><strong>${integer(ex.hardHits)} 局</strong><small>由客户端补丁捕获的特定漏洞利用，分布见下方</small></article>
+        <article class="acct-cell"><span>疑似异常完整性记录</span><strong>${integer(ex.suspiciousRows)} 局</strong><small>含速度、时钟比、传送、体力等观测标记（非直接定罪）</small></article>
+        <article class="acct-cell"><span>强胜 RPC 信号</span><strong>${integer(ex.forceWinEvents)} 次</strong><small>${fwText}</small></article>
+      </div>
+      <div class="acct-breakdown">
+        <p class="acct-kinds"><span class="acct-label">漏洞种类分布：</span><span class="acct-kind-list">${kindText}</span></p>
+        <p class="acct-kinds"><span class="acct-label">最近异常记录：</span>${lastSuspText}</p>
+      </div>
+    </div>
+  </section>`;
 }
 
 function favoriteText(value, formatter) {
@@ -104,7 +173,7 @@ export function modeGrid(player) {
       <div class="mode-head"><h3>${esc(mode.label)}</h3><span class="mode-rate ${tone}">${rate}%</span></div>
       <strong>${gameCount} 局</strong>
       <p>${wins} 胜 ${losses} 负</p>
-      <div class="winrate-track small ${tone}" aria-label="${played === 0 ? `${mode.label} 暂无对局` : `${mode.label} 胜率 ${rate}%`}"><i style="width:${rate}%"></i></div>
+      <div class="winrate-track small ${tone}" role="progressbar" aria-label="${esc(mode.label)} 胜率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${rate}"><i style="width:${rate}%"></i></div>
     </article>`;
   }).join("")}</div>`;
 }
@@ -140,10 +209,10 @@ export function pbBestSection(player, pbs, playstyle) {
     const segmentAt = map.achievedAt(3, biome.index, ps);
     return `<li class="pb-row" style="--biome:${biome.hex}">
       <span class="pb-biome"><i></i>${esc(biome.name)}</span>
-      <span class="pb-val">${sprintMs > 0 ? esc(clockMs(sprintMs)) : "--:--.---"}</span>
-      <span class="pb-sub">${sprintMs > 0 ? esc(dateTime(sprintAt)) : "未达成"}</span>
-      <span class="pb-val">${segmentMs > 0 ? esc(clockMs(segmentMs)) : "--:--.---"}</span>
-      <span class="pb-sub">${segmentMs > 0 ? esc(dateTime(segmentAt)) : "未达成"}</span>
+      <span class="pb-val pb-val-sprint" data-label="冲刺">${sprintMs > 0 ? esc(clockMs(sprintMs)) : "--:--.---"}</span>
+      <span class="pb-sub pb-sub-sprint" data-label="达成">${sprintMs > 0 ? esc(dateTime(sprintAt)) : "未达成"}</span>
+      <span class="pb-val pb-val-segment" data-label="赛段">${segmentMs > 0 ? esc(clockMs(segmentMs)) : "--:--.---"}</span>
+      <span class="pb-sub pb-sub-segment" data-label="达成">${segmentMs > 0 ? esc(dateTime(segmentAt)) : "未达成"}</span>
     </li>`;
   }).join("");
 
@@ -262,7 +331,7 @@ export function historyCard(entry, selfName = "我方") {
     : `<span class="mcard-reason${isVoid ? " is-void" : ""}">${esc(resolveEndReason(entry))}</span>`;
 
   return `<article class="mcard ${myTone}" data-match-key="${esc(key)}">
-    <div class="mcard-main" role="button" tabindex="0" aria-expanded="false">
+    <div class="mcard-main">
       <div class="mcard-side ${myTone}">
         <span class="mcard-name">${esc(selfName)}</span>
         <div class="mcard-elo mono">${myEloHtml}</div>
@@ -277,7 +346,7 @@ export function historyCard(entry, selfName = "我方") {
           ${outcomeHtml}
           ${renderMatchTimeHtml(entry.settledAt)}
         </div>
-        <span class="mcard-chevron" aria-hidden="true">${icon("chevron")}</span>
+        <button type="button" class="mcard-chevron" aria-expanded="false" aria-label="展开对局详情">${icon("chevron")}</button>
       </div>
     </div>
     <div class="mcard-drawer" aria-hidden="true" inert><div class="mcard-drawer-clip"></div></div>
