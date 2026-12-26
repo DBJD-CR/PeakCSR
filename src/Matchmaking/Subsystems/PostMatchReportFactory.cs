@@ -25,7 +25,9 @@ namespace PeakCSR
                     SegMs = row.MySegMs,
                     CumMs = row.MyMs,
                     Estimated = row.MyEstimated,
-                    Reached = true
+                    Reached = true,
+                    NoCampfire = row.MyNoCampfire,
+                    NadirEntryMs = string.Equals(row.Key, "NADIR", StringComparison.Ordinal) ? data.NadirEntryMs : 0L
                 });
             }
             return list.Count > 0 ? list : null;
@@ -48,28 +50,45 @@ namespace PeakCSR
                     SegMs = row.OppSegMs,
                     CumMs = row.OppMs,
                     Estimated = row.OppEstimated,
-                    Reached = true
+                    Reached = true,
+                    NoCampfire = row.OppNoCampfire,
+                    NadirEntryMs = string.Equals(row.Key, "NADIR", StringComparison.Ordinal) ? data.OppNadirEntryMs : 0L
                 });
             }
             return list.Count > 0 ? list : null;
         }
 
-        // 本局真实锚点链各段代价权值 -> 云端展示格式
-        // 取自赛中固化的 SegmentProgressPlan, 让网站门户按地图真实比例切分每段群系进度条
-        public static int[] BuildSegmentWeights(SegmentProgressPlan plan)
+        // 本局赛段在新直线代价轴上的真实边界 (累计千分比数组, 长度 = 段数 + 1, 首元素为 0)
+        // 非天底局末点 = 1000; 含天底局主山段映射到 [0, 830], 天底段独占 [830, 1000]。
+        // 网站检测到首元素为 0 的边界数组时直接按精确边界切段, 不再使用写死的旧锚点链权值。
+        public static int[] BuildSegmentWeights(SegmentProgressPlan plan, List<BiomeSegment> segments = null)
         {
             if (plan == null || !plan.Valid || plan.Count <= 0 || plan.Bound == null || plan.Bound.Length < plan.Count + 1)
             {
                 return null;
             }
-            int[] weights = new int[plan.Count];
+            bool hasNadir = segments != null && segments.Count > 0
+                && string.Equals(segments[segments.Count - 1].Key, "NADIR", StringComparison.Ordinal);
+            int segCount = hasNadir ? segments.Count : plan.Count;
+            int[] bounds = new int[segCount + 1];
+            bounds[0] = 0;
+            float mainScale = hasNadir ? 830f : 1000f;
+            int prev = 0;
             for (int i = 0; i < plan.Count; i++)
             {
-                int span = Mathf.RoundToInt(plan.Bound[i + 1] - plan.Bound[i]);
-                if (span <= 0) return null;
-                weights[i] = span;
+                float frac = plan.Total > 0.01f ? plan.Bound[i + 1] / plan.Total : (float)(i + 1) / plan.Count;
+                int b = Mathf.RoundToInt(Mathf.Clamp01(frac) * mainScale);
+                if (b <= prev) b = prev + 1;
+                if (b > Mathf.RoundToInt(mainScale)) b = Mathf.RoundToInt(mainScale);
+                bounds[i + 1] = b;
+                prev = b;
             }
-            return weights;
+            if (hasNadir)
+            {
+                bounds[segCount - 1] = Mathf.Max(prev, 830);
+                bounds[segCount] = 1000;
+            }
+            return bounds;
         }
 
         // 战报快照构建 (原 BuildPostMatchData 原样迁移)
@@ -85,7 +104,7 @@ namespace PeakCSR
                 SelfSummited = selfSummited,
                 IsRatedMatch = session.IsRatedMatch,
                 Reason = reason,
-                OpponentName = session.OpponentName,
+                OpponentName = PcsrDisplayName.Resolve(session.OpponentSteamId, session.OpponentName),
                 OpponentElo = session.OpponentElo,
                 InviteCode = session.InviteCode,
                 LevelIndex = session.LevelIndex,
@@ -99,6 +118,8 @@ namespace PeakCSR
                 OldElo = detail.OldElo,
                 NewElo = detail.NewElo,
                 TotalDelta = detail.TotalDelta,
+                OldStreak = detail.OldStreak,
+                NewStreak = detail.NewStreak,
                 BaseDelta = detail.BaseDelta,
                 ProgressBonus = detail.ProgressBonus,
                 // 本地这次真的算过三项修正, 回看时可以直接复用
@@ -110,7 +131,14 @@ namespace PeakCSR
                 OppProgress = session.OppBestProgress,
                 SelfEnteredNadir = session.SelfEnteredNadir,
                 OppEnteredNadir = session.OppEnteredNadir,
+                NadirEntryMs = session.NadirEntryMs > 0L ? session.NadirEntryMs : 0L,
+                OppNadirEntryMs = session.OppNadirEntryMs > 0L ? session.OppNadirEntryMs : 0L,
                 ModeMultiplier = detail.ModeMultiplier,
+                AntiBoostWeight = detail.AntiBoostWeight,
+                EndReason = session.SettledEndReason ?? "",
+                VoidCode = isVoid ? (session.VoidCode ?? "") : "",
+                Integrity = CaptureIntegrity(gw, session, isVoid, selfSummited),
+                SoftExploitKinds = CopyKinds(ExploitGuard.SoftKinds),
                 IsPlacement = wasPlacement,
                 OldTier = detail.OldTierFull,
                 NewTier = detail.NewTierFull,
@@ -118,7 +146,18 @@ namespace PeakCSR
                 CreatedAt = Time.realtimeSinceStartup,
                 CreatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             };
+            data.VoidCode = isVoid ? (session.VoidCode ?? "") : "";
             data.BiomeLabel = gw.GetBiomeLabel(session.LevelIndex) ?? "";
+            // Reason 保留原始结算描述 (如"对手 [xxx] 已主动退出对局"), UI 与标准 EndReason 一起展示更完整
+            if (isVoid) data.LocalDetail = reason ?? "";
+            // 非计分房 (练习/好友房) 本地 RecordMatchResultDetailed 也会走 AntiBoostPolicy 写入 unrated 说明;
+            // 非 void 且 EndReason 缺失时按已知事实补齐展示码
+            if (!isVoid && string.IsNullOrEmpty(data.EndReason))
+            {
+                if (selfSummited || session.OppPeakMs > 0) data.EndReason = "summit";
+                else if (session.SelfDeaths > 0 || session.OppDeaths > 0 || session.OppDiedReceived) data.EndReason = "loser_died";
+                else data.EndReason = "loser_forfeit";
+            }
 
             // 分段数据: 本地走篝火事件, 对手走索引投影, 统一成"段名 + 累计用时"
             List<SplitEntry> mySplits = new List<SplitEntry>();
@@ -244,6 +283,7 @@ namespace PeakCSR
                     row.MyMs = mine.ElapsedMs;
                     row.MyEstimated = mine.Estimated;
                     row.MyReached = true;
+                    row.MyNoCampfire = !mine.FromCampfire || mine.Source == SplitSource.Completion;
                 }
                 SplitEntry theirs;
                 if (oppByIndex.TryGetValue(keyIndex, out theirs))
@@ -251,12 +291,13 @@ namespace PeakCSR
                     row.OppMs = theirs.ElapsedMs;
                     row.OppEstimated = theirs.Estimated;
                     row.OppReached = true;
+                    row.OppNoCampfire = !theirs.FromCampfire || theirs.Source == SplitSource.Completion;
                 }
 
-                // RANKED 权威分段覆盖: 段名与进度点 title 同源, 命中即用它的累计用时
-                // 只覆盖"已到达"的段; 单段耗时仍走下面的通用相减逻辑, 不在这里算
+                // RANKED 分段只作缺失兜底: 本机篝火/天底入口采集 (myByIndex) 与段模型索引一一对应,
+                // RANKED 在跳天底时硬编码 progressPoints[4] 补 Kiln split 会污染同名段时刻, 不得覆盖本机权威记录
                 long rankedSegMs;
-                if (rankedByKey.TryGetValue(row.Key ?? "", out rankedSegMs) && rankedSegMs > 0)
+                if (!row.MyReached && rankedByKey.TryGetValue(row.Key ?? "", out rankedSegMs) && rankedSegMs > 0)
                 {
                     row.MyMs = rankedSegMs;
                     row.MyReached = true;
@@ -273,21 +314,25 @@ namespace PeakCSR
                         row.MyMs = myFinalMs;
                         row.MyReached = true;
                         row.MyEstimated = false;
+                        row.MyNoCampfire = true;
                     }
                     if (session.OppPeakMs > 0)
                     {
                         row.OppMs = session.OppPeakMs;
                         row.OppReached = true;
                         row.OppEstimated = false;
+                        row.OppNoCampfire = true;
                     }
                 }
 
-                // 单段用时: 本段累计减上一段累计。
-                // 相减 <= 0 说明这一段没有独立打卡 (多段共用同一时刻), 只能标"未记录",
-                // 绝不能退回成本段累计值 —— 那样会把总用时伪造成最后一程的单段耗时。
+                // 单段用时: 本段累计减"本段起点时刻" (天底段严格减天底入口时刻, 不受前面漏段影响)
+                long myStart = (string.Equals(row.Key, "NADIR", StringComparison.Ordinal) && data.NadirEntryMs > 0L)
+                    ? data.NadirEntryMs : myPrev;
+                long oppStart = (string.Equals(row.Key, "NADIR", StringComparison.Ordinal) && data.OppNadirEntryMs > 0L)
+                    ? data.OppNadirEntryMs : oppPrev;
                 if (row.MyReached)
                 {
-                    long seg = row.MyMs - myPrev;
+                    long seg = row.MyMs - myStart;
                     row.MySegMs = seg > 0 ? seg : 0L;
                     myPrev = row.MyMs;
                 }
@@ -297,7 +342,7 @@ namespace PeakCSR
                 }
                 if (row.OppReached)
                 {
-                    long seg = row.OppMs - oppPrev;
+                    long seg = row.OppMs - oppStart;
                     row.OppSegMs = seg > 0 ? seg : 0L;
                     oppPrev = row.OppMs;
                 }
@@ -306,24 +351,104 @@ namespace PeakCSR
                     row.OppSegMs = 0L;
                 }
 
-                // 未到达时补算段内爬升比例 (天底段独立于主山代价轴, 不在 plan 范围内)
-                if (plan.Valid && i < plan.Count)
-                {
-                    if (!row.MyReached)
-                    {
-                        row.MyFraction = plan.FractionWithin(i, plan.ProgressToCost(data.MyProgress));
-                    }
-                    if (!row.OppReached)
-                    {
-                        row.OppFraction = plan.FractionWithin(i, plan.ProgressToCost(data.OppProgress));
-                    }
-                }
-
                 data.Splits.Add(row);
             }
 
+            // 止步比例严格按"首个未到达段"归属:
+            // 只有第一个未到达段才可能有部分进度; 若其后的段已有完成记录或已进天底,
+            // 说明后续段被绕过或漏记, 后续未到达段一律不显示误导性的"止步 XX%"。
+            ApplyStopFractions(data.Splits, plan, session);
+
             PostMatchSnapshotStore.Last = data;
             return data;
+        }
+
+        private static void ApplyStopFractions(List<CsrSplitRow> rows, SegmentProgressPlan plan, MatchSession session)
+        {
+            if (rows == null || rows.Count == 0) return;
+            bool myStoppedAssigned = false;
+            bool oppStoppedAssigned = false;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                CsrSplitRow row = rows[i];
+                if (row == null) continue;
+                bool isNadir = string.Equals(row.Key, "NADIR", StringComparison.Ordinal);
+
+                if (row.MyReached)
+                {
+                    myStoppedAssigned = true;
+                }
+                else if (!myStoppedAssigned)
+                {
+                    myStoppedAssigned = true;
+                    float frac = 0f;
+                    if (isNadir)
+                    {
+                        if (session.SelfEnteredNadir)
+                        {
+                            frac = Mathf.Clamp01((session.MyBestProgress - 0.83f) / (1f - 0.83f));
+                        }
+                    }
+                    else if (plan.Valid && i < plan.Count && !session.SelfEnteredNadir
+                        && !HasAnyReachedAfter(rows, i + 1, true))
+                    {
+                        frac = plan.FractionWithin(i, plan.ProgressToCost(session.MyBestProgress));
+                    }
+                    row.MyFraction = frac;
+                }
+
+                if (row.OppReached)
+                {
+                    oppStoppedAssigned = true;
+                }
+                else if (!oppStoppedAssigned)
+                {
+                    float frac = 0f;
+                    if (isNadir)
+                    {
+                        if (session.OppEnteredNadir)
+                        {
+                            frac = Mathf.Clamp01((session.OppBestProgress - 0.83f) / (1f - 0.83f));
+                        }
+                    }
+                    else if (plan.Valid && i < plan.Count && !session.OppEnteredNadir
+                        && !HasAnyReachedAfter(rows, i + 1, false))
+                    {
+                        frac = plan.FractionWithin(i, plan.ProgressToCost(session.OppBestProgress));
+                    }
+                    row.OppFraction = frac;
+                }
+            }
+        }
+
+        private static bool HasAnyReachedAfter(List<CsrSplitRow> rows, int fromIdx, bool mine)
+        {
+            for (int j = fromIdx; j < rows.Count; j++)
+            {
+                CsrSplitRow r = rows[j];
+                if (r == null) continue;
+                if (mine ? r.MyReached : r.OppReached) return true;
+            }
+            return false;
+        }
+
+        // 非 void 但存在硬证据/道具样本、或完赛登顶时采集完整性; 保证本地归档与云端同源
+        private static MatchIntegritySummary CaptureIntegrity(IRankedPeakGateway gw, MatchSession session, bool isVoid, bool selfSummited)
+        {
+            try
+            {
+                if (gw == null || session == null) return null;
+                return gw.AuthoritativeRunIntegrity(session.Seed, session.LevelIndex);
+            }
+            catch { return null; }
+        }
+
+        private static string[] CopyKinds(IReadOnlyList<string> kinds)
+        {
+            if (kinds == null || kinds.Count == 0) return new string[0];
+            string[] arr = new string[kinds.Count];
+            for (int i = 0; i < kinds.Count; i++) arr[i] = kinds[i];
+            return arr;
         }
     }
 }
