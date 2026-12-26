@@ -1,87 +1,82 @@
-// 原版 RANKED 后端交叉验证
-// 去上游 followme-peak.ddns.net 查询真实房间状态做二次核验
+// PCSR 房间权威核验: 向自己的 VPS Go live-server 拉取真实房间快照
+// (原先查询原版 RANKED followme-peak 后端, 自 PCSR 房间独立部署后已不适用; 原版 RANKED 官方接口不再由本模块调用)
+import config from "../../../shared/cloud-endpoints.json" with { type: "json" };
 
-// 上游 RANKED 后端的 API Key 绝不能提交到公开仓库！
-// 部署时用 wrangler secret put UPSTREAM_API_KEY 注入
-const UPSTREAM_API = "https://followme-peak.ddns.net";
+const VERIFY_TIMEOUT_MS = 4000;
 
-// 上游房态快照的短暂缓存:
-//   - 终局状态 (finished/ended/completed): 缓存 15 秒, 双方上报各查一次可合并
-//   - 非终局状态 (lobby/in_progress 等): 只缓存 2 秒, 防止冻住客户端 3s/10s/25s 的阶梯重试
+// 核验快照缓存 (终局/归档房 15s, 进行中的房 2s, 支持阶梯重试)
 const TERMINAL_CACHE_TTL_MS = 15000;
 const TRANSIENT_CACHE_TTL_MS = 2000;
 const TERMINAL_STATUSES = new Set(["finished", "ended", "completed", "cancelled", "closed"]);
 const _cache = new Map();
 
-function cacheTtlForRace(race) {
-  const status = String((race && race.status) || "")
-    .trim()
-    .toLowerCase();
-  return TERMINAL_STATUSES.has(status) ? TERMINAL_CACHE_TTL_MS : TRANSIENT_CACHE_TTL_MS;
-}
-
-// 每类诊断只打一次, 避免高并发时把 tail 刷满
 const _warned = new Set();
 function warnOnce(tag, message) {
   if (_warned.has(tag)) return;
   _warned.add(tag);
-  console.warn(`[vanilla] ${tag}: ${message}`);
+  console.warn(`[room-verify] ${tag}: ${message}`);
 }
 
-// 返回 { data, reason }: reason 用于把失败原因透传到客户端日志
-// 导出给 handlers/report.js 在单次请求内复用, 避免上游超时时重复串行等待 3 次
+function cacheTtlForRace(race) {
+  const status = String((race && race.status) || "").trim().toLowerCase();
+  return TERMINAL_STATUSES.has(status) ? TERMINAL_CACHE_TTL_MS : TRANSIENT_CACHE_TTL_MS;
+}
+
+function resolveVpsOrigin(env) {
+  const fromEnv = String((env && env.PCSR_LIVE_ORIGIN) || "").trim().replace(/\/+$/, "");
+  if (fromEnv) return fromEnv;
+  const primary = String(config.primary || "").trim();
+  const relays = Array.isArray(config.relays) ? config.relays : [];
+  const candidates = [primary, ...relays].filter(
+    (u) => u && typeof u === "string" && !u.includes(".workers.dev"),
+  );
+  return (candidates[0] || "https://pcsr.dbjd.cafenya.top").replace(/\/+$/, "");
+}
+
+// 从 VPS Go 服务拉取含墓碑/归档的权威快照 (走 Caddy /rp 反代, 落到 /internal/races/{code})
 export async function fetchRaceState(env, inviteCode) {
   const key = String(inviteCode || "").toUpperCase();
+  if (!key) return { data: null, reason: "empty-invite-code" };
+
   const now = Date.now();
   const hit = _cache.get(key);
   if (hit && now - hit.at < hit.ttl) return { data: hit.data, reason: null };
 
-  const upstreamKey = env && env.UPSTREAM_API_KEY;
-  if (!upstreamKey) {
-    warnOnce("missing-key", "UPSTREAM_API_KEY 未配置，原版交叉验证通道已禁用（单方结算同样无法生效）");
-    return { data: null, reason: "missing-upstream-key" };
-  }
+  const origin = resolveVpsOrigin(env);
+  const headers = { Accept: "application/json" };
+  // Go 服务若开启 PCSR_RANKED_REQUIRE_KEY (默认 true), 传与客户端一致的公开 API Key
+  headers["X-API-Key"] = (env && env.PCSR_RANKED_API_KEY) || "FMP_2024_PEAK_CLIMB_AUTH_v1_7B8C9D2E";
 
   try {
-    const resp = await fetch(`${UPSTREAM_API}/ranked/races/${encodeURIComponent(key)}`, {
+    const resp = await fetch(`${origin}/rp/internal/races/${encodeURIComponent(key)}`, {
       method: "GET",
-      headers: { "X-API-Key": upstreamKey },
-      signal: AbortSignal.timeout(3000),
+      headers,
+      signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
     });
-    if (!resp.ok) {
-      // 401/403 说明 Key 失效或上游轮换了鉴权, 必须显式暴露
-      if (resp.status === 401 || resp.status === 403) {
-        warnOnce("auth-failed", `上游拒绝鉴权 (HTTP ${resp.status})，请检查 UPSTREAM_API_KEY 是否仍然有效`);
-      }
-      return { data: null, reason: `upstream-http-${resp.status}` };
+    if (resp.status === 404) {
+      return { data: null, reason: "room-not-found-on-vps" };
     }
-
+    if (!resp.ok) {
+      return { data: null, reason: `vps-http-${resp.status}` };
+    }
     const data = await resp.json();
-    if (!data || !data.race) return { data: null, reason: "upstream-no-race" };
+    if (!data || !data.race) return { data: null, reason: "vps-no-race" };
 
-    // 只缓存成功响应: 失败必须让下一次调用真的重试, 不能被缓存放大成"永远查不到"
     _cache.set(key, { at: now, ttl: cacheTtlForRace(data.race), data });
     if (_cache.size > 200) {
-      // 极简淘汰: 上限内够用, 不值得为此引入 LRU
       const oldest = _cache.keys().next();
       if (!oldest.done) _cache.delete(oldest.value);
     }
     return { data, reason: null };
   } catch (err) {
-    warnOnce("fetch-failed", `上游请求异常: ${err && err.message ? err.message : err}`);
-    return { data: null, reason: "upstream-fetch-error" };
+    warnOnce("fetch-failed", `VPS 房态请求异常: ${err && err.message ? err.message : err}`);
+    return { data: null, reason: "vps-fetch-error" };
   }
 }
 
-// 房间规则是否为原版
-//
-// 上游 /ranked/races/{code} 的 race 对象里 customRules 与 autoEndMs 是同层兄弟字段
-// (客户端 RaceService 就是这么读的), 因此这里能拿到服务端权威的规则状态
 export function inspectRaceRules(race) {
   if (!race) return { dirty: false, reason: "" };
-
   const reasons = [];
-
   const cr = race.customRules;
   if (cr && typeof cr === "object") {
     const items = cr.items && typeof cr.items === "object" ? Object.keys(cr.items) : [];
@@ -89,30 +84,11 @@ export function inspectRaceRules(race) {
     const n = items.length + settings.length;
     if (n > 0) reasons.push(`custom_rules_x${n}`);
   }
-
-  // 复活开关是独立的第二维漏洞: 开着复活时死亡不判负, 房主获得单向优势
-  if (toBool(race.reviveDead)) reasons.push("revive_dead");
-
+  if (race.reviveDead === true || race.reviveDead === 1 || race.reviveDead === "true") reasons.push("revive_dead");
   return { dirty: reasons.length > 0, reason: reasons.join("+") };
 }
 
-// 上游布尔字段的宽松解析
-function toBool(v) {
-  if (v === true || v === 1) return true;
-  if (typeof v === "string") {
-    const s = v.trim().toLowerCase();
-    return s === "1" || s === "true";
-  }
-  return false;
-}
-
-// PCSR 房间身份的云端判定 (严格对齐 0.7.x src/Core/Rules/RoomMagicCodec.cs)
-// 新基址 150000, 区间 180: 3 玩法 x 60 (其中 0..29 = 计分房, 30..59 = 非计分房)
-//   offset = playstyle * 60 + (rated ? 0 : 30) + format * 10 + (ascent - (-1))
-//   合法组合:
-//     format 0 (全山标准)   : ascent -1..0
-//     format 1 (高难天阶)   : ascent  1..8
-//     format 2 (单群系冲刺) : ascent -1..8
+// 与客户端 RoomMagicCodec.TryParseCore 完全一致的魔数解析
 const PCSR_MAGIC_BASE = 150000;
 const PCSR_RATED_SPAN = 30;
 const PCSR_PLAYSTYLE_SPAN = 60;
@@ -145,16 +121,11 @@ export function parsePcsrMagicAutoEndMs(v) {
   return { rated, playstyle, format, ascent };
 }
 
-// 排位结算只认结构自洽且 rated=true 的 PCSR 魔数
 export function isPcsrMagicAutoEndMs(v) {
   const parsed = parsePcsrMagicAutoEndMs(v);
   return !!(parsed && parsed.rated);
 }
 
-// 基于已拉取的上游快照做房间身份判定 (同步, 无额外网络 IO)
-// 三态语义:
-//   available=false     上游不可达 -> 调用方必须放行
-//   available && !pcsr  -> 确定不是 PCSR 计分房 (含原版房、非法魔数与非计分私密房), 该局不能计入排位
 export function checkPcsrRoomIdentityFromState(state) {
   if (!state || !state.data || !state.data.race) {
     return {
@@ -210,7 +181,6 @@ export async function checkPcsrRoomIdentity(env, inviteCode) {
   return checkPcsrRoomIdentityFromState(state);
 }
 
-// 基于已拉取的上游快照做规则闸检查 (同步, 无额外网络 IO)
 export function checkRaceRulesFromState(state) {
   if (!state || !state.data || !state.data.race) {
     return { available: false, dirty: false, reason: (state && state.reason) || "upstream-unavailable" };
@@ -219,17 +189,26 @@ export function checkRaceRulesFromState(state) {
   return { available: true, dirty: rules.dirty, reason: rules.reason };
 }
 
-// 独立的规则闸: 只问"这个房间的规则是不是原版", 与胜负无关
-//
-// 三态语义:
-//   available=false   上游不可达/未配置 -> 调用方必须放行, 否则会阻断全部结算
-//   available && dirty -> 确定非原版, 强制按作废落库
 export async function checkRaceRulesOnly(env, inviteCode) {
   const state = await fetchRaceState(env, inviteCode);
   return checkRaceRulesFromState(state);
 }
 
-export function verifyWithVanillaRaceState(state, inviteCode, playerA, playerB, expectedSeed) {
+const VPS_TIE_TOLERANCE_MS = 16;
+// 客户端声称完赛用时 vs VPS 服务端记录的 totalMs 容差 (覆盖帧采样与浮点舍入, 防止改包伪造极短用时)
+const VPS_DURATION_CLAIM_TOLERANCE_MS = 3000;
+
+// 玩家结算后几秒内会自动退房回主菜单 (removed=true), 但完赛/投降/死亡事实仍然保留在快照/归档中,
+// 因此判断"是否完赛/是否主动认输"绝不能过滤 removed
+function isFinishedTimed(p) {
+  return !!(p && (p.state === "finished" || p.finishReason === "completed") && Number(p.totalMs) > 0);
+}
+
+// 基于 VPS 权威快照做交叉核验:
+// - 比双方服务端记录的真实完赛用时 totalMs (不比 HTTP 到达先后)
+// - 客户端声称的完赛用时 durationMs 若与 VPS totalMs 严重不符, 直接判拒绝 (防改包虚报)
+// - 覆盖不登顶的正常胜局: 对手服务端确认阵亡 (deaths>0) / 对手主动退房 removed / 对手 45s 无活跃 liveStale
+export function verifyWithVanillaRaceState(state, inviteCode, playerA, playerB, expectedSeed, reporterDurationMs = 0) {
   if (!state || !state.data) {
     return {
       verified: false,
@@ -237,78 +216,113 @@ export function verifyWithVanillaRaceState(state, inviteCode, playerA, playerB, 
     };
   }
   const data = state.data;
-
   const race = data.race;
   const participants = data.participants || [];
-  if (!race) return { verified: false, reason: "upstream-no-race" };
+  if (!race) return { verified: false, reason: "vps-no-race" };
 
-  // 盲种房: 比对只在可读阶段进行
-  const seedReadable = race.status && race.status !== "lobby";
-  if (seedReadable && Number(race.seed) !== Number(expectedSeed)) {
+  const pA = participants.find((p) => p.steamId === playerA);
+  if (!pA) return { verified: false, reason: "reporter-not-in-room-snapshot" };
+
+  if (Number(race.seed) !== Number(expectedSeed)) {
     return {
       verified: false,
       reason: `seed-mismatch(${race.seed}!=${expectedSeed})`,
     };
   }
 
-  // 规则校验必须放在胜负判定之前: 规则非原版的对局不管谁赢都不能计入 ELO
   const rules = inspectRaceRules(race);
   if (rules.dirty) {
-    console.log(`[vanilla] 规则非原版 room=${inviteCode} reason=${rules.reason} status=${race.status}`);
+    console.log(`[room-verify] 规则非原版 room=${inviteCode} reason=${rules.reason} status=${race.status}`);
     return { verified: false, dirtyRules: true, reason: `dirty-rules(${rules.reason})` };
   }
 
-  const pA = participants.find((p) => p.steamId === playerA);
-  const pB = participants.find((p) => p.steamId === playerB);
-
-  // 上报方自己必须仍在赛事里, 否则我们连"谁在提问"都无法确认
-  if (!pA) return { verified: false, reason: "reporter-not-in-race" };
-
-  // 带 removed 标记的参与者 = 已离开赛事, 不是竞技结果
-  if (pA.removed) return { verified: false, reason: "reporter-removed" };
-
-  // 情况1：一方真实登顶完赛且 Rank === 1 (覆盖另一方未完赛或另一方完赛但 Rank > 1)
-  if (pB && pA.state === "finished" && Number(pA.rank) === 1 && (pB.state !== "finished" || Number(pB.rank) > 1)) {
-    return { verified: true, winnerSteamId: playerA };
-  }
-  if (pB && pB.state === "finished" && Number(pB.rank) === 1 && (pA.state !== "finished" || Number(pA.rank) > 1)) {
-    return { verified: true, winnerSteamId: playerB };
-  }
-
-  // 情况2：一方确实死亡 (deaths > 0) 且状态 dnf, 另一方存活
-  // 注意: 单纯 dnf 而没有 deaths 记录无法区分"死亡"与"掉线", 必须要求 deaths > 0
-  if (pB && pB.state === "dnf" && pB.deaths > 0 && pA.state !== "dnf") {
-    return { verified: true, winnerSteamId: playerA };
-  }
-  if (pA.state === "dnf" && pA.deaths > 0 && pB && pB.state !== "dnf") {
-    return { verified: true, winnerSteamId: playerB };
-  }
-
-  // 情况3 (单方结算通道): 对手已从赛事中离开, 而本机确实登顶完赛。
-  //
-  // 这是唯一允许"只凭一方上报就判定胜利"的通道, 依据全部来自上游服务端的快照,
-  // 客户端无法伪造: removed 由服务端在对手离开/被踢/掉线超时后写入,
-  // participants 里查不到对手同样只能是服务端行为。
-  if (pA.state === "finished") {
-    const leftRace = !pB || pB.removed === true;
-    const notInLobby = race.status && race.status !== "lobby";
-    if (leftRace && notInLobby) {
-      const method = pB ? "opponent_removed" : "opponent_absent";
-      // 单方结算留痕: 这是唯一绕过双端共识的通道, 不打印就无法事后追溯
-      console.log(`[vanilla] 单方结算 ${method} room=${inviteCode} winner=${playerA} status=${race.status}`);
+  // 上报方声称已登顶 (durationMs>0): VPS 必须有对应 finished 记录且用时吻合
+  if (Number(reporterDurationMs) > 0) {
+    if (!isFinishedTimed(pA)) {
+      return { verified: false, reason: `reporter-claims-finish-but-vps-${pA.removed ? "removed" : pA.state}` };
+    }
+    if (Math.abs(Number(pA.totalMs) - Number(reporterDurationMs)) > VPS_DURATION_CLAIM_TOLERANCE_MS) {
       return {
-        verified: true,
-        winnerSteamId: playerA,
-        method,
+        verified: false,
+        reason: `duration-mismatch(vps=${pA.totalMs},claim=${reporterDurationMs})`,
       };
     }
   }
 
-  // 走到这里说明上游快照存在但没有任何一条规则命中。
-  // 把 A/B 双方真实状态回传, 客户端日志里就能直接看出卡在哪。
+  const pB = participants.find((p) => p.steamId === playerB);
+
+  // 1) 主动投降/弃权属硬结论 (aborted 或 died/deaths>0), 与收房超时的 timeout dnf 严格区分
+  const reasonA = String(pA.finishReason || "").toLowerCase();
+  const reasonB = String(pB && pB.finishReason ? pB.finishReason : "").toLowerCase();
+  const pBForfeit = !!(
+    pB &&
+    (reasonB === "aborted" ||
+      (pB.state === "dnf" && reasonB === "died" && Number(pB.deaths || 0) > 0))
+  );
+  const pAForfeit = !!(
+    pA &&
+    (reasonA === "aborted" ||
+      (pA.state === "dnf" && reasonA === "died" && Number(pA.deaths || 0) > 0))
+  );
+  if (pBForfeit && !pAForfeit) {
+    return { verified: true, winnerSteamId: playerA, method: "vps_opponent_forfeit" };
+  }
+  if (pAForfeit && !pBForfeit) {
+    return { verified: false, reason: "reporter-forfeit-or-died" };
+  }
+
+  // 2) 双方均已完赛: 按服务端 totalMs 比快慢 (与网络到达先后无关)
+  if (isFinishedTimed(pA) && isFinishedTimed(pB)) {
+    const ta = Number(pA.totalMs);
+    const tb = Number(pB.totalMs);
+    if (Math.abs(ta - tb) <= VPS_TIE_TOLERANCE_MS) {
+      return { verified: false, tie: true, reason: `vps_time_tie(${ta}~${tb})` };
+    }
+    return {
+      verified: true,
+      winnerSteamId: ta < tb ? playerA : playerB,
+      durationMs: ta < tb ? ta : tb,
+      method: "vps_finish_time_cross_check",
+    };
+  }
+
+  // 3) 只有一方有服务端完赛用时: 完赛者胜
+  if (isFinishedTimed(pA)) {
+    return { verified: true, winnerSteamId: playerA, durationMs: Number(pA.totalMs), method: "vps_finish_time_cross_check" };
+  }
+  if (isFinishedTimed(pB)) {
+    return { verified: true, winnerSteamId: playerB, durationMs: Number(pB.totalMs), method: "vps_finish_time_cross_check" };
+  }
+
+  // 4) 均未登顶: 对手服务端硬证据判本机胜
+  if (pA.removed && reasonA !== "aborted" && reasonA !== "died" && pA.state !== "dnf" && !isFinishedTimed(pA)) {
+    return { verified: false, reason: "reporter-left-room-first" };
+  }
+  if (race.status === "lobby") {
+    return { verified: false, reason: "room-still-in-lobby" };
+  }
+
+  // 5) 对手服务端确认阵亡 (Go Finish(died) 已保证 deaths>=1)
+  if (pB && pB.state === "dnf" && Number(pB.deaths || 0) > 0 && pA.state !== "dnf") {
+    return { verified: true, winnerSteamId: playerA, method: "vps_opponent_dnf_deaths" };
+  }
+
+  // 6) 对手主动离开房间 (HTTP leave/kick 写入的 removed 墓碑)
+  if (pB && pB.removed === true && pA.state !== "dnf") {
+    return { verified: true, winnerSteamId: playerA, method: "opponent_removed" };
+  }
+  if (!pB && pA.state === "finished" && pB !== undefined) {
+    return { verified: true, winnerSteamId: playerA, method: "opponent_absent" };
+  }
+
+  // 7) 对手杀进程/断网超过 45s 无任何活跃包 (VPS 服务端 lastSeen 判定)
+  if (pB && pB.liveStale === true && pA.state !== "dnf") {
+    return { verified: true, winnerSteamId: playerA, method: "opponent_absent" };
+  }
+
   return {
     verified: false,
-    reason: `no-rule-matched(A=${pA.state},B=${pB ? pB.state : "absent"},status=${race.status})`,
+    reason: `no-rule-matched(A=${pA.state},B=${pB ? (pB.removed ? "removed" : pB.state) : "absent"},status=${race.status})`,
   };
 }
 
