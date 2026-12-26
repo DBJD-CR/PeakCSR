@@ -60,12 +60,13 @@ namespace PeakCSR
                     return false;
                 }
 
-                // ---- 类型 3: PCSR 房必须凑齐两个人 ----
+                // ---- 类型 3: PCSR 房必须凑齐两个人 (只计未 removed 的活跃选手) ----
                 RaceInfo race = coord.Gateway.CurrentRace;
-                if (race != null && race.RunnerCount < 2)
+                int activeRunners = PcsrLiveRaceGate.CountActiveRunners(race);
+                if (activeRunners < 2)
                 {
-                    PcsrLog.LogWarning("[PeakCSR] 已拦截单人开赛: 房间里只有 " + race.RunnerCount
-                        + " 名选手。");
+                    PcsrLog.LogWarning("[PeakCSR] 已拦截单人开赛: 房间里只有 " + activeRunners
+                        + " 名活跃选手。");
                     Reject(__0, CsrLoc.T("status.start_needs_opponent"));
                     return false;
                 }
