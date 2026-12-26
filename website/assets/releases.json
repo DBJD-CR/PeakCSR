@@ -1,0 +1,100 @@
+{
+  "updatedAt": "2026-12-26",
+  "packageName": "DBJD-CR-PeakCSR",
+  "repoUrl": "https://github.com/DBJD-CR/PeakCSR",
+  "releasesPageUrl": "https://github.com/DBJD-CR/PeakCSR/releases",
+  "dependencies": [
+    "BepInEx-BepInExPack_PEAK-5.4.75301",
+    "PeakCode-PEAK_RANKED-1.6.0"
+  ],
+  "pending": {
+    "range": "0.7.x 开发期",
+    "fromVersion": "0.6.30",
+    "note": "0.7 系列正在密集打磨中。自 0.6 最后一个版本（v0.6.30）以来的全量更新内容，将在 0.7 系列开发稳定后统一整理成分类日志发布于此。当前最新可联机安装包已可直接下载。"
+  },
+  "releases": [
+    {
+      "version": "0.7.24",
+      "date": "2026-12-26",
+      "size": 1399588,
+      "sha256": "84da8ecedb4ac528f7cad1b653cf250881711e02a664eb5904815e511554da97",
+      "mirror": true,
+      "githubAsset": "https://github.com/DBJD-CR/PeakCSR/releases/download/v0.7.24/DBJD-CR-PeakCSR-0.7.24.zip",
+      "releaseUrl": "https://github.com/DBJD-CR/PeakCSR/releases/tag/v0.7.24",
+      "summary": "标准 Thunderstore zip 安装包，可通过模组管理器「Import local mod」直接导入，无需解压。",
+      "entries": []
+    },
+    {
+      "version": "0.7.23",
+      "date": "2026-12-26",
+      "size": 1382243,
+      "sha256": "e02b82b9a42e27e8d0571fd357eea064f8601f4ab3f0725b520eb6ddc5bddf1d",
+      "mirror": true,
+      "githubAsset": "https://github.com/DBJD-CR/PeakCSR/releases/download/v0.7.23/DBJD-CR-PeakCSR-0.7.23.zip",
+      "releaseUrl": "https://github.com/DBJD-CR/PeakCSR/releases",
+      "summary": "标准 Thunderstore zip 安装包，可通过模组管理器「Import local mod」直接导入，无需解压。",
+      "entries": []
+    },
+    {
+      "version": "0.6.30",
+      "date": "2026-12-11",
+      "size": 1099087,
+      "sha256": "8d1cc6c24f8cde90f4265d35b362d8c576ecd38b0ef0b1ce99d08efd3f9a8e34",
+      "mirror": false,
+      "githubAsset": "https://github.com/DBJD-CR/PeakCSR/releases/download/v0.6.30/DBJD-CR-PeakCSR-0.6.30.zip",
+      "releaseUrl": "https://github.com/DBJD-CR/PeakCSR/releases/tag/v0.6.30",
+      "compareUrl": "https://github.com/DBJD-CR/PeakCSR/compare/v0.6.29...v0.6.30",
+      "summary": "0.6 系列最后一个版本",
+      "entries": [
+        {
+          "type": "change",
+          "text": "胜方的领先奖励会更容易获得，且奖励幅度更多。"
+        }
+      ]
+    },
+    {
+      "version": "0.6.29",
+      "date": "2026-12-11",
+      "size": 1098488,
+      "sha256": "258c6f91e6cf87f0955b5601e746baa4c725d1c90cb17ec2532d03bd017d4009",
+      "mirror": false,
+      "githubAsset": "https://github.com/DBJD-CR/PeakCSR/releases/download/v0.6.29/DBJD-CR-PeakCSR-0.6.29.zip",
+      "releaseUrl": "https://github.com/DBJD-CR/PeakCSR/releases/tag/v0.6.29",
+      "compareUrl": "https://github.com/DBJD-CR/PeakCSR/compare/v0.5.23...v0.6.29",
+      "summary": "首个上架发行版，天梯体系重构与客户端升级",
+      "entries": [
+        {
+          "type": "feature",
+          "text": "0.6.0 天梯体系重构与客户端全面升级，基础功能已可用。"
+        }
+      ]
+    },
+    {
+      "version": "0.5.23",
+      "date": "2026-11-26",
+      "size": 320223,
+      "sha256": "a9495ec7b6daa3e377c4a3a44d4b29fddce0dd5f9edf59dd6ff3189161ced51c",
+      "mirror": false,
+      "githubAsset": "https://github.com/DBJD-CR/PeakCSR/releases/download/v0.5.23/DBJD-CR-PeakCSR-0.5.23.zip",
+      "releaseUrl": "https://github.com/DBJD-CR/PeakCSR/releases/tag/v0.5.23",
+      "summary": "稳定性修复版本",
+      "entries": [
+        {
+          "type": "fix",
+          "text": "一个大概暂时稳定的版本，解决了之前的诸多问题。"
+        }
+      ]
+    },
+    {
+      "version": "0.4.1",
+      "date": "2026-11-20",
+      "size": 107868,
+      "sha256": "22094cf02f410d3cd4d14842d8b9053cbce07203521733cbd51e87501e9de15a9",
+      "mirror": false,
+      "githubAsset": "https://github.com/DBJD-CR/PeakCSR/releases/download/v0.4.1/DBJD-CR-PeakCSR-0.4.1.zip",
+      "releaseUrl": "https://github.com/DBJD-CR/PeakCSR/releases/tag/v0.4.1",
+      "summary": "早期发行版存档",
+      "entries": []
+    }
+  ]
+}
