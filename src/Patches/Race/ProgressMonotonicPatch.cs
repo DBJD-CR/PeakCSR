@@ -7,11 +7,12 @@ namespace PeakCSR
 {
     // 修正 RANKED 原生 RaceProgress 的进度跳变与结算失真
     //
-    // 几何口径见 ProgressProjection (主轴定段 + 段内加权投影)
+    // 几何口径: 主山段与单群系统一用 LineProgressAxis (路线对应起终点 + 加权剩余代价),
+    //          仅在直线轴取点失败时回退 ProgressProjection 锚点链兜底
     // 本补丁负责三件事:
     //   1) 用几何值替换 RANKED 的离散索引算法
     //   2) 补回 RANKED 自己的"零点归一化", 但带健全性护栏
-    //   3) 单调不减 + 只有确认登顶才给 1.0
+    //   3) 削抖跟随真实回落 + 只有确认登顶才给 1.0
     [HarmonyPatch(typeof(RaceProgress), "Current")]
     public static class ProgressMonotonicPatch
     {
@@ -26,12 +27,49 @@ namespace PeakCSR
         private static float _lastFallbackLogAt;
         private const int FallbackWarnFrames = 120;
 
+        // 直线轴缓存 (anchors 引用与路线号不变则轴不变)
+        private static ProgressAnchor[] _lineAxisSource;
+        private static int _lineAxisRoute = int.MinValue;
+        private static LineProgressAxis _lineAxis;
+
+        private static bool TryGetLineAxis(int route, ProgressAnchor[] anchors, out LineProgressAxis axis)
+        {
+            if (route < 0)
+            {
+                axis = new LineProgressAxis();
+                return false;
+            }
+            // 失败不缓存: 出口篝火可能在场景初始化稍后才出现, 允许后续帧重试直到就绪
+            if (_lineAxisSource == null || !ReferenceEquals(anchors, _lineAxisSource) || _lineAxisRoute != route)
+            {
+                LineProgressAxis built;
+                bool ok = LineProgressRoute.TryBuildAxis(anchors, route, out built);
+                if (ok)
+                {
+                    _lineAxisSource = anchors;
+                    _lineAxisRoute = route;
+                    _lineAxis = built;
+                }
+                else
+                {
+                    axis = new LineProgressAxis();
+                    return false;
+                }
+            }
+            axis = _lineAxis;
+            return axis.Valid;
+        }
+
         public static void ResetGeometryBaseline()
         {
             _geoBaseline = 0f;
             _hasGeoBaseline = false;
             _skipBaselineNormalization = false;
             _fallbackFrames = 0;
+            _lineAxisSource = null;
+            _lineAxisRoute = int.MinValue;
+            _lineAxis = new LineProgressAxis();
+            _lineLogged = false;
             ResetNadirPhase();
         }
 
@@ -186,6 +224,18 @@ namespace PeakCSR
 
                 LogNadirProbe(center, -1f, false, inNadir);
 
+                // 主山与单群系统一使用起终点直线代价轴: 消除跨群系/篝火锚点跳变。
+                // 直线轴在入口篝火处天然接近 0, 不再叠 geoBaseline 二次拉伸, 与段边界快照同尺。
+                LineProgressAxis lineAxis;
+                if (TryGetLineAxis(route, anchors, out lineAxis))
+                {
+                    float lineNorm = lineAxis.Compute(center.x, center.y, center.z);
+                    lineNorm = ClampUntilFinish(lineNorm, anchors, center);
+                    LogLineProgress(lineAxis, center, lineNorm);
+                    return lineNorm;
+                }
+
+                // 直线轴取点失败时的兜底: 回退原有锚点链算法
                 ProgressSample sample = ComputeByPrepared(anchors, center);
                 if (!sample.Valid) return -1f;
 
@@ -240,12 +290,19 @@ namespace PeakCSR
             if (inNadir)
             {
                 _nadirEntered = true;
-                // 同步给会话: 结算侧的 ELO 进度补偿需要这个维度
+                // 同步给会话: 结算侧的 ELO 进度补偿需要这个维度; 同时兜底补记天底入口主山末段分段
                 try
                 {
                     MatchCoordinator mc = MatchCoordinator.Instance;
                     MatchSession session = mc != null ? mc.CurrentSession : null;
-                    if (session != null) session.SelfEnteredNadir = true;
+                    if (session != null)
+                    {
+                        session.SelfEnteredNadir = true;
+                        long entryMs = RankedPeak.Timer.RaceTimer.Instance != null
+                            ? RankedPeak.Timer.RaceTimer.Instance.CurrentElapsedMs
+                            : gateway.TimerElapsedMs;
+                        session.RecordNadirEntrySplit(entryMs);
+                    }
                 }
                 catch { }
                 // 首次进入时放行一次回落
@@ -446,6 +503,22 @@ namespace PeakCSR
             catch
             {
             }
+        }
+
+        private static bool _lineLogged;
+
+        private static void LogLineProgress(LineProgressAxis axis, UnityEngine.Vector3 center, float norm)
+        {
+            if (_lineLogged) return;
+            _lineLogged = true;
+            try
+            {
+                PcsrLog.LogInfo("[PeakCSR] 直线进度轴已启用: S=(" + axis.Sx.ToString("F0") + "," + axis.Sy.ToString("F0") + "," + axis.Sz.ToString("F0")
+                    + ") T=(" + axis.Tx.ToString("F0") + "," + axis.Ty.ToString("F0") + "," + axis.Tz.ToString("F0")
+                    + ") 总代价=" + axis.Total.ToString("F0") + " 首采样=" + (norm * 100f).ToString("F2") + "%"
+                    + " 当前坐标=(" + center.x.ToString("F0") + "," + center.y.ToString("F0") + "," + center.z.ToString("F0") + ")");
+            }
+            catch { }
         }
 
         // 段落切换时才打一行, 用于验证"玩家是否真的随着前进在换段"
