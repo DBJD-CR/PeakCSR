@@ -9,8 +9,13 @@ export function getAscentMultiplier(ascent) {
   return a < 0 ? rules.tenderfootMultiplier : rules.ascentMultipliers[a] || 1.0;
 }
 
-// 单群系顶峰收尾路线
-export const SUMMIT_ROUTE_MIN = 4;
+// 单群系冲刺路线倍率: 1 海岸 0.16 / 2 雨林·森蕈 0.20 / 3 雪山·方山 0.26 / 4 火山·雾沼 0.40
+// 未知路线兜底 0.20x, 与客户端 EloEngine 同口径
+export function getBiomeSprintRouteFactor(route) {
+  const table = rules.biomeSprintRouteFactors || {};
+  const factor = Number(table[String(Number(route) || 0)]);
+  return factor > 0 ? factor : 0.2;
+}
 
 // 单群系冲刺下的天阶倍率映射: 天阶 4 -> 天阶 3, 天阶 8 -> 天阶 7; 其他赛制不受影响
 function resolveAscentForFormat(format, ascent) {
@@ -23,25 +28,21 @@ function resolveAscentForFormat(format, ascent) {
   return a;
 }
 
-// 玩法维度倍率: 纯体术 1.25x 只乘基础分权重, 与客户端 GetPlaystyleMultiplier 一致
+// 玩法维度倍率: 纯体术 1.20x 只乘基础分权重, 与客户端 GetPlaystyleMultiplier 一致
 export function getPlaystyleMultiplier(playstyle) {
   const table = rules.playstyleMultipliers || {};
-  if (Number(playstyle) === 1) return Number(table.pureBody) > 0 ? Number(table.pureBody) : 1.25;
+  if (Number(playstyle) === 1) return Number(table.pureBody) > 0 ? Number(table.pureBody) : 1.20;
   return Number(table.standard) > 0 ? Number(table.standard) : 1.0;
 }
 
 // 与客户端 EloEngine.GetModeMultiplier 严格一致
-// route 省略 (=0) 表示全山, 不参与顶峰收尾加成
+// route 仅在单群系冲刺下生效, 按 1~4 取路线倍率; 其他赛制忽略
 // playstyle 省略 (=0) 表示标准玩法
 export function getModeMultiplier(format, ascent, route, playstyle = 0) {
   const ascentMult = getAscentMultiplier(resolveAscentForFormat(format, ascent));
   let mult = ascentMult;
   if (format === 2) {
-    let factor = rules.biomeSprintFactor;
-    const r = Number(route) || 0;
-    if (r >= SUMMIT_ROUTE_MIN) {
-      factor *= rules.biomeSprintSummitRouteFactor || 1.0;
-    }
+    const factor = getBiomeSprintRouteFactor(route);
     mult = factor * ascentMult;
   }
   mult *= getPlaystyleMultiplier(playstyle);
@@ -138,10 +139,12 @@ export function computeProgressModifier(
 // ===== Anti-Boost (方案 1.2.4 修复: 云端结算补齐与客户端一致的防刷分) =====
 // 判定顺序与客户端 AntiBoostPolicy.Evaluate 严格一致:
 //   频次上限(>=3 -> 0) → 分差(>gapThreshold -> gapWeight) → 第3局衰减(==2 -> repeatWeight) → 1.0
-// freqSource: 查询 settled_matches 中双方近 30 分钟的交手次数 (对称条件, 一次查询即可)
-export async function evaluateAntiBoostWeight(db, winnerId, loserId, winnerElo, loserElo) {
+// windowEndAtMs: 本局权威开赛时刻 T_start, 窗口只统计 [T_start - windowMinutes, T_start] 内已结算的历史交手;
+//   交手记录仍按 settled_at (结算时间) 落库, 未传 T_start 时回退当前时间
+export async function evaluateAntiBoostWeight(db, winnerId, loserId, winnerElo, loserElo, windowEndAtMs = null) {
   const ab = rules.antiBoost;
-  const recentCount = await countRecentEncounters(db, winnerId, loserId, ab.windowMinutes);
+  const refAt = Number(windowEndAtMs) > 0 ? Number(windowEndAtMs) : Date.now();
+  const recentCount = await countRecentEncounters(db, winnerId, loserId, ab.windowMinutes, refAt);
   const gap = Math.abs(winnerElo - loserElo);
 
   let weight = 1.0;
@@ -156,17 +159,89 @@ export async function evaluateAntiBoostWeight(db, winnerId, loserId, winnerElo, 
   return { winnerWeight: weight, loserWeight: weight };
 }
 
-// 查询 settled_matches: 该玩家作为胜方或败方、对手为 opponentId 的近期结算次数
-async function countRecentEncounters(db, selfId, opponentId, windowMinutes) {
-  const since = Date.now() - windowMinutes * 60 * 1000;
+// 防刷环判定: 近 60 分钟高频且伴随大量低进度速败, 或近 120 分钟疯狂刷局
+// 命中时由 report.js 将本局作废 (is_void=1), 双方 ELO 与胜负均不动
+export function isFastLossRecord(progress, endReason) {
+  const ab = rules.antiBoost;
+  const p = Number(progress);
+  if (!(p >= 0) || p >= (Number(ab.fastLossMaxProgress) || 0.1)) return false;
+  const reason = String(endReason || "").toLowerCase();
+  return reason !== "summit";
+}
+
+export async function evaluateBoostRingGuard(db, winnerId, loserId, winnerProgress, loserProgress, endReason, nowMs = Date.now()) {
+  const ab = rules.antiBoost;
+  if (!ab || (!Number(ab.fastLossMinEncounters) && !Number(ab.volumeMaxEncounters))) {
+    return { blocked: false, reason: "" };
+  }
+  const maxWindowMin = Math.max(Number(ab.fastLossWindowMinutes) || 60, Number(ab.volumeWindowMinutes) || 120);
+  const since = nowMs - maxWindowMin * 60 * 1000;
+  const { results } = await db
+    .prepare(
+      `SELECT winner_steam_id, loser_steam_id, winner_progress, loser_progress, end_reason, settled_at
+       FROM settled_matches
+       WHERE is_void = 0 AND settled_at >= ?
+         AND ((winner_steam_id = ? AND loser_steam_id = ?) OR (winner_steam_id = ? AND loser_steam_id = ?))
+       ORDER BY settled_at DESC LIMIT 200`,
+    )
+    .bind(since, winnerId, loserId, loserId, winnerId)
+    .all();
+
+  const rows = results || [];
+  const fastSince = nowMs - (Number(ab.fastLossWindowMinutes) || 90) * 60 * 1000;
+  let recentFastWindowTotal = 0;
+  let fastLossCount = 0;
+  for (const r of rows) {
+    const ts = Number(r.settled_at) || 0;
+    if (ts >= fastSince) {
+      recentFastWindowTotal++;
+      const loserProg = Number(r.loser_progress);
+      if (isFastLossRecord(loserProg, r.end_reason)) fastLossCount++;
+    }
+  }
+
+  // 本局若本身是低进度速败, 计入速败统计
+  if (isFastLossRecord(loserProgress, endReason)) {
+    recentFastWindowTotal++;
+    fastLossCount++;
+  }
+
+  const minEnc = Number(ab.fastLossMinEncounters) || 4;
+  const minFast = Number(ab.fastLossMinCount) || 3;
+  if (recentFastWindowTotal >= minEnc && fastLossCount >= minFast) {
+    return {
+      blocked: true,
+      reason: "boost_fast_ring",
+      encounters: recentFastWindowTotal,
+      fastLosses: fastLossCount,
+    };
+  }
+
+  // 本局计入 120 分钟总量 (若本局发生在 fastWindow 内则上面已加过一次)
+  const volumeWindowMin = Number(ab.volumeWindowMinutes) || 180;
+  let volumeCount = 1; // 本局
+  const volumeSince = nowMs - volumeWindowMin * 60 * 1000;
+  for (const r of rows) {
+    if ((Number(r.settled_at) || 0) >= volumeSince) volumeCount++;
+  }
+  const maxVol = Number(ab.volumeMaxEncounters) || 16;
+  if (volumeCount >= maxVol) {
+    return { blocked: true, reason: "boost_volume_cap", encounters: volumeCount };
+  }
+  return { blocked: false, reason: "" };
+}
+
+// 查询 settled_matches: 窗口 [refAt - windowMinutes, refAt] 内该玩家与对手已结算的交手次数
+async function countRecentEncounters(db, selfId, opponentId, windowMinutes, refAt) {
+  const since = refAt - windowMinutes * 60 * 1000;
   const row = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM settled_matches
-     WHERE settled_at >= ?
+     WHERE settled_at >= ? AND settled_at <= ?
        AND ((winner_steam_id = ? AND loser_steam_id = ?) OR (winner_steam_id = ? AND loser_steam_id = ?))
        AND is_void = 0`,
     )
-    .bind(since, selfId, opponentId, opponentId, selfId)
+    .bind(since, refAt, selfId, opponentId, opponentId, selfId)
     .first();
   return (row && row.c) || 0;
 }
