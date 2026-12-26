@@ -15,10 +15,11 @@ import {
   sanitizeAffStatsJson,
   pickBetterAffStats,
 } from "../lib/splits.js";
-import { clampSeedElo } from "../domain/rating.js";
+import { clampSeedElo, evaluateBoostRingGuard } from "../domain/rating.js";
 import { sanitizePlayerName } from "../domain/nickname.js";
 import { getOrCreatePlayer, playerSnapshot, isPlaceholderName, invalidateNameRepairCache } from "../db/players.js";
 import { settleEloOnDb, recordVoidSettlement } from "../db/settlement.js";
+import { applyServerBehaviorStrike } from "./behavior.js";
 import {
   fetchRaceState,
   checkPcsrRoomIdentityFromState,
@@ -57,8 +58,7 @@ function evaluateIntegrity(raw) {
   const missingAnchors = intOf(raw.missingAnchors);
 
   const reasons = [];
-  // PCSR 封堵补丁命中 = L2 认定, 与 force_win 同级
-  // 客户端会先自行把这类局按作废上报, 这里兜底防止被绕过
+  // PCSR 封堵补丁命中仍记录为可疑标记; 是否作废由"触发方是否获胜"决定, 不走一刀切 blocking
   const exploitKinds = Array.isArray(raw.exploitKinds)
     ? raw.exploitKinds.filter((k) => typeof k === "string" && k.length > 0).slice(0, 8)
     : [];
@@ -74,11 +74,29 @@ function evaluateIntegrity(raw) {
   if (intOf(raw.consoleEvents) > 0) reasons.push("console_event");
   // 时钟异常只标记: 机械硬盘加载慢/Alt-Tab 都可能触发
   if (intOf(raw.clockMismatchTicks) > 0 || Math.abs(clockRatio - 1.0) > 0.02) reasons.push("clock_mismatch");
-  if (totalTicks > 0 && flaggedTicks / totalTicks > 0.05) reasons.push("flagged_ratio");
+  // flagged_ratio 必须伴随具体异常计数, 防止旧版哨兵把状态位算进 flaggedTicks 造成 100% 误报
+  const hasConcreteAnomaly =
+    intOf(raw.teleportTicks) > 0 ||
+    intOf(raw.flightTicks) > 0 ||
+    intOf(raw.kinematicTicks) > 0 ||
+    intOf(raw.speedImpossibleTicks) > 0 ||
+    intOf(raw.staminaNoDrainTicks) > 0 ||
+    intOf(raw.staminaOverMaxTicks) > 0 ||
+    intOf(raw.timeScaleTicks) > 0 ||
+    intOf(raw.clockMismatchTicks) > 0;
+  if (hasConcreteAnomaly && totalTicks > 0 && flaggedTicks / totalTicks > 0.15) reasons.push("flagged_ratio");
 
   // 特征名拼进 reason 便于后台按后缀聚合: exploit:cannon_backpack
   const reason = reasons.map((r) => (r === "exploit" ? "exploit:" + exploitKinds.join("+") : r)).join(",");
-  const blocking = reasons.indexOf("force_win") >= 0 || exploitKinds.length > 0;
+  const consoleSamples = Array.isArray(raw.consoleSamples)
+    ? raw.consoleSamples
+        .filter((s) => typeof s === "string" && s.trim().length > 0)
+        .map((s) => s.trim().slice(0, 120))
+        .slice(0, 8)
+        .join(" | ")
+        .slice(0, 900)
+    : "";
+  const blocking = reasons.indexOf("force_win") >= 0;
 
   const row = {
     v: intOf(raw.v) || 1,
@@ -99,6 +117,7 @@ function evaluateIntegrity(raw) {
     force_win_events: intOf(raw.forceWinEvents),
     warp_events: intOf(raw.warpEvents),
     console_events: intOf(raw.consoleEvents),
+    console_samples: consoleSamples,
     census_hash: String(raw.censusHash || "").slice(0, 64),
     census_count: intOf(raw.censusCount),
     missing_anchors: missingAnchors,
@@ -124,9 +143,9 @@ async function recordIntegrity(env, key, submitterId, integrity, now) {
        (match_key, submitter_steam_id, value_version, game_elapsed_ms, real_elapsed_ms, clock_ratio,
         sample_count, flagged_ticks, total_ticks, teleport_ticks, flight_ticks, kinematic_ticks,
         speed_impossible_ticks, stamina_no_drain_ticks, stamina_over_max_ticks, time_scale_ticks,
-        clock_mismatch_ticks, force_win_events, warp_events, console_events, census_hash, census_count,
+        clock_mismatch_ticks, force_win_events, warp_events, console_events, console_samples, census_hash, census_count,
         missing_anchors, exploit_kinds, suspicious, blocking, reason, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(match_key, submitter_steam_id) DO NOTHING`,
     )
       .bind(
@@ -150,6 +169,7 @@ async function recordIntegrity(env, key, submitterId, integrity, now) {
         r.force_win_events,
         r.warp_events,
         r.console_events,
+        r.console_samples,
         r.census_hash,
         r.census_count,
         r.missing_anchors,
@@ -170,75 +190,8 @@ function now0() {
   return Date.now();
 }
 
-// 双方各执一词时的用时仲裁阈值
-const SELF_WIN_TIE_MS = 16;
-
-// 单方自报胜利时的等待窗口
-//
-// 对手可能只是比我们晚几秒才上报。旧实现先到先得, 先写者直接定胜负,
-// 后到者只能按"已结算"接受败方扣分 —— 这就是"快了一秒却判负"的全部原因。
-// 现在改为: 窗口内等对手也报上来, 双方数据齐了再合并仲裁。
+// 自报胜利等待 VPS 权威核验/对手补报的收敛窗口 (超时一律作废, 不再盲信自报)
 const SELF_WIN_COOLDOWN_MS = 60000;
-
-// 两份"各执一词"的上报之间的用时仲裁
-//
-// 输入是双方各自的自我主张:
-//   { finished, durationMs, progress }
-//
-// 注意这不是抛硬币: 双方都自报赢时, 我们同时拥有两个独立的完赛用时,
-// 判据强度与"双端共识"等价, 只是结论相反所以需要额外一次比较。
-//
-// 返回 { winnerId } 或 { winnerId: null, voidReason }
-function arbitrateSelfWinConflict(reporterId, opponentId, mine, theirs) {
-  // 有效用时 = 声称完赛且真的带了一个正数用时
-  const mineTimed = mine.finished && mine.durationMs > 0;
-  const theirsTimed = theirs.finished && theirs.durationMs > 0;
-
-  // 双方都有有效用时: 比用时, 这是唯一真正可信的判据
-  if (mineTimed && theirsTimed) {
-    const gap = mine.durationMs - theirs.durationMs;
-    if (Math.abs(gap) <= SELF_WIN_TIE_MS) {
-      return {
-        winnerId: null,
-        voidReason: `self_win_time_tie(${mine.durationMs}~${theirs.durationMs})`,
-      };
-    }
-    return {
-      winnerId: gap < 0 ? reporterId : opponentId,
-      reason: `self_win_time(${mine.durationMs}vs${theirs.durationMs})`,
-    };
-  }
-
-  // 只有一方带有效用时: 该方胜. 另一方无法被比较, 不能凭"更快"拿走胜利
-  if (mineTimed !== theirsTimed) {
-    return {
-      winnerId: mineTimed ? reporterId : opponentId,
-      reason: "self_win_time_only",
-    };
-  }
-
-  // 双方都没有有效用时: 退到"谁声称完赛", 完赛方胜
-  // 另一方是在用"对手退赛/阵亡"判赢, 那种主张在有人真的登顶时必须让位
-  if (mine.finished !== theirs.finished) {
-    return {
-      winnerId: mine.finished ? reporterId : opponentId,
-      reason: "self_win_finish_only",
-    };
-  }
-
-  // 双方都没完赛: 退到进度比较, 差在千分之一以内视为无法分辨
-  const gap = mine.progress - theirs.progress;
-  if (Math.abs(gap) <= 0.001) {
-    return {
-      winnerId: null,
-      voidReason: `self_win_progress_tie(${mine.progress.toFixed(3)}~${theirs.progress.toFixed(3)})`,
-    };
-  }
-  return {
-    winnerId: gap > 0 ? reporterId : opponentId,
-    reason: `self_win_progress(${mine.progress.toFixed(3)}vs${theirs.progress.toFixed(3)})`,
-  };
-}
 
 // 结算应答统一附上权威档案快照 (分数 + 胜负统计)
 async function respWithSnapshot(env, steamId, payload, code = 200) {
@@ -258,6 +211,49 @@ async function respWithSnapshot(env, steamId, payload, code = 200) {
 // 作废落库后的权威回读应答:
 // recordVoidSettlement 使用 INSERT OR IGNORE, 若并发中的正常结算抢先落库,
 // 必须按实际已提交的行返回 already_settled + 真实 delta, 绝不能误报 settled_void 让客户端丢弃补传
+async function readOppClockRatio(db, key, reporterId) {
+  try {
+    const r = await db
+      .prepare(
+        "SELECT clock_ratio, real_elapsed_ms FROM match_integrity WHERE match_key = ? AND submitter_steam_id = ?",
+      )
+      .bind(key, reporterId)
+      .first();
+    if (r && Number(r.real_elapsed_ms) >= 15000) return Number(r.clock_ratio) || 1;
+  } catch {}
+  return 1;
+}
+
+async function markClockSpeedupIntegrity(env, key, winnerId, detail) {
+  try {
+    const existing = await env.DB.prepare(
+      "SELECT exploit_kinds, reason FROM match_integrity WHERE match_key = ? AND submitter_steam_id = ?",
+    )
+      .bind(key, winnerId)
+      .first();
+    if (existing) {
+      const prev = String(existing.reason || "");
+      const nextReason = (
+        prev.indexOf("clock_speedup") >= 0 ? prev : prev ? prev + ",clock_speedup" : "clock_speedup"
+      ).slice(0, 200);
+      await env.DB.prepare(
+        "UPDATE match_integrity SET suspicious = 1, reason = ? WHERE match_key = ? AND submitter_steam_id = ?",
+      )
+        .bind(nextReason, key, winnerId)
+        .run();
+    } else {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO match_integrity (match_key, submitter_steam_id, clock_ratio, suspicious, blocking, reason, created_at)
+           VALUES (?, ?, 2.0, 1, 0, 'clock_speedup', ?)`,
+      )
+        .bind(key, winnerId, Date.now())
+        .run();
+    }
+  } catch (e) {
+    console.warn("[report] 写入变速标记失败(可忽略): " + (e && e.message ? e.message : e));
+  }
+}
+
 async function replyCommittedVoid(env, key, reporterId, reporterName, reporterSeedElo, fallbackMethod, extra = {}) {
   const committed = await env.DB.prepare("SELECT * FROM settled_matches WHERE match_key = ?").bind(key).first();
   const rowIsVoid = !committed || !!committed.is_void;
@@ -520,6 +516,31 @@ async function mergeLateCurves(
 
 // 后到上报者的赛局元数据补写 (宝石类型 / 群系代码 / 锚点链权重 / 败方精确结束原因)
 // 按列原子基于数据库当前值条件合并, 防止并发迟到请求用陈旧 settledRow 快照覆盖彼此刚写入的字段
+// 作废局元数据补写: 历史作废分支 end_reason 落的是空串, 后到者携带精确 endReason (如 loser_died) 时补齐;
+// 若作废行是 unverified/client_void 且后到人给出了真实作废码, 同时补一个说明用的 client_void 后缀不动 (保留首报认定根因)
+async function mergeLateVoidEndReason(env, key, settledRow, reporterId, endReason, voidReason) {
+  if (!settledRow || !settledRow.is_void) return;
+  const isParticipant = settledRow.winner_steam_id === reporterId || settledRow.loser_steam_id === reporterId;
+  if (!isParticipant) return;
+  const cleanEnd = sanitizeEndReason(endReason);
+  const cleanVoid = String(voidReason || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_:+]/g, "")
+    .slice(0, 48);
+  if (!cleanEnd && !cleanVoid) return;
+  try {
+    await env.DB.prepare(
+      `UPDATE settled_matches
+          SET end_reason = CASE WHEN COALESCE(end_reason, '') = '' AND ? <> '' THEN ? ELSE end_reason END
+        WHERE match_key = ? AND is_void = 1`,
+    )
+      .bind(cleanEnd, cleanEnd, key)
+      .run();
+  } catch (e) {
+    console.warn(`[report] 补写作废局结束原因失败 key=${key}: ${e && e.message ? e.message : e}`);
+  }
+}
+
 async function mergeLateMatchMeta(
   env,
   key,
@@ -558,11 +579,12 @@ async function mergeLateMatchMeta(
                 ELSE seed_type
               END,
               biome_code = CASE
-                WHEN COALESCE(biome_code, '') != '' THEN biome_code
                 WHEN ? != '' THEN ?
+                WHEN COALESCE(biome_code, '') != '' THEN biome_code
                 ELSE biome_code
               END,
               segment_weights = CASE
+                WHEN length(?) > length(COALESCE(segment_weights, '')) THEN ?
                 WHEN COALESCE(segment_weights, '') != '' THEN segment_weights
                 WHEN ? != '' THEN ?
                 ELSE segment_weights
@@ -580,6 +602,9 @@ async function mergeLateMatchMeta(
         incomingSeedType,
         incomingBiome,
         incomingBiome,
+        incomingWeights,
+        incomingWeights,
+        incomingWeights,
         incomingWeights,
         incomingWeights,
         winnerFinished ? 1 : 0,
@@ -619,6 +644,8 @@ export async function handleMatchReport(body, env) {
   const endReason = sanitizeEndReason(body.endReason);
   const segmentWeightsJson = sanitizeSegmentWeightsJson(body.segmentWeights);
   const durationMs = parseInt(body.durationMs || "0", 10);
+  const matchStartAtRaw = parseInt(body.matchStartAt || "0", 10) || 0;
+  const matchElapsedMsRaw = Math.max(0, parseInt(body.matchElapsedMs || "0", 10) || 0);
   const signature = String(body.signature || "")
     .trim()
     .toLowerCase();
@@ -668,7 +695,13 @@ export async function handleMatchReport(body, env) {
 
   // 签名校验 (含双方种子分/玩法与作废标记, 防止篡改)
   // 字段顺序必须与 src/Ladder/CloudLadderClient.cs 的 rawSigStr 完全一致
-  const rawSigStr = `${inviteCode}|${reporterId}|${opponentId}|${winnerId}|${seed}|${ascent}|${format}|${playstyle}|${reporterSeedElo}|${opponentSeedElo}|${isVoid ? 1 : 0}|${SHARED_SALT}`;
+  // 携带 matchStartAt 字段时强制走新签名 (绑定 T_start 与局内墙钟耗时, 防改包回拉开赛窗口)
+  let rawSigStr;
+  if (body.matchStartAt !== undefined && body.matchStartAt !== null) {
+    rawSigStr = `${inviteCode}|${reporterId}|${opponentId}|${winnerId}|${seed}|${ascent}|${format}|${playstyle}|${reporterSeedElo}|${opponentSeedElo}|${isVoid ? 1 : 0}|${matchStartAtRaw}|${matchElapsedMsRaw}|${SHARED_SALT}`;
+  } else {
+    rawSigStr = `${inviteCode}|${reporterId}|${opponentId}|${winnerId}|${seed}|${ascent}|${format}|${playstyle}|${reporterSeedElo}|${opponentSeedElo}|${isVoid ? 1 : 0}|${SHARED_SALT}`;
+  }
   const expectedSig = await sha256Hex16(rawSigStr);
   if (signature !== expectedSig) {
     return jsonResp({ ok: false, error: "Signature verification failed" }, 403);
@@ -683,6 +716,9 @@ export async function handleMatchReport(body, env) {
   const existingSettled = await env.DB.prepare("SELECT * FROM settled_matches WHERE match_key = ?").bind(key).first();
 
   if (existingSettled) {
+    if (existingSettled.is_void) {
+      await mergeLateVoidEndReason(env, key, existingSettled, reporterId, endReason, voidReason);
+    }
     await mergeLateSplits(env, key, existingSettled, reporterId, mySplitsJson, myObservedOppSplitsJson, now0());
     await mergeLateCurves(
       env,
@@ -812,10 +848,10 @@ export async function handleMatchReport(body, env) {
     `INSERT INTO match_reports
      (invite_code, reporter_steam_id, opponent_steam_id, reporter_name, opponent_name, winner_steam_id,
       seed, level_index, ascent, format, playstyle, route, seed_type, biome_code, end_reason, segment_weights,
-      duration_ms, signature,
+      duration_ms, match_start_at, match_elapsed_ms, signature,
       reporter_progress, opponent_progress, reporter_entered_nadir, opponent_entered_nadir,
       reporter_splits, opponent_splits, reporter_curve, opponent_curve, reporter_events, opponent_events, reporter_aff_stats, opponent_aff_stats, is_void, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(invite_code, reporter_steam_id, seed) DO UPDATE SET
        opponent_steam_id = excluded.opponent_steam_id,
        reporter_name = excluded.reporter_name,
@@ -833,6 +869,9 @@ export async function handleMatchReport(body, env) {
        segment_weights = CASE WHEN length(excluded.segment_weights) > length(match_reports.segment_weights)
                               THEN excluded.segment_weights ELSE match_reports.segment_weights END,
        duration_ms = excluded.duration_ms,
+       -- T_start 首次落库即锁定, 重投绝不覆盖, 防中途改值
+       match_start_at = CASE WHEN match_reports.match_start_at > 0 THEN match_reports.match_start_at ELSE excluded.match_start_at END,
+       match_elapsed_ms = CASE WHEN match_reports.match_elapsed_ms > 0 THEN match_reports.match_elapsed_ms ELSE excluded.match_elapsed_ms END,
        signature = excluded.signature,
        reporter_progress = excluded.reporter_progress,
        opponent_progress = excluded.opponent_progress,
@@ -874,6 +913,8 @@ export async function handleMatchReport(body, env) {
       endReason,
       segmentWeightsJson,
       durationMs,
+      matchStartAtRaw,
+      matchElapsedMsRaw,
       signature,
       reporterProgress,
       opponentProgress,
@@ -959,6 +1000,21 @@ export async function handleMatchReport(body, env) {
   )
     .bind(inviteCode, seed, opponentId)
     .first();
+
+  // 防刷分窗口右端 T_start 核验: 结合首报到达时间(created_at 重投不刷新)与自报局内耗时
+  // 反推真实开赛时刻, 防止作弊者把 T_start 往前拉来躲开 20 分钟内的近期交手
+  const selfReportRow = await env.DB.prepare(
+    "SELECT created_at, match_start_at, match_elapsed_ms FROM match_reports WHERE invite_code = ? AND reporter_steam_id = ? AND seed = ?",
+  )
+    .bind(inviteCode, reporterId, seed)
+    .first();
+  const resolvedMatchStartAt = resolveTrustedMatchStartAt({
+    matchStartAt: (selfReportRow && Number(selfReportRow.match_start_at)) || matchStartAtRaw,
+    matchElapsedMs: (selfReportRow && Number(selfReportRow.match_elapsed_ms)) || matchElapsedMsRaw,
+    reportCreatedAt: (selfReportRow && Number(selfReportRow.created_at)) || now,
+    oppReport,
+    nowMs: now,
+  });
 
   let verifiedWinnerId = null;
   let verifyMethod = null;
@@ -1222,35 +1278,61 @@ export async function handleMatchReport(body, env) {
       settledDurationMs = Number(oppReport.duration_ms) || durationMs;
     }
   } else {
-    // 验证通道 B: 向原版 RankedPeak 后端交叉验证
-    // 首次没验过时不做"终局判决", 而是留一条可重投的 pending
-    //
-    // 该通道现在也会返回单方结算结论 (对手 removed / 从赛事中消失且本机已登顶),
-    // 依据全部来自上游服务端快照, 客户端无法伪造。method 用来在库里区分来源,
-    // 事后可以按 verify_method 筛出所有单方结算的局做人工抽查。
-    const upstreamResult = verifyWithVanillaRaceState(upstreamState, inviteCode, reporterId, opponentId, seed);
-    if (upstreamResult.verified && upstreamResult.winnerSteamId === winnerId) {
-      verifiedWinnerId = winnerId;
-      verifyMethod = upstreamResult.method || "vanilla_raceservice_cross_check";
-      // 上报方可能是败方, 进度必须按"谁是胜者"来映射, 且优先取本人实报进度
+    // 验证通道 B: 向 PCSR 自己的 VPS 房间服务器交叉验证权威房态快照
+    // 依据全部来自 VPS Go 服务端快照 (rank/完赛用时、deaths、removed 墓碑、种子与规则), 客户端无法伪造。
+    const upstreamResult = verifyWithVanillaRaceState(
+      upstreamState,
+      inviteCode,
+      reporterId,
+      opponentId,
+      seed,
+      durationMs,
+    );
+    if (upstreamResult.verified && upstreamResult.winnerSteamId) {
+      // VPS 服务端权威结论优先于客户端自述: 即便上报方谎报胜负, 也按 VPS 记录的真实用时/状态定胜者
+      verifiedWinnerId = upstreamResult.winnerSteamId;
+      verifyMethod = upstreamResult.method || "pcsr_vps_cross_check";
       const oppSelfProgress = oppReport ? clamp01(oppReport.reporter_progress) : 0;
       const oppObservedReporter = oppReport ? clamp01(oppReport.opponent_progress) : 0;
-      if (winnerId === reporterId) {
+      if (verifiedWinnerId === reporterId) {
         winnerProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
         loserProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
         winnerEnteredNadir = reporterEnteredNadir;
         loserEnteredNadir = oppReport ? !!oppReport.reporter_entered_nadir : opponentEnteredNadir;
-        settledDurationMs = durationMs;
+        settledDurationMs = durationMs > 0 ? durationMs : Number(upstreamResult.durationMs || 0);
       } else {
         winnerProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
         loserProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
         winnerEnteredNadir = oppReport ? !!oppReport.reporter_entered_nadir : opponentEnteredNadir;
         loserEnteredNadir = reporterEnteredNadir;
-        // 有胜方上报行时优先取它的用时, 否则沿用本地上报
-        settledDurationMs = Number(oppReport && oppReport.duration_ms) || durationMs;
+        // 本上报方是败者: 完赛用时优先取胜方自报, 没有时回落到 VPS 记录的服务端用时
+        settledDurationMs = Number(oppReport && oppReport.duration_ms) || Number(upstreamResult.durationMs || 0);
       }
+    } else if (upstreamResult && upstreamResult.tie) {
+      // VPS 权威用时完全并列 (<=16ms): 按平局作废处理, 不加不扣
+      await recordVoidSettlement(
+        env.DB,
+        key,
+        inviteCode,
+        seed,
+        reporterId,
+        opponentId,
+        levelIndex,
+        ascent,
+        format,
+        route,
+        durationMs,
+        reporterProgress,
+        opponentProgress,
+        now,
+        "vps_time_tie",
+        playstyle,
+        seedType,
+        reporterEnteredNadir,
+        opponentEnteredNadir,
+      );
+      return replyCommittedVoid(env, key, reporterId, reporterName, reporterSeedElo, "vps_time_tie");
     } else if (upstreamResult && upstreamResult.reason) {
-      // 把上游为什么没验过的原因回给客户端, 让线上日志能定位到具体环节
       upstreamReason = upstreamResult.reason;
     }
   }
@@ -1272,158 +1354,102 @@ export async function handleMatchReport(body, env) {
     settledDurationMs = Number(oppReport && oppReport.duration_ms) || durationMs;
   }
 
-  // 验证通道 D: 上报方自报胜利
+  // 验证通道 D: 未经双端共识/自报认负且 VPS 核验尚未通过时的收敛窗口
   //
-  // 刻意排在 A/B/C 之后: 能让双端共识或上游核验兜住的, 一律走前面三条
-  //
-  // 现在分三种情况:
-  //   1) 对手也自报胜利 -> 手上已有一对独立完赛用时, 直接仲裁, 强度等同双端共识
-  //   2) 对手还没上报   -> 冷却窗口内先 pending, 给对手那一票到达的机会
-  //   3) 其余           -> 按单方结算, 并在 verify_method 留痕
+  // 已移除旧的 reporter_self_win_unverified 超时盲信自报胜利通道。
+  // 正常完赛、投降、阵亡、退房都会写入 VPS 服务端快照, 在首轮或重试中被通道 B 核验通过;
+  // 超过收敛窗口仍无 VPS 权威证据的争议胜利一律作废, 双方不加分也不扣分。
   if (!verifiedWinnerId && winnerId && winnerId === reporterId) {
-    const oppClaimsWin =
-      !!oppReport &&
-      !oppReport.is_void &&
-      oppReport.reporter_steam_id === opponentId &&
-      oppReport.winner_steam_id === opponentId;
-
-    if (oppClaimsWin) {
-      const oppProgress = Number(oppReport.reporter_progress) || 0;
-      const oppEnteredNadir = !!oppReport.reporter_entered_nadir;
-      const verdict = arbitrateSelfWinConflict(
-        reporterId,
-        opponentId,
-        { finished: reporterProgress >= 0.999, durationMs, progress: reporterProgress },
+    const mine = await env.DB.prepare(
+      "SELECT created_at FROM match_reports WHERE invite_code = ? AND seed = ? AND reporter_steam_id = ?",
+    )
+      .bind(inviteCode, seed, reporterId)
+      .first();
+    const firstAt = Number(mine && mine.created_at) || now;
+    const waited = now - firstAt;
+    if (waited < SELF_WIN_COOLDOWN_MS) {
+      return jsonResp(
         {
-          finished: oppProgress >= 0.999,
-          durationMs: Number(oppReport.duration_ms) || 0,
-          progress: oppProgress,
+          ok: true,
+          status: "pending_opponent_or_upstream",
+          retryAfterMs: 20000,
+          upstreamReason: upstreamReason || "",
+          message: `Report recorded. Awaiting VPS race state verification (${Math.floor(waited / 1000)}s / ${SELF_WIN_COOLDOWN_MS / 1000}s).`,
         },
+        200,
       );
-      console.log(
-        `[report] 双方各执一词 key=${key} 仲裁=${verdict.winnerId || "void"} ` +
-          `reason=${verdict.reason || verdict.voidReason}`,
-      );
-
-      if (!verdict.winnerId) {
-        // 用时/进度确实落在无法分辨的精度内: 作废, 双方都不计分
-        await recordVoidSettlement(
-          env.DB,
-          key,
-          inviteCode,
-          seed,
-          reporterId,
-          opponentId,
-          levelIndex,
-          ascent,
-          format,
-          route,
-          durationMs,
-          reporterProgress,
-          opponentProgress,
-          now,
-          verdict.voidReason,
-          playstyle,
-          seedType,
-          reporterEnteredNadir,
-          opponentEnteredNadir,
-        );
-        return replyCommittedVoid(env, key, reporterId, reporterName, reporterSeedElo, "self_win_unresolvable");
-      }
-
-      // 仲裁出唯一胜者: 进度与用时按"谁是胜者"重新映射
-      verifiedWinnerId = verdict.winnerId;
-      verifyMethod = verdict.reason;
-      const oppSelfProgress = clamp01(oppProgress);
-      const oppObservedReporter = clamp01(oppReport.opponent_progress);
-      if (verifiedWinnerId === reporterId) {
-        winnerProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
-        loserProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
-        winnerEnteredNadir = reporterEnteredNadir;
-        loserEnteredNadir = oppEnteredNadir;
-        settledDurationMs = durationMs;
-      } else {
-        winnerProgress = pickOwnProgress(oppSelfProgress, opponentProgress);
-        loserProgress = pickOwnProgress(reporterProgress, oppObservedReporter);
-        winnerEnteredNadir = oppEnteredNadir;
-        loserEnteredNadir = reporterEnteredNadir;
-        settledDurationMs = Number(oppReport.duration_ms) || 0;
-      }
-    } else if (!oppReport) {
-      // 对手那一票还没到: 冷却窗口内不结算
-      const mine = await env.DB.prepare(
-        "SELECT created_at FROM match_reports WHERE invite_code = ? AND seed = ? AND reporter_steam_id = ?",
-      )
-        .bind(inviteCode, seed, reporterId)
-        .first();
-      const firstAt = Number(mine && mine.created_at) || now;
-      const waited = now - firstAt;
-      if (waited < SELF_WIN_COOLDOWN_MS) {
-        return jsonResp(
-          {
-            ok: true,
-            status: "pending_opponent_or_upstream",
-            retryAfterMs: 45000,
-            upstreamReason: upstreamReason || "",
-            message:
-              "Report recorded. Waiting for opponent report " +
-              `(${Math.floor(waited / 1000)}s / ${SELF_WIN_COOLDOWN_MS / 1000}s).`,
-          },
-          200,
-        );
-      }
-      verifiedWinnerId = winnerId;
-      verifyMethod = "reporter_self_win_unverified";
-      winnerProgress = reporterProgress;
-      loserProgress = opponentProgress;
-      winnerEnteredNadir = reporterEnteredNadir;
-      loserEnteredNadir = opponentEnteredNadir;
-      settledDurationMs = durationMs;
-    } else {
-      // 对手上报指向第三人或无明确胜者: 同样必须受冷却窗口约束, 不可立即单方判胜
-      const mine = await env.DB.prepare(
-        "SELECT created_at FROM match_reports WHERE invite_code = ? AND seed = ? AND reporter_steam_id = ?",
-      )
-        .bind(inviteCode, seed, reporterId)
-        .first();
-      const firstAt = Number(mine && mine.created_at) || now;
-      const waited = now - firstAt;
-      if (waited < SELF_WIN_COOLDOWN_MS) {
-        return jsonResp(
-          {
-            ok: true,
-            status: "pending_opponent_or_upstream",
-            retryAfterMs: 45000,
-            upstreamReason: upstreamReason || "",
-            message:
-              "Report recorded. Waiting for opponent report reconciliation " +
-              `(${Math.floor(waited / 1000)}s / ${SELF_WIN_COOLDOWN_MS / 1000}s).`,
-          },
-          200,
-        );
-      }
-      verifiedWinnerId = winnerId;
-      verifyMethod = "reporter_self_win_unverified";
-      winnerProgress = pickOwnProgress(reporterProgress, clamp01(oppReport.opponent_progress));
-      loserProgress = pickOwnProgress(oppReport.reporter_progress, opponentProgress);
-      winnerEnteredNadir = reporterEnteredNadir;
-      loserEnteredNadir = opponentEnteredNadir;
-      settledDurationMs = durationMs;
     }
+    const voidReason = "unverified_win_void";
+    await recordVoidSettlement(
+      env.DB,
+      key,
+      inviteCode,
+      seed,
+      reporterId,
+      opponentId,
+      levelIndex,
+      ascent,
+      format,
+      route,
+      durationMs,
+      reporterProgress,
+      opponentProgress,
+      now,
+      voidReason,
+      playstyle,
+      seedType,
+      reporterEnteredNadir,
+      opponentEnteredNadir,
+    );
+    await tryWriteAudit(
+      env,
+      voidReason,
+      { key, reporterId, opponentId, upstreamReason },
+      "未通过 VPS 权威核验或双端共识的自报胜利超过收敛窗口, 已作废",
+      now,
+    );
+    return replyCommittedVoid(env, key, reporterId, reporterName, reporterSeedElo, voidReason);
   }
 
   if (!verifiedWinnerId) {
-    // retryAfterMs: 客户端补传队列据此安排下次重投
     return jsonResp(
       {
         ok: true,
         status: "pending_opponent_or_upstream",
-        retryAfterMs: 45000,
+        retryAfterMs: 20000,
         upstreamReason: upstreamReason || "",
-        message: "Report recorded. Waiting for opponent report or upstream confirmation.",
+        message: "Report recorded. Waiting for opponent report or VPS confirmation.",
       },
       200,
     );
+  }
+
+  // 胜方兜底: 若最终确定的胜者本人的上报带有漏洞特征, 判作废 (防改包客户端获胜时不自报作废)
+  const reporterExploitKinds = integrity.row && integrity.row.exploit_kinds ? String(integrity.row.exploit_kinds) : "";
+  if (verifiedWinnerId === reporterId && reporterExploitKinds) {
+    console.warn(`[report] 胜者上报携带漏洞特征, 判作废 key=${key} kinds=${reporterExploitKinds}`);
+    await recordVoidSettlement(
+      env.DB,
+      key,
+      inviteCode,
+      seed,
+      reporterId,
+      opponentId,
+      levelIndex,
+      ascent,
+      format,
+      route,
+      durationMs,
+      reporterProgress,
+      opponentProgress,
+      now,
+      "exploit_win:" + reporterExploitKinds.slice(0, 40),
+      playstyle,
+      seedType,
+      reporterEnteredNadir,
+      opponentEnteredNadir,
+    );
+    return replyCommittedVoid(env, key, reporterId, reporterName, reporterSeedElo, "exploit_win");
   }
 
   const loserId = verifiedWinnerId === reporterId ? opponentId : reporterId;
@@ -1443,11 +1469,81 @@ export async function handleMatchReport(body, env) {
   const winnerAffJson = verifiedWinnerId === reporterId ? mergedMyAffJson : mergedOppAffJson;
   const loserAffJson = verifiedWinnerId === reporterId ? mergedOppAffJson : mergedMyAffJson;
 
-  // duration_ms 语义收紧: 只记录"胜者真的登顶完赛"的用时
-  const winnerFinished = Number(winnerProgress) >= 0.999;
-  if (!winnerFinished) {
+  // duration_ms 语义收紧: 只记录"胜者真的登顶完赛"的用时;
+  // 确认完赛时胜方进度统一归一为 1.0, 避免赛中观测值 (0.99x) 落库导致战报显示 99%
+  const winnerFinished = Number(winnerProgress) >= 0.999 || (Number(settledDurationMs) > 0 && Number(winnerProgress) >= 0.99);
+  if (winnerFinished) {
+    winnerProgress = 1;
+  } else {
     console.log(`[PeakCSR] 胜者未登顶完赛, 丢弃 duration_ms=${settledDurationMs} room=${inviteCode}`);
     settledDurationMs = 0;
+  }
+
+  // 变速 (Speedhack / 篡改时钟) 拦截:
+  // 1) RANKED 哨兵 clock_ratio = unscaled墙钟 / DateTime UTC墙钟 偏离 1.0±5% (全库正常玩家均在此范围)
+  //    且为胜者本人上报、样本时长 >= 15 秒 -> 直接作废, 胜者不给分
+  // 2) 服务端真实墙钟 (now - resolvedMatchStartAt) 明显低于物理完赛下限但胜者声称已登顶 -> 作废
+  const isWinnerReport = verifiedWinnerId === reporterId;
+  const winClockRatio = isWinnerReport
+    ? numOf(integrity.row ? integrity.row.clock_ratio : 1)
+    : oppReport
+      ? await readOppClockRatio(env.DB, key, loserId)
+      : 1;
+  const winRealMs = isWinnerReport ? intOf(integrity.row ? integrity.row.real_elapsed_ms : 0) : 0;
+  const clockRatioBad = isWinnerReport && winRealMs >= 15000 && Math.abs(winClockRatio - 1) > 0.05;
+  let wallClockMs = resolvedMatchStartAt > 0 ? now - resolvedMatchStartAt : 0;
+  // 兜底: 若 resolvedMatchStartAt 未通过，用胜方上报落库时间与签名 matchElapsedMs 互证
+  if (wallClockMs <= 0 && isWinnerReport && matchElapsedMsRaw > 0) wallClockMs = matchElapsedMsRaw;
+  const wallMinMs = format === 2 ? 60 * 1000 : 300 * 1000;
+  const wallTooFast = winnerFinished && wallClockMs > 0 && wallClockMs < wallMinMs;
+
+  if (clockRatioBad || wallTooFast) {
+    const blockReason = clockRatioBad
+      ? `clock_speedup:ratio=${winClockRatio.toFixed(3)}`
+      : `wallclock_too_fast:${wallClockMs}<${wallMinMs}`;
+    console.warn(
+      `[report] 变速作弊拒绝计分 key=${key} reason=${blockReason} winner=${verifiedWinnerId} loser=${loserId} durMs=${settledDurationMs} wallMs=${wallClockMs}`,
+    );
+    // 把 clock_speedup 追加到完整性记录中，档案"漏洞硬证据"与最近捕获可见
+    await markClockSpeedupIntegrity(env, key, verifiedWinnerId, blockReason);
+    await recordVoidSettlement(
+      env.DB,
+      key,
+      inviteCode,
+      seed,
+      verifiedWinnerId,
+      loserId,
+      levelIndex,
+      ascent,
+      format,
+      route,
+      settledDurationMs,
+      winnerProgress,
+      loserProgress,
+      now,
+      blockReason,
+      playstyle,
+      seedType,
+      winnerEnteredNadir,
+      opponentEnteredNadir,
+    );
+    await tryWriteAudit(
+      env,
+      clockRatioBad ? "clock_speedup_blocked" : "wallclock_too_fast_blocked",
+      {
+        key,
+        winnerId: verifiedWinnerId,
+        loserId,
+        clockRatio: winClockRatio,
+        durationMs: settledDurationMs,
+        wallClockMs,
+      },
+      "游戏流速加速/真实完赛墙钟不足，自动作废拦截",
+      now,
+    );
+    return replyCommittedVoid(env, key, reporterId, reporterName, reporterSeedElo, blockReason, {
+      speedhackBlocked: true,
+    });
   }
 
   // 用时不可能直接拒绝结算
@@ -1505,6 +1601,78 @@ export async function handleMatchReport(body, env) {
     loserReason,
   });
 
+  // 防刷环识别: 高频互刷且低进度速败 / 短期超量交手 -> 本局直接作废, 双方 ELO 与胜负均不动
+  try {
+    const ring = await evaluateBoostRingGuard(
+      env.DB,
+      verifiedWinnerId,
+      loserId,
+      winnerProgress,
+      loserProgress,
+      loserReason || settledEndReason,
+      now,
+    );
+    if (ring.blocked) {
+      console.warn(
+        `[report] 防刷环拦截 key=${key} reason=${ring.reason} encounters=${ring.encounters} fastLosses=${ring.fastLosses || 0} w=${verifiedWinnerId} l=${loserId}`,
+      );
+      await recordVoidSettlement(
+        env.DB,
+        key,
+        inviteCode,
+        seed,
+        verifiedWinnerId,
+        loserId,
+        levelIndex,
+        ascent,
+        format,
+        route,
+        settledDurationMs,
+        winnerProgress,
+        loserProgress,
+        now,
+        ring.reason,
+        playstyle,
+        seedType,
+        winnerEnteredNadir,
+        opponentEnteredNadir,
+      );
+      await tryWriteAudit(
+        env,
+        ring.reason,
+        { key, winnerId: verifiedWinnerId, loserId, encounters: ring.encounters, fastLosses: ring.fastLosses || 0 },
+        "防刷环自动作废: 高频互刷+低进度速败 / 超量交手",
+        now,
+      );
+      return replyCommittedVoid(env, key, reporterId, reporterName, reporterSeedElo, ring.reason, {
+        antiBoostBlock: ring.reason,
+      });
+    }
+  } catch (ringErr) {
+    console.warn(
+      "[report] 防刷环检测异常(降级放行常规结算): " + (ringErr && ringErr.message ? ringErr.message : ringErr),
+    );
+  }
+
+  // 服务端独立行为冷却复核: 败方非登顶阵亡且全程最高进度 < 0.3% (出生点原地送死级)
+  // 不依赖网络时延估算与败方本机客户端自报; 精确的 90s+5% 由客户端本地计时器判定
+  try {
+    const effReason = loserReason || settledEndReason;
+    const loserBestProg = clamp01(loserProgress);
+    if (effReason === "loser_died" && loserBestProg >= 0 && loserBestProg < 0.003) {
+      await applyServerBehaviorStrike(
+        env.DB,
+        loserId,
+        "early_fast_loss",
+        key,
+        Math.max(0, winnerProgress - loserProgress),
+        loserBestProg,
+      );
+    }
+  } catch (behErr) {
+    console.warn("[report] 服务端行为速败复核异常(忽略): " + (behErr && behErr.message ? behErr.message : behErr));
+  }
+
   // 其余可疑信号只追加标记, 不拒绝结算
   if (integrity.flagged) {
     verifyMethod = `${verifyMethod}:flagged_integrity`;
@@ -1542,6 +1710,7 @@ export async function handleMatchReport(body, env) {
         biomeCode: settledBiomeCode,
         endReason: settledEndReason,
         segmentWeights: settledSegmentWeights,
+        matchStartAt: resolvedMatchStartAt,
       },
     );
   } catch (err) {
@@ -1631,4 +1800,45 @@ export async function handleMatchReport(body, env) {
     },
     200,
   );
+}
+
+// 校验并返回可信的窗口右端 T_start (毫秒); 返回 0 表示无可靠开赛时间, 云端回退用 now
+// 口径:
+//   1) 缺字段或超出合理范围 (未来超过 60s / 过去超过 120 分钟) -> 0 (回退 now, 不放宽窗口)
+//   2) 自报局内耗时 matchElapsedMs 与 firstReportCreatedAt - matchStartAt 偏差 > 90s
+//      -> 判定 T_start 被人为回拉或时钟异常, 拒绝使用 (回退 now, 不采信)
+//   3) 双方都有上报且双方 T_start 相差 > 60s -> 取较晚者并严格核对各自耗时
+export function resolveTrustedMatchStartAt(opts) {
+  const { matchStartAt, matchElapsedMs, reportCreatedAt, oppReport, nowMs } = opts || {};
+  const ts = Number(matchStartAt) || 0;
+  if (!(ts > 0)) return 0;
+  const now = Number(nowMs) || Date.now();
+
+  // 基础范围闸: 开赛时间不可能在未来 60s 之后, 也不可能超过 120 分钟前
+  if (ts > now + 60 * 1000 || ts < now - 120 * 60 * 1000) return 0;
+
+  // 交叉核验 1: 自报墙钟耗时反推开赛时刻应与 T_start 接近
+  if (matchElapsedMs > 0) {
+    const expectedStart = (Number(reportCreatedAt) || now) - Number(matchElapsedMs);
+    if (expectedStart - ts > 90 * 1000) return 0;
+  }
+
+  // 交叉核验 2: 对手已上报时, 双方对 T_start 的主张必须一致
+  const oppTs = Number(oppReport && oppReport.match_start_at) || 0;
+  if (oppTs > 0) {
+    const oppCreated = Number(oppReport.created_at) || now;
+    const oppElapsed = Number(oppReport.match_elapsed_ms) || 0;
+    let oppValid = oppTs <= now + 60 * 1000 && oppTs >= now - 120 * 60 * 1000;
+    if (oppElapsed > 0 && oppCreated - oppElapsed - oppTs > 90 * 1000) oppValid = false;
+    if (oppValid) {
+      if (Math.abs(ts - oppTs) > 60 * 1000) {
+        // 双方开赛时间对不上: 取双方中较晚者 (更保守, 窗口内会保留更多近期交手)
+        const conservative = Math.max(ts, oppTs);
+        return conservative <= now + 60 * 1000 ? conservative : now;
+      }
+      return Math.min(ts, oppTs);
+    }
+  }
+
+  return ts;
 }
