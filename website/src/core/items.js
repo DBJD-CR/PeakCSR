@@ -117,6 +117,9 @@ export function resolveItemMeta(slot) {
   const short = compactFallbackLabel(key, zh);
   const cat = inferCategory(key);
 
+  const hasPercent = slot.p !== undefined && slot.p !== null && Number.isFinite(Number(slot.p));
+  const percent = hasPercent ? Math.max(0, Math.min(100, Math.round(Number(slot.p)))) : null;
+
   return {
     id,
     key,
@@ -124,6 +127,7 @@ export function resolveItemMeta(slot) {
     short,
     cat,
     uses: Number(slot.u) || 0,
+    percent,
     sprite: spriteEntry && atlasData ? {
       url: atlasData.sprite,
       x: Number(spriteEntry.x) || 0,
@@ -218,21 +222,29 @@ export function mountItemSprites(root = document) {
 
 export function renderItemSlotHtml(slot, { selected = false, mini = false } = {}) {
   const meta = resolveItemMeta(slot);
+  const hasUses = Boolean(meta && meta.uses > 0);
+  const hasPercent = Boolean(meta && meta.percent !== null);
+  const showBar = hasPercent || hasUses;
+  const barPct = hasPercent ? meta.percent : 100;
   const cls = `live-slot${selected ? " is-selected" : ""}${mini ? " is-mini" : ""}${meta ? ` cat-${meta.cat}` : " is-empty"}`;
+  // 所有槽位都预留使用条位置 (无使用条时隐藏), 保证同一行道具框上下对齐
+  const barHtml = showBar
+    ? `<span class="live-slot-bar" aria-hidden="true"><i style="width:${barPct}%"></i></span>`
+    : `<span class="live-slot-bar is-hidden" aria-hidden="true"></span>`;
+
   if (!meta) {
-    return `<span class="${cls}" aria-label="空槽位"></span>`;
+    return `<span class="live-slot-cell">${barHtml}<span class="${cls}" role="img" aria-label="空槽位"></span></span>`;
   }
 
-  const tipSub = [
-    meta.uses > 0 ? `剩余 ${meta.uses} 次` : "",
-    selected ? "当前手持" : ""
-  ].filter(Boolean).join(" · ");
-  const usesHtml = meta.uses > 0 ? `<em class="live-slot-uses mono">${meta.uses}</em>` : "";
+  const remainText = hasUses ? `剩余 ${meta.uses} 次` : hasPercent ? `剩余 ${meta.percent}%` : "";
+  const tipSub = [remainText, selected ? "当前手持" : ""].filter(Boolean).join(" · ");
+  const ariaLabel = [meta.zh, remainText, selected ? "当前手持" : ""].filter(Boolean).join("，");
+  const tipAttrs = `data-tip="${esc(meta.zh)}"${tipSub ? ` data-tip-sub="${esc(tipSub)}"` : ""}`;
 
   if (meta.sprite) {
     const style = buildSlotSpriteStyle(meta.sprite);
-    return `<span class="${cls} has-sprite" data-tip="${esc(meta.zh)}"${tipSub ? ` data-tip-sub="${esc(tipSub)}"` : ""}><i class="live-slot-sprite" style="${style}" aria-hidden="true"></i>${usesHtml}</span>`;
+    return `<span class="live-slot-cell">${barHtml}<span class="${cls} has-sprite" role="img" aria-label="${esc(ariaLabel)}" ${tipAttrs}><i class="live-slot-sprite" style="${style}" aria-hidden="true"></i></span></span>`;
   }
 
-  return `<span class="${cls}" data-tip="${esc(meta.zh)}"${tipSub ? ` data-tip-sub="${esc(tipSub)}"` : ""}><span class="live-slot-text">${esc(meta.short)}</span>${usesHtml}</span>`;
+  return `<span class="live-slot-cell">${barHtml}<span class="${cls}" role="img" aria-label="${esc(ariaLabel)}" ${tipAttrs}><span class="live-slot-text">${esc(meta.short)}</span></span></span>`;
 }
