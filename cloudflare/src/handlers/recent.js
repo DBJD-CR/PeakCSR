@@ -36,7 +36,11 @@ export async function handleRecentMatches(url, env) {
               THEN COALESCE(json_extract(sp.winner_splits, '$[' || (json_array_length(sp.winner_splits) - 1) || '].cumMs'), 0)
             ELSE s.duration_ms
           END AS duration_ms,
-          s.winner_progress, s.loser_progress,
+          CASE
+            WHEN s.duration_ms > 0 OR (s.winner_progress >= 0.999 AND s.end_reason = 'summit') THEN 1.0
+            ELSE s.winner_progress
+          END AS winner_progress,
+          s.loser_progress,
           s.winner_entered_nadir, s.loser_entered_nadir,
           s.verify_method, s.settled_at,
           sp.winner_splits,
