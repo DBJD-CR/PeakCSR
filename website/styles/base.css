@@ -45,7 +45,7 @@ body::after {
 }
 button, input { font: inherit; }
 button, a, input, [tabindex] { touch-action: manipulation; }
-button, a { -webkit-tap-highlight-color: transparent; }
+button, a, [role="img"], [data-tip], .live-inv, .live-inv * { -webkit-tap-highlight-color: transparent; }
 button { color: inherit; }
 a { color: inherit; }
 img, svg, canvas { display: block; max-width: 100%; }
@@ -112,6 +112,8 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   line-height: .95;
   letter-spacing: .2px;
 }
+.brand-word { display: inline; }
+.brand-accent { color: var(--accent); }
 .brand-type small {
   margin-top: 6px;
   color: var(--text-secondary);
@@ -248,14 +250,14 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .noscript { margin: 24px; padding: 20px; background: var(--paper); border: 1px solid var(--loss); }
 
 @media (max-width: 700px) {
-  html { scroll-padding-top: 104px; }
+  html { scroll-padding-top: calc(104px + env(safe-area-inset-top)); }
   body::after { width: 90vw; height: 18vh; }
   .nav-shell { min-height: 92px; padding: 6px 14px 8px; flex-wrap: wrap; gap: 6px 10px; }
   .brand { min-height: 40px; align-self: center; }
   .brand-mark { width: 32px; height: 30px; }
   .brand-type { font-size: 24px; }
   .brand-type small { margin-top: 4px; font-size: 9px; letter-spacing: 1px; }
-  .theme-toggle { min-height: 36px; padding: 6px 11px; font-size: 11px; }
+  .theme-toggle { min-height: 40px; padding: 7px 12px; font-size: 11px; }
   .tabs {
     order: 3;
     margin-left: 0;
@@ -271,7 +273,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
     padding-bottom: 2px;
   }
   .tabs::-webkit-scrollbar { display: none; }
-  .tabs a { flex: 0 0 auto; scroll-snap-align: start; min-height: 36px; padding: 6px 12px; font-size: 13px; border-radius: var(--radius-pill); }
+  .tabs a { flex: 0 0 auto; scroll-snap-align: start; min-height: 40px; padding: 6px 12px; font-size: 13px; border-radius: 8px 8px 3px 3px; }
   .site-main { padding: 18px 14px 40px; }
   .site-footer { padding-inline: 14px; }
   .footer-stats { padding-inline: 10px; font-size: 11px; line-height: 1.65; }
