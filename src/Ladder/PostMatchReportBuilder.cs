@@ -21,11 +21,26 @@ namespace PeakCSR
         // 用历史行拼出基础战报 (无分段): 这是"云端也没存分段"时的最终降级
         public static CsrPostMatchData BuildReportFromHistory(CsrHistoryEntry h)
         {
-            return new CsrPostMatchData
+            string endReason = h.EndReason ?? "";
+            if (string.IsNullOrEmpty(endReason) && h.Won && h.DurationMs > 0 && h.MyProgress >= 0.999f) endReason = "summit";
+            else if (string.IsNullOrEmpty(endReason) && !h.IsVoid)
+            {
+                // 旧库无 end_reason: 按胜负与登顶用时保守归类到对手未正常完赛 / 登顶两类
+                if (h.Won) endReason = "loser_forfeit";
+                else if (h.DurationMs > 0 || h.OppProgress >= 0.999f) endReason = "summit";
+            }
+            string voidCode = h.IsVoid
+                ? (!string.IsNullOrEmpty(h.VoidReason) ? h.VoidReason : ReportReasonText.ExtractVoidCode(h.VerifyMethod))
+                : "";
+            CsrPostMatchData d = new CsrPostMatchData
             {
                 IWon = h.Won,
                 IsVoid = h.IsVoid,
-                OpponentName = h.OpponentName,
+                Reason = "",
+                VoidCode = voidCode,
+                VerifyMethod = h.VerifyMethod ?? "",
+                EndReason = endReason,
+                OpponentName = PcsrDisplayName.Resolve(h.OpponentSteamId, h.OpponentName),
                 InviteCode = h.InviteCode,
                 LevelIndex = h.LevelIndex,
                 BiomeLabel = h.BiomeLabel,
@@ -34,16 +49,71 @@ namespace PeakCSR
                 Ascent = h.Ascent,
                 Format = (PcsrRuleFormat)h.Format,
                 Playstyle = Playstyles.FromInt(h.Playstyle),
+                Route = h.Route,
+                OpponentElo = h.OpponentEloAfter > 0 ? h.OpponentEloAfter : 1000,
                 OldElo = h.EloBefore,
                 NewElo = h.EloAfter,
                 TotalDelta = h.Delta,
-                // 云端只存了总变动与胜者完赛用时, 明细项由本地归档补;
-                // 这里不带进度就无法声称登顶, 因此不当成有效成绩
+                SelfEnteredNadir = h.MyEnteredNadir,
+                OppEnteredNadir = h.OppEnteredNadir,
+                // 这里不带本地登顶证明, 仅按进度与用时保守推断
                 SelfSummited = h.Won && h.DurationMs > 0 && h.MyProgress >= 0.999f,
                 MyTotalMs = h.Won || h.IsVoid ? h.DurationMs : 0L,
                 MyProgress = h.MyProgress,
-                OppProgress = h.OppProgress
+                OppProgress = h.OppProgress,
+                CreatedAtMs = h.SettledAtMs,
+                IsRatedMatch = h.VerifyMethod != "not_pcsr_room" && h.VerifyMethod != "unrated"
             };
+            // 纯历史行没有本地算分明细, ModeMultiplier 不在 history 单列存, 用赛制倍率计算即可
+            try { d.ModeMultiplier = EloEngine.GetModeMultiplier(d.Format, d.Ascent, d.Route, d.Playstyle); } catch { }
+            d.Reason = ReportReasonText.ResolveReportReason(d);
+            return d;
+        }
+
+        // 把云端历史行/详情里比本地归档更权威或更全的元数据合并进本地战报
+        // (本地命中归档时不应丢云端的作废码、对手异常标记或未知宝石补全)
+        public static void MergeCloudMeta(CsrPostMatchData data, CsrHistoryEntry h, CloudLadderClient.ReportDetailPayload detail)
+        {
+            if (data == null || h == null) return;
+            if (data.SeedType < 0 && h.SeedType >= 0) data.SeedType = h.SeedType;
+            if (!string.IsNullOrEmpty(h.VerifyMethod)) data.VerifyMethod = h.VerifyMethod;
+            if (h.MyEnteredNadir) data.SelfEnteredNadir = true;
+            if (h.OppEnteredNadir) data.OppEnteredNadir = true;
+            if (h.OpponentEloAfter > 0) data.OpponentElo = h.OpponentEloAfter;
+            if (h.IsVoid) data.IsVoid = true;
+            // 非作废时补写标准原因; 本地详细描述仍保留在 LocalDetail 里
+            if (!h.IsVoid)
+            {
+                data.Reason = ReportReasonText.ResolveEndReasonLine(data);
+            }
+
+            string endReason = !string.IsNullOrEmpty(h.EndReason) ? h.EndReason : (detail != null ? detail.EndReason : "");
+            if (!string.IsNullOrEmpty(endReason) && endReason != "void" && string.IsNullOrEmpty(data.EndReason))
+            {
+                data.EndReason = endReason;
+            }
+            if (data.IsVoid)
+            {
+                string vc = !string.IsNullOrEmpty(h.VoidReason) ? h.VoidReason : ReportReasonText.ExtractVoidCode(data.VerifyMethod);
+                if (!string.IsNullOrEmpty(vc) && (string.IsNullOrEmpty(data.VoidCode) || data.VoidCode == "client_void"))
+                {
+                    data.VoidCode = vc;
+                }
+                // 本地原因是显示句时保留; 若本地原因是英文码或被云端改判为作废则按码重译
+                if (string.IsNullOrEmpty(data.Reason) || data.Reason == "client_void")
+                {
+                    data.Reason = ReportReasonText.ResolveReportReason(data);
+                }
+            }
+
+            if (detail != null)
+            {
+                if (data.SeedType < 0 && detail.SeedType >= 0) data.SeedType = detail.SeedType;
+                if (!string.IsNullOrEmpty(detail.VerifyMethod)) data.VerifyMethod = detail.VerifyMethod;
+                data.CloudIntegrity.Clear();
+                if (detail.Integrity != null) data.CloudIntegrity.AddRange(detail.Integrity);
+            }
+            data.Reason = ReportReasonText.ResolveReportReason(data);
         }
 
         // 用分段段名回推路线签名覆盖旧战报的群系标签 (3.2.0 地图变体会让旧标签失真)
@@ -77,8 +147,10 @@ namespace PeakCSR
                     if (o == null || string.IsNullOrEmpty(o.Key)) continue;
                     long oseg = o.CumMs - oppPrev;
                     // 同段重复出现时保留先到的那个 (云端已按顺序存)
+                    if (string.Equals(o.Key, "NADIR", StringComparison.Ordinal) && o.NadirEntryMs > 0) oseg = o.CumMs - o.NadirEntryMs;
                     if (!oppSegByKey.ContainsKey(o.Key)) oppSegByKey[o.Key] = oseg > 0 ? oseg : 0L;
                     oppPrev = o.CumMs;
+                    if (string.Equals(o.Key, "NADIR", StringComparison.Ordinal)) data.OppNadirEntryMs = o.NadirEntryMs;
                 }
             }
 
@@ -94,9 +166,12 @@ namespace PeakCSR
                     MyMs = m.CumMs,
                     MyEstimated = m.Estimated,
                     MyReached = m.Reached,
-                    IsFinal = i == mine.Count - 1
+                    IsFinal = i == mine.Count - 1 || string.Equals(m.Key, "NADIR", StringComparison.Ordinal),
+                    MyNoCampfire = m.NoCampfire || i == mine.Count - 1 || string.Equals(m.Key, "NADIR", StringComparison.Ordinal)
                 };
-                long seg = m.CumMs - myPrev;
+                long startBase = (string.Equals(m.Key, "NADIR", StringComparison.Ordinal) && m.NadirEntryMs > 0) ? m.NadirEntryMs : myPrev;
+                if (string.Equals(m.Key, "NADIR", StringComparison.Ordinal)) data.NadirEntryMs = m.NadirEntryMs;
+                long seg = m.CumMs - startBase;
                 row.MySegMs = seg > 0 ? seg : 0L;
                 myPrev = m.CumMs;
 
