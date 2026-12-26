@@ -14,8 +14,10 @@ namespace PeakCSR
     public sealed class CloudLadderClient
     {
         private const string SharedCloudSalt = "PEAKCSR_CLOUD_V1_2026";
-        // PB 上传的合理区间, 必须与 cloudflare/src/handlers/pbs.js 的 MIN/MAX_TIME_MS 一致
-        private const long PbUploadMinMs = 30L * 1000L;
+        // PB 上传的合理区间, 必须与 cloudflare/src/handlers/pbs.js 的 MIN/MAX_TIME_MS 完全一致
+        // 服务端先按各类别下限剔除再验签, 客户端若用更宽的下限放进 arr 会导致整批 403
+        private const long PbUploadMinMs = 60L * 1000L;
+        private const long PbUploadMinRunMs = 5L * 60L * 1000L;
         private const long PbUploadMaxMs = 6L * 60L * 60L * 1000L;
         // 完整天梯窗口的容量上限
         private const int LeaderboardFetchLimit = 50;
@@ -242,7 +244,7 @@ namespace PeakCSR
 
         private static PbBoardEntry ParsePbBoardEntry(JToken item, int fallbackRank)
         {
-            return new PbBoardEntry
+            PbBoardEntry entry = new PbBoardEntry
             {
                 Rank = Int(item, "rank", fallbackRank),
                 SteamId = Str(item, "steam_id"),
@@ -256,6 +258,21 @@ namespace PeakCSR
                 TotalMs = Long(item, "total_ms", 0),
                 AchievedAtMs = Long(item, "achieved_at", 0)
             };
+
+            JArray segments = item["segments"] as JArray;
+            if (segments != null)
+            {
+                for (int i = 0; i < segments.Count; i++)
+                {
+                    int biome = Int(segments[i], "biome", -1);
+                    long ms = Long(segments[i], "ms", 0L);
+                    if (biome >= 0 && ms > 0L)
+                    {
+                        entry.Segments.Add(new PbBoardRouteItem { Biome = biome, Ms = ms });
+                    }
+                }
+            }
+            return entry;
         }
 
         public IEnumerator FetchProfile(string steamId, Action<CloudProfile, int> onDone)
@@ -328,18 +345,16 @@ namespace PeakCSR
             {
                 PersonalBest pb = pbs[i];
                 if (pb == null) continue;
-                // 纯平均样本也要能上行, 否则换设备统计会丢
-                bool hasStat = pb.Finishes > 0 && pb.TotalMs > 0;
-                if (!pb.IsValid && !hasStat) continue;
+                // 只上传带有效最快值的 PB, 与服务端按 timeMs 过滤和签名的口径严格一致
+                if (!pb.IsValid) continue;
                 // 与服务端 clampCategory / clampSubKey 的取值域一致
                 int cat = (int)pb.Key.Category;
                 if (cat < 0 || cat > 3) continue;
                 if (pb.Key.SubKey < 0 || pb.Key.SubKey > 15) continue;
                 int playstyle = (int)Playstyles.Clamp(pb.Key.Playstyle);
-                // 与服务端 MIN/MAX_TIME_MS 一致 (30s ~ 6h)
-                // 纯平均样本没有最快值, 用它自己的平均用时做过筛
-                long uploadMs = pb.IsValid ? pb.TimeMs : (pb.TotalMs / pb.Finishes);
-                if (uploadMs < PbUploadMinMs || uploadMs > PbUploadMaxMs) continue;
+                long minMs = cat == 0 ? PbUploadMinRunMs : (cat == 1 ? PbUploadMinRunMs : PbUploadMinMs);
+                long uploadMs = pb.TimeMs;
+                if (uploadMs < minMs || uploadMs > PbUploadMaxMs) continue;
 
                 arr.Add(new JObject
                 {
@@ -441,6 +456,92 @@ namespace PeakCSR
             }
         }
 
+        // ===== 行为事件与封禁状态 =====
+
+        public sealed class BanStatus
+        {
+            public bool Banned;
+            public long UntilAtMs;
+            public string Reason = "";
+            public bool HasBehavior;
+            public bool Marked;
+            public long CooldownUntilMs;
+            public int CooldownStage;
+            public int StrikesInCycle;
+            public int Warnings;
+        }
+
+        public IEnumerator FetchBanStatus(string steamId, Action<BanStatus> onDone)
+        {
+            if (string.IsNullOrEmpty(steamId))
+            {
+                if (onDone != null) onDone(null);
+                yield break;
+            }
+            HttpResult res = null;
+            yield return GetWithFailover("/api/ban?steamId=" + UnityWebRequest.EscapeURL(steamId), r => res = r);
+            if (res == null || !res.Ok)
+            {
+                if (onDone != null) onDone(null);
+                yield break;
+            }
+            try
+            {
+                JObject root = JObject.Parse(res.Text);
+                BanStatus s = new BanStatus();
+                s.Banned = Bool(root, "banned");
+                s.UntilAtMs = Long(root, "untilAt", 0);
+                s.Reason = Str(root, "reason", "");
+                s.HasBehavior = Bool(root, "hasBehavior");
+                s.Marked = Bool(root, "marked");
+                s.CooldownUntilMs = Long(root, "cooldownUntil", 0);
+                s.CooldownStage = Int(root, "cooldownStage", 0);
+                s.StrikesInCycle = Int(root, "strikesInCycle", 0);
+                s.Warnings = Int(root, "warnings", 0);
+                if (onDone != null) onDone(s);
+            }
+            catch
+            {
+                if (onDone != null) onDone(null);
+            }
+        }
+
+        public IEnumerator PushBehaviorEvent(BehaviorEventRequest req, Action<bool, string> onDone)
+        {
+            if (req == null || string.IsNullOrEmpty(req.SteamId))
+            {
+                if (onDone != null) onDone(false, "invalid_request");
+                yield break;
+            }
+            string reporterId = string.IsNullOrEmpty(req.ReporterSteamId) ? req.SteamId : req.ReporterSteamId;
+            string gapStr = Mathf.Round(req.Gap * 1000f).ToString();
+            string rawSigStr = reporterId + "|" + req.SteamId + "|" + req.Kind + "|" + req.MatchKey + "|" + gapStr + "|" + SharedCloudSalt;
+            string sig = ComputeSha256Hex16(rawSigStr);
+            JObject payload = new JObject
+            {
+                ["reporterSteamId"] = reporterId,
+                ["steamId"] = req.SteamId,
+                ["kind"] = req.Kind,
+                ["matchKey"] = req.MatchKey,
+                ["gap"] = req.Gap,
+                ["opponentProgress"] = req.OpponentProgress,
+                ["marked"] = req.Marked,
+                ["cooldownStage"] = req.CooldownStage,
+                ["strikesInCycle"] = req.StrikesInCycle,
+                ["warnings"] = req.Warnings,
+                ["cooldownUntilMs"] = req.CooldownUntilMs,
+                ["signature"] = sig
+            };
+            bool ok = false;
+            string err = "";
+            yield return PostWithFailover("/api/behavior", payload, delegate (bool success, string body, string error)
+            {
+                ok = success;
+                if (!success) err = error ?? "";
+            });
+            if (onDone != null) onDone(ok, err);
+        }
+
         // ===== 版本公告 =====
 
         // 拉取云端最新版本公告
@@ -479,7 +580,13 @@ namespace PeakCSR
             }
         }
 
-        // ===== 实时在线状态 (presence) =====
+        // ===== 实时在线状态 (presence, 托管在 VPS Go 内存聚合, 不走 D1) =====
+        // 固定打 VPS 节点, 不走多通道 failover: 避免部分玩家漂到 workers.dev 造成两个统计池
+        private static string PresenceBaseUrl()
+        {
+            return LobbyChatService.ResolveLiveBaseUrl();
+        }
+
         public IEnumerator PushPresence(string steamId, string phase, int format, int ascent,
             string roomCode, Action<bool, PresenceSnapshot> onDone)
         {
@@ -489,7 +596,8 @@ namespace PeakCSR
         public IEnumerator PushPresence(string steamId, string phase, int format, int ascent,
             string roomCode, int playstyle, Action<bool, PresenceSnapshot> onDone)
         {
-            if (string.IsNullOrEmpty(steamId))
+            string baseUrl = PresenceBaseUrl();
+            if (string.IsNullOrEmpty(steamId) || string.IsNullOrEmpty(baseUrl))
             {
                 if (onDone != null) onDone(false, null);
                 yield break;
@@ -497,7 +605,7 @@ namespace PeakCSR
 
             JObject payload = new JObject();
             payload["steamId"] = steamId;
-            payload["phase"] = phase ?? "queued";
+            payload["phase"] = phase ?? "lobby";
             payload["format"] = format;
             payload["ascent"] = ascent;
             payload["playstyle"] = playstyle;
@@ -506,21 +614,46 @@ namespace PeakCSR
 
             bool ok = false;
             string body = "";
-            yield return PostWithFailover("/api/presence", payload,
-                delegate (bool success, string b, string e) { ok = success; body = b; });
+            string trafficLevel = "";
+            using (UnityWebRequest req = new UnityWebRequest(baseUrl + "/api/presence", "POST"))
+            {
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(payload.ToString());
+                req.uploadHandler = new UploadHandlerRaw(bodyBytes);
+                req.downloadHandler = new DownloadHandlerBuffer();
+                req.SetRequestHeader("Content-Type", "application/json");
+                req.timeout = 8;
+                yield return req.SendWebRequest();
+                ok = req.result == UnityWebRequest.Result.Success && req.responseCode >= 200 && req.responseCode < 300;
+                if (req.downloadHandler != null) body = req.downloadHandler.text ?? "";
+                try { trafficLevel = req.GetResponseHeader("X-PCSR-Traffic-Level"); } catch { }
+            }
+            VpsTrafficGuard.ObserveHeader(trafficLevel);
 
             PresenceSnapshot snap = null;
             if (ok) snap = ParsePresence(body);
             if (onDone != null) onDone(ok && snap != null, snap);
         }
 
-        // 只读聚合: 面板不排队时也能看到当前在线数
+        // 只读聚合: 不占用全局请求串行槽位, 直接读 VPS
         public IEnumerator FetchPresenceSummary(Action<PresenceSnapshot> onDone)
         {
-            HttpResult res = null;
-            yield return GetWithFailover("/api/presence/summary", r => res = r);
-            PresenceSnapshot snap = (res != null && res.Ok) ? ParsePresence(res.Text) : null;
-            if (onDone != null) onDone(snap);
+            string baseUrl = PresenceBaseUrl();
+            if (string.IsNullOrEmpty(baseUrl))
+            {
+                if (onDone != null) onDone(null);
+                yield break;
+            }
+            string url = baseUrl + "/api/presence/summary";
+            using (UnityWebRequest req = UnityWebRequest.Get(url))
+            {
+                req.timeout = 8;
+                req.SetRequestHeader("X-Pcsr-Client", "unity/" + Plugin.PluginVersion);
+                yield return req.SendWebRequest();
+                PresenceSnapshot snap = req.result == UnityWebRequest.Result.Success
+                    ? ParsePresence(req.downloadHandler != null ? req.downloadHandler.text : null)
+                    : null;
+                if (onDone != null) onDone(snap);
+            }
         }
 
         // 解析 { stats: { online, waiting, active, byFormat[], ascents[] } }
@@ -537,6 +670,7 @@ namespace PeakCSR
 
                 PresenceSnapshot snap = new PresenceSnapshot();
                 snap.Online = Int(src, "online", 0);
+                snap.Lobby = Int(src, "lobby", 0);
                 snap.Waiting = Int(src, "waiting", 0);
                 snap.Active = Int(src, "active", 0);
                 snap.Spectating = Int(src, "spectating", 0);
@@ -587,14 +721,26 @@ namespace PeakCSR
 
         // ===== 战报分段详情 =====
 
-        // 单场战报分段: 本地归档未命中时才调用
-        // onDone(我方分段, 对手分段); 两者都为 null 表示云端也没有
-        public IEnumerator FetchReportDetail(string matchKey, Action<List<CloudSplitDto>, List<CloudSplitDto>> onDone)
+        // 单场战报详情负载: 分段 + 云端补充元数据 + 双方完整性记录
+        public sealed class ReportDetailPayload
+        {
+            public List<CloudSplitDto> Mine;
+            public List<CloudSplitDto> Theirs;
+            public string VerifyMethod = "";
+            public string EndReason = "";
+            public bool IsVoid;
+            public bool HasMeta;
+            public int SeedType = -1;
+            public List<CloudIntegrityEntry> Integrity = new List<CloudIntegrityEntry>();
+        }
+
+        // 单场战报详情: 本地归档未命中时才调用
+        public IEnumerator FetchReportDetail(string matchKey, Action<ReportDetailPayload> onDone)
         {
             string steamId = SteamIdentity.GetSteamId64();
             if (string.IsNullOrEmpty(matchKey) || string.IsNullOrEmpty(steamId))
             {
-                if (onDone != null) onDone(null, null);
+                if (onDone != null) onDone(null);
                 yield break;
             }
             string path = "/api/reportdetail?matchKey=" + UnityWebRequest.EscapeURL(matchKey)
@@ -603,28 +749,71 @@ namespace PeakCSR
             yield return GetWithFailover(path, r => res = r);
             if (res == null || !res.Ok)
             {
-                if (onDone != null) onDone(null, null);
+                if (onDone != null) onDone(null);
                 yield break;
             }
             {
                 try
                 {
                     JObject root = JObject.Parse(res.Text);
+                    ReportDetailPayload payload = new ReportDetailPayload();
+                    JToken meta = root["meta"];
+                    if (meta != null && meta.Type == JTokenType.Object)
+                    {
+                        payload.HasMeta = true;
+                        payload.VerifyMethod = Str(meta, "verifyMethod");
+                        payload.EndReason = Str(meta, "endReason");
+                        payload.IsVoid = Bool(meta, "isVoid");
+                        payload.SeedType = Int(meta, "seedType", -1);
+                    }
+                    JArray integrityArr = root["integrity"] as JArray;
+                    if (integrityArr != null)
+                    {
+                        for (int i = 0; i < integrityArr.Count; i++)
+                        {
+                            JToken it = integrityArr[i];
+                            if (it == null || it.Type != JTokenType.Object) continue;
+                            string submitter = Str(it, "submitterSteamId");
+                            payload.Integrity.Add(new CloudIntegrityEntry
+                            {
+                                SubmitterSteamId = submitter,
+                                IsSelf = string.Equals(submitter, steamId, StringComparison.Ordinal),
+                                Reason = Str(it, "reason"),
+                                ExploitKinds = Str(it, "exploitKinds"),
+                                ConsoleSamples = Str(it, "consoleSamples"),
+                                Suspicious = Bool(it, "suspicious"),
+                                Blocking = Bool(it, "blocking"),
+                                ClockRatio = Double(it, "clockRatio", 1.0),
+                                FlaggedTicks = Int(it, "flaggedTicks", 0),
+                                TotalTicks = Int(it, "totalTicks", 0)
+                            });
+                        }
+                    }
                     bool found = root["found"] != null && root["found"].Type != JTokenType.Null
                         && root["found"].Value<bool>();
-                    if (!found)
+                    if (found)
                     {
-                        if (onDone != null) onDone(null, null);
-                        yield break;
+                        payload.Mine = ParseSplits(root["mySplits"] as JArray);
+                        payload.Theirs = ParseSplits(root["oppSplits"] as JArray);
                     }
-                    if (onDone != null) onDone(ParseSplits(root["mySplits"] as JArray), ParseSplits(root["oppSplits"] as JArray));
+                    if (onDone != null) onDone(payload);
                 }
                 catch (Exception ex)
                 {
-                    PcsrLog.LogWarning("[PeakCSR] 解析战报分段失败: " + ex.Message);
-                    if (onDone != null) onDone(null, null);
+                    PcsrLog.LogWarning("[PeakCSR] 解析战报详情失败: " + ex.Message);
+                    if (onDone != null) onDone(null);
                 }
             }
+        }
+
+        private static double Double(JToken obj, string name, double fallback)
+        {
+            try
+            {
+                JToken t = obj != null ? obj[name] : null;
+                return t != null && t.Type != JTokenType.Null ? t.Value<double>() : fallback;
+            }
+            catch { return fallback; }
         }
 
         private static List<CloudSplitDto> ParseSplits(JArray arr)
@@ -640,19 +829,27 @@ namespace PeakCSR
                     SegMs = Long(it, "segMs", 0),
                     CumMs = Long(it, "cumMs", 0),
                     Estimated = Bool(it, "est"),
-                    Reached = Bool(it, "reached")
+                    Reached = Bool(it, "reached"),
+                    NoCampfire = Bool(it, "nc"),
+                    NadirEntryMs = Long(it, "ne", 0)
                 });
             }
             return list;
         }
 
-        // 历史单次拉取条数: 与云端 history 接口的上限 500 对齐但留余量
-        private const int HistoryFetchLimit = 300;
+        // 历史首屏拉取 60 条 (足够 30 点走势图 + 6 行可视列表), 更早战绩由滚到底分页按需拉取
+        public const int HistoryPageSize = 60;
 
         public IEnumerator FetchHistory(string steamId, Action<List<CsrHistoryEntry>> onDone)
         {
-            string path = "/api/history?limit=" + HistoryFetchLimit
+            return FetchHistoryPage(steamId, 0L, onDone);
+        }
+
+        public IEnumerator FetchHistoryPage(string steamId, long beforeMs, Action<List<CsrHistoryEntry>> onDone)
+        {
+            string path = "/api/history?limit=" + HistoryPageSize
                 + "&steamId=" + UnityWebRequest.EscapeURL(steamId);
+            if (beforeMs > 0L) path += "&beforeMs=" + beforeMs.ToString(System.Globalization.CultureInfo.InvariantCulture);
             HttpResult res = null;
             yield return GetWithFailover(path, r => res = r);
             if (res == null || !res.Ok)
@@ -687,11 +884,17 @@ namespace PeakCSR
                                 SeedType = Int(item, "seedType", -1),
                                 Won = Bool(item, "won"),
                                 IsVoid = Bool(item, "isVoid"),
+                                EndReason = Str(item, "endReason"),
+                                VoidReason = Str(item, "voidReason"),
+                                VerifyMethod = Str(item, "verifyMethod"),
+                                MyEnteredNadir = Bool(item, "myEnteredNadir"),
+                                OppEnteredNadir = Bool(item, "oppEnteredNadir"),
                                 OpponentSteamId = Str(item, "opponentSteamId"),
                                 OpponentName = Str(item, "opponentName"),
                                 Delta = Int(item, "delta", 0),
                                 EloBefore = Int(item, "eloBefore", 0),
                                 EloAfter = Int(item, "eloAfter", 0),
+                                OpponentEloAfter = Int(item, "opponentEloAfter", 0),
                                 LevelIndex = Int(item, "levelIndex", 0),
                                 Ascent = Int(item, "ascent", 0),
                                 Format = Int(item, "format", 0),
@@ -888,7 +1091,10 @@ namespace PeakCSR
         // 完整性摘要 -> 上行 JSON
         private static JObject BuildIntegrityJson(MatchIntegritySummary s)
         {
-            if (s == null || !s.Present) return null;
+            if (s == null) return null;
+            bool hasExploit = s.ExploitKinds != null && s.ExploitKinds.Length > 0;
+            bool hasForeign = s.ForeignItemSamples != null && s.ForeignItemSamples.Length > 0;
+            if (!s.Present && !hasExploit && !hasForeign) return null;
             JObject o = new JObject
             {
                 ["v"] = s.Version,
@@ -921,12 +1127,25 @@ namespace PeakCSR
                 ["guardedCommands"] = s.GuardedCommands,
                 ["exploitKinds"] = BuildExploitKindsArray(s.ExploitKinds),
                 ["foreignItemSamples"] = BuildForeignItemArray(s.ForeignItemSamples),
+                ["consoleSamples"] = BuildConsoleSampleArray(s.ConsoleSamples),
                 ["minTimeScale"] = System.Math.Round(s.MinTimeScale, 4),
                 ["maxTimeScale"] = System.Math.Round(s.MaxTimeScale, 4),
                 ["timeScaleFrames"] = s.TimeScaleFrames,
                 ["pausedFrames"] = s.PausedFrames
             };
             return o;
+        }
+
+        private static JArray BuildConsoleSampleArray(string[] samples)
+        {
+            if (samples == null || samples.Length == 0) return null;
+            JArray arr = new JArray();
+            for (int i = 0; i < samples.Length && i < 8; i++)
+            {
+                if (string.IsNullOrEmpty(samples[i])) continue;
+                arr.Add(samples[i].Length > 120 ? samples[i].Substring(0, 120) : samples[i]);
+            }
+            return arr.Count > 0 ? arr : null;
         }
 
         // 原版清单外的道具样本: 空数组不上送, 避免正常局带冗余字段
@@ -1018,14 +1237,17 @@ namespace PeakCSR
             {
                 CloudSplitDto s = splits[i];
                 if (s == null || string.IsNullOrEmpty(s.Key) || s.CumMs <= 0) continue;
-                arr.Add(new JObject
+                JObject obj = new JObject
                 {
                     ["key"] = s.Key,
                     ["segMs"] = s.SegMs,
                     ["cumMs"] = s.CumMs,
                     ["est"] = s.Estimated,
                     ["reached"] = s.Reached
-                });
+                };
+                if (s.NoCampfire) obj["nc"] = true;
+                if (s.NadirEntryMs > 0) obj["ne"] = s.NadirEntryMs;
+                arr.Add(obj);
             }
             return arr.Count > 0 ? arr : null;
         }
@@ -1057,6 +1279,8 @@ namespace PeakCSR
             int[] segmentWeights = request.SegmentWeights;
             bool selfEnteredNadir = request.SelfEnteredNadir;
             bool oppEnteredNadir = request.OppEnteredNadir;
+            long matchStartAt = request.MatchStartAtUnixMs;
+            long matchElapsedMs = request.MatchElapsedMs > 0L ? request.MatchElapsedMs : 0L;
             List<CloudSplitDto> mySplits = request.MySplits;
             List<CloudSplitDto> oppSplits = request.OppSplits;
             long[][] myCurve = request.MyCurve;
@@ -1080,6 +1304,8 @@ namespace PeakCSR
                 + "|" + seed + "|" + ascent + "|" + (int)format + "|" + playstyleInt
                 + "|" + mySeedElo + "|" + oppSeedElo
                 + "|" + (isVoid ? 1 : 0)
+                + "|" + matchStartAt
+                + "|" + matchElapsedMs
                 + "|" + SharedCloudSalt;
             string sig = ComputeSha256Hex16(rawSigStr);
 
@@ -1102,6 +1328,8 @@ namespace PeakCSR
                 // 宝石类型不参与签名: 只作展示统计用, 伪造无收益
                 ["seedType"] = seedType,
                 ["durationMs"] = durationMs,
+                ["matchStartAt"] = matchStartAt,
+                ["matchElapsedMs"] = matchElapsedMs,
                 // 进度补偿入参 (不参与签名, 云端会做 0~1 严格钳制)
                 ["reporterProgress"] = Mathf.Clamp01(myProgress01),
                 ["opponentProgress"] = Mathf.Clamp01(oppProgress01),
@@ -1121,7 +1349,9 @@ namespace PeakCSR
                 JArray wArr = new JArray();
                 for (int i = 0; i < segmentWeights.Length && i < 8; i++)
                 {
-                    if (segmentWeights[i] > 0) wArr.Add(segmentWeights[i]);
+                    // 边界数组首项必须保留 0 (格式特征为 [0, ..., 1000]), 滤掉 0 会被前端误当各段权重
+                    if (i == 0 && segmentWeights[i] == 0) wArr.Add(0);
+                    else if (segmentWeights[i] > 0) wArr.Add(segmentWeights[i]);
                 }
                 if (wArr.Count > 0) payload["segmentWeights"] = wArr;
             }
@@ -1294,6 +1524,8 @@ namespace PeakCSR
             // -1 表示响应里没有权威分 (云端仍在等对手/待上游核验)。
             public int AuthElo = -1;
             public string VerifyMethod = "cloud";
+            // 防刷环拦截原因 (boost_fast_ring / boost_volume_cap)
+            public string AntiBoostBlock = "";
             // 服务器根本没有给出可用响应 (网络失败/无法解析): 与"已受理但等对手"必须区分开
             public bool Failed;
 
@@ -1332,6 +1564,8 @@ namespace PeakCSR
                 }
                 r.VerifyMethod = resp["verifyMethod"] != null ? resp["verifyMethod"].ToString() : "cloud";
                 r.UpstreamReason = resp["upstreamReason"] != null ? resp["upstreamReason"].ToString() : "";
+                r.AntiBoostBlock = resp["antiBoostBlock"] != null && resp["antiBoostBlock"].Type != JTokenType.Null
+                    ? resp["antiBoostBlock"].ToString() : "";
 
                 // 权威档案快照: 老云端没有该字段时保持 null, 调用方退化处理
                 JToken prof = resp["profile"];
@@ -1410,8 +1644,96 @@ namespace PeakCSR
                 DislikedMap = Int(prof, "disliked_map", -1),
                 FavoriteAscent = Int(prof, "favorite_ascent", -999),
                 FavoriteFormat = Int(prof, "favorite_format", -1),
-                Country = PcsrCountries.Normalize(Str(prof, "country", ""))
+                Country = PcsrCountries.Normalize(Str(prof, "country", "")),
+                AccountStatus = ParseAccountStatus(prof["account_status"] as JObject)
             };
+        }
+
+        private static CloudAccountStatus ParseAccountStatus(JObject o)
+        {
+            if (o == null) return null;
+            CloudAccountStatus s = new CloudAccountStatus
+            {
+                Status = Str(o, "status", "good"),
+                Reason = Str(o, "reason", ""),
+                Banned = Bool(o, "banned"),
+                Permanent = Bool(o, "permanent"),
+                BanUntilAtMs = Long(o, "banUntilAt", 0),
+                CooldownUntilMs = Long(o, "cooldownUntil", 0),
+                CooldownActive = Bool(o, "cooldownActive"),
+                RemainingMs = Long(o, "remainingMs", 0),
+                CooldownStage = Int(o, "cooldownStage", 0),
+                Marked = Bool(o, "marked"),
+                Warnings = Int(o, "warnings", 0),
+                StrikesInCycle = Int(o, "strikesInCycle", 0)
+            };
+            JToken ex = o["exploitStats"];
+            if (ex != null && ex.Type == JTokenType.Object)
+            {
+                s.HardHits = Int(ex, "hardHits", 0);
+                s.BlockingHits = Int(ex, "blockingHits", 0);
+                s.SuspiciousRows = Int(ex, "suspiciousRows", 0);
+                s.ForceWinEvents = Int(ex, "forceWinEvents", 0);
+                s.LastExploitAtMs = Long(ex, "lastExploitAt", 0);
+                JArray kindsArr = ex["lastExploitKinds"] as JArray;
+                if (kindsArr != null) s.LastExploitKinds = string.Join("+", kindsArr.ToObject<string[]>());
+                s.LastRecordAtMs = Long(ex, "lastRecordAt", 0);
+                JArray reasonsArr = ex["lastReasons"] as JArray;
+                if (reasonsArr != null) s.LastReasons = string.Join(",", reasonsArr.ToObject<string[]>());
+                JArray kinds = ex["kinds"] as JArray;
+                if (kinds != null)
+                {
+                    for (int i = 0; i < kinds.Count; i++)
+                    {
+                        string k = Str(kinds[i], "kind", "");
+                        if (!string.IsNullOrEmpty(k)) s.KindCounts.Add(new KeyValuePair<string, int>(k, Int(kinds[i], "count", 0)));
+                    }
+                }
+            }
+            return s;
+        }
+
+        public IEnumerator FetchInboxMessages(string steamId, Action<List<CloudInboxMessage>> onDone)
+        {
+            if (string.IsNullOrEmpty(steamId))
+            {
+                if (onDone != null) onDone(null);
+                yield break;
+            }
+            HttpResult res = null;
+            yield return GetWithFailover("/api/inbox?steamId=" + UnityWebRequest.EscapeURL(steamId), r => res = r);
+            if (res == null || !res.Ok)
+            {
+                if (onDone != null) onDone(null);
+                yield break;
+            }
+            try
+            {
+                JObject root = JObject.Parse(res.Text);
+                List<CloudInboxMessage> list = new List<CloudInboxMessage>();
+                JArray arr = root["messages"] as JArray;
+                if (arr != null)
+                {
+                    for (int i = 0; i < arr.Count; i++)
+                    {
+                        list.Add(new CloudInboxMessage
+                        {
+                            Id = Str(arr[i], "id", ""),
+                            Title = Str(arr[i], "title", ""),
+                            Body = Str(arr[i], "body", ""),
+                            Type = Str(arr[i], "type", "SYSTEM"),
+                            Markdown = Bool(arr[i], "markdown"),
+                            CreatedAtMs = Long(arr[i], "createdAt", 0)
+                        });
+                    }
+                }
+                if (onDone != null) onDone(list);
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 解析定向收件箱失败: " + ex.Message);
+                if (onDone != null) onDone(null);
+            }
         }
 
         private static string Str(JToken t, string key, string fallback = "")
