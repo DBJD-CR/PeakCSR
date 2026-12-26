@@ -23,6 +23,8 @@ namespace PeakCSR
 
         // 天底入口分段(主山最后一段)只记一次
         private bool _nadirEntrySplitRecorded;
+        // 本机交付信物进入天底的精确累计毫秒 (-1 表示未进入)
+        public long NadirEntryMs { get; private set; } = -1L;
 
         private readonly MatchSession _session;
         private readonly IRankedPeakGateway _gw;
@@ -49,6 +51,7 @@ namespace PeakCSR
             _segmentPlanRetries = 0;
             _segmentPlanRetryAt = -1f;
             _nadirEntrySplitRecorded = false;
+            NadirEntryMs = -1L;
         }
 
         // 每帧安全: 未构建成功且不在退避期时才真正尝试
@@ -84,10 +87,22 @@ namespace PeakCSR
                 if (_gw == null) return;
 
                 ProgressAnchor[] anchors;
-                if (!_gw.TryGetRouteAnchors(_session.Splits.RouteEndIndex >= 0 ? _session.Route : 0, out anchors)) return;
+                int route = _session.Splits.RouteEndIndex >= 0 ? _session.Route : 0;
+                if (!_gw.TryGetRouteAnchors(route, out anchors)) return;
                 if (anchors == null || anchors.Length < 2) return;
 
-                SegmentProgressPlan plan = SegmentProgressPlan.Build(segs, anchors);
+                SegmentProgressPlan plan;
+                // 主山与单群系主进度统一使用直线代价轴, 段边界快照用同一把尺投影, FractionWithin 公式不变
+                // 若直线轴存在而 BuildLinear 失败, 保持 Invalid 不做跨口径回退
+                LineProgressAxis lineAxis;
+                if (LineProgressRoute.TryBuildAxis(anchors, route, out lineAxis))
+                {
+                    plan = SegmentProgressPlan.BuildLinear(segs, lineAxis);
+                }
+                else
+                {
+                    plan = SegmentProgressPlan.Build(segs, anchors);
+                }
                 if (!plan.Valid)
                 {
                     ScheduleSegmentPlanRetry("锚点进度不足");
@@ -161,7 +176,7 @@ namespace PeakCSR
             try
             {
                 EnsureRouteSpanRegistered();
-                List<BiomeSegment> segs = BuildRouteSegments();
+                List<BiomeSegment> segs = BuildRouteSegmentsCore();
                 if (segs == null || segs.Count < 2) return;
                 BiomeSegment pre = segs[segs.Count - 2];
                 if (!string.Equals(segs[segs.Count - 1].Key, "NADIR", StringComparison.Ordinal)) return;
@@ -170,9 +185,14 @@ namespace PeakCSR
                 string steamId = _gw.MySteamId;
                 if (string.IsNullOrEmpty(steamId)) return;
                 _nadirEntrySplitRecorded = true;
-                _session.Splits.ObserveCampfire(steamId, pre.Key, pre.LastPointIdx, elapsedMs);
+                NadirEntryMs = elapsedMs;
+                _session.Splits.ObserveNadirTransition(steamId, pre.Key, pre.LastPointIdx, elapsedMs);
+                // 天底计时起点 = 交付信物激活天底(VoidBiome.Activate)的时刻, 不是经过 PEAK 进度点的时刻
+                // 城塞/熔炉段在此时完成, 天底段从此刻起算直到 Portal 完赛
+                _session.SelfEnteredNadir = true;
+                _session.AnnounceLocalSplit(pre.LastPointIdx, elapsedMs, pre.Key);
+                _session.AnnounceSelfNadirEntry(elapsedMs);
                 PcsrLog.LogInfo("[PeakCSR] 天底入口赛段记录: " + pre.Key + " @ " + elapsedMs + "ms");
-                if (_session.State == CsMatchState.Running) _session.AnnounceLocalSplit(pre.LastPointIdx, elapsedMs);
             }
             catch (Exception ex)
             {
@@ -263,6 +283,7 @@ namespace PeakCSR
             {
                 input[i].Title = pts[i].Title;
                 input[i].HasPosition = pts[i].HasPosition;
+                input[i].X = pts[i].X;
                 input[i].Y = pts[i].Y;
                 input[i].Z = pts[i].Z;
                 input[i].IsNadir = pts[i].IsNadir;
@@ -276,6 +297,8 @@ namespace PeakCSR
                 return (SegmentPoint?)fire;
             };
 
+            bool forceNadir = _session.IsNadirRequiredMatch;
+
             // 直接取本局锚点链, 段终点 = 路线终点锚点。
             ProgressAnchor[] anchors;
             if (_gw.TryGetRouteAnchors(_session.Splits.RouteEndIndex >= 0 ? _session.Route : 0, out anchors)
@@ -288,20 +311,23 @@ namespace PeakCSR
                     _session.Splits.RouteEndIndex,
                     delegate (int boundaryIdx)
                     {
-                        // 最后一个边界映射到真实终点锚点 (登顶点), 不使用出口篝火
                         if (boundaryIdx > _session.Splits.RouteEndIndex)
                         {
+                            // 天底局主山末段边界不在主山轴终点上, 交给段模型端点投影回退
+                            if (forceNadir) return null;
                             return (SegmentPoint?)new SegmentPoint
                             {
+                                X = end.X,
                                 Y = end.Y,
                                 Z = end.Z
                             };
                         }
                         return fireAt(boundaryIdx);
-                    });
+                    },
+                    forceNadir);
             }
 
-            return BiomeSegmenter.Build(input, _session.Splits.RouteStartIndex, _session.Splits.RouteEndIndex, fireAt);
+            return BiomeSegmenter.Build(input, _session.Splits.RouteStartIndex, _session.Splits.RouteEndIndex, fireAt, forceNadir);
         }
     }
 }
