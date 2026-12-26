@@ -13,7 +13,7 @@ export function formatInfo(key) {
 
 export const PLAYSTYLES = [
   { key: 0, name: "标准玩法", short: "标准", note: "可使用行李箱与复活雕像" },
-  { key: 1, name: "纯体术", short: "纯体术", note: "禁用行李箱与复活雕像，ELO 倍率 1.25x" }
+  { key: 1, name: "纯体术", short: "纯体术", note: "禁用行李箱与复活雕像，ELO 倍率 1.20x" }
 ];
 
 export function playstyleInfo(key) {
@@ -96,6 +96,36 @@ export function seedTypeItemKey(value) {
 // 来源日志：总代价=8411 | 段1 dy=205 dz=566(1591) | 段2 dy=241 dz=425(1630) | 段3 dy=306 dz=670(2200) | 段4 dy=101 dz=713(1218) | 段5 dy=330 dz=123(1773)
 export const FULL_MOUNTAIN_ANCHOR_WEIGHTS = [1591, 1630, 2200, 1218, 1773];
 export const SUMMIT_SPRINT_ANCHOR_WEIGHTS = [1218, 1773];
+// 强制天底局主进度在天底入口回落到 0.83, 主山段占 [0, 0.83], 天底段占 [0.83, 1]
+export const NADIR_ENTRY_PROGRESS = 0.83;
+// 新直线代价轴段边界特征: 数组首项为 0, 末项为 1000 (累计千分比边界)
+function parseAxisBounds(customWeights, segCount) {
+  if (!Array.isArray(customWeights) || customWeights.length < 2) return null;
+  if (Number(customWeights[0]) !== 0) return null;
+  const nums = customWeights.map((n) => Number(n));
+  if (!nums.every((n) => Number.isFinite(n) && n >= 0 && n <= 1000)) return null;
+  if (nums[nums.length - 1] !== 1000) return null;
+  // 若含天底段, 倒数第二个边界应 <= 1000 (通常 830)
+  if (segCount > 0 && nums.length !== segCount + 1) return null;
+  return nums.map((n) => n / 1000);
+}
+
+// 兼容旧版客户端上传时误删首项 0 的累计边界数组 (形如 [221, 383, 645, 790, 1000]):
+// 5 个严格递增的正整数、末项接近 1000 且各项大于总和倒推的常规段权重时, 补回首项 0 还原边界
+function normalizeSegmentWeightsArray(customWeights) {
+  if (!Array.isArray(customWeights)) return customWeights;
+  if (Number(customWeights[0]) === 0) return customWeights;
+  if (customWeights.length < 2) return customWeights;
+  const nums = customWeights.map((n) => Number(n));
+  if (!nums.every((n, i) => Number.isFinite(n) && n > 0 && (i === 0 || n > nums[i - 1]))) return customWeights;
+  const last = nums[nums.length - 1];
+  if (last < 980 || last > 1000) return customWeights;
+  // 5 项末项 1000 且无首项 0, 对应全山 5 段边界 (6 项且倒数第 2 项接近 830 时为含天底边界)
+  if (customWeights.length === 5 || (customWeights.length === 6 && nums[4] >= 800 && nums[4] < 870)) {
+    return [0, ...nums];
+  }
+  return customWeights;
+}
 
 const SLOT_BY_SIG = {
   S: 0,
@@ -144,6 +174,8 @@ function extractFullMountainSlots(meta, detail, { observedOnly = false } = {}) {
         else if (i === 1 && (ch === "T" || ch === "R") && !slots[1]) slots[1] = ch;
         else if (i === 2 && (ch === "A" || ch === "M") && !slots[2]) slots[2] = ch;
         else if (i === 3 && (ch === "V" || ch === "G") && !slots[3]) slots[3] = ch;
+        else if (i === 3 && ch === "K") { if (!slots[3]) slots[3] = "V"; if (!slots[4]) slots[4] = "K"; }
+        else if (i === 3 && ch === "W") { if (!slots[3]) slots[3] = "G"; if (!slots[4]) slots[4] = "W"; }
       }
     }
     // 3) 火山/熔炉与雾沼/城塞的后段成对补齐
@@ -231,21 +263,47 @@ export function resolveBiomeRouteCode(meta, detail = null) {
 }
 
 // 生成按真实锚点链占比拼接的分段进度条模型
-export function resolveProgressSegments(meta, detail = null, { observedOnly = false } = {}) {
+export function isNadirEligibleMatch(meta) {
+  return Number(meta?.format) !== 2 && Number(meta?.ascent) >= 8;
+}
+
+// 生成动态分段进度条模型:
+// 优先使用客户端上传的直线代价轴边界数组 ([0, ..., 1000]), 按每段真实 start/end 区间切分;
+// 强制天底局 (或实时已观测到天底) 把主山区间压到 [0, 0.83], 并追加天底段 [0.83, 1],
+// 使玩家实时进度 (进天底回落到 0.83) 与进度条刻度严格处于同一把尺
+export function resolveProgressSegments(meta, detail = null, { observedOnly = false, includeNadir = false } = {}) {
   const format = Number(meta?.format);
-  const customWeights = Array.isArray(detail?.segmentWeights) && detail.segmentWeights.length
+  const rawCustomWeights = Array.isArray(detail?.segmentWeights) && detail.segmentWeights.length
     ? detail.segmentWeights
     : Array.isArray(meta?.segmentWeights) && meta.segmentWeights.length
       ? meta.segmentWeights
       : null;
+  const customWeights = normalizeSegmentWeightsArray(rawCustomWeights);
+  const hasDynamicBounds = Boolean(customWeights && Number(customWeights[0]) === 0 && Number(customWeights[customWeights.length - 1]) === 1000);
 
   if (format === 2) {
     const sigs = extractSprintSigs(meta, detail, { observedOnly });
-    const weights = customWeights && customWeights.length === sigs.length
+    let bounds = parseAxisBounds(customWeights, sigs.length);
+    if (bounds) {
+      let cursor = 0;
+      return sigs.map((sig, idx) => {
+        const start = idx === 0 ? 0 : cursor;
+        const end = bounds[idx + 1];
+        cursor = end;
+        const ratio = Math.max(0.001, end - start);
+        const info = biomeBySig(sig);
+        return {
+          index: idx, sig,
+          name: info ? info.name : observedOnly ? "未知地貌" : `赛段 ${idx + 1}`,
+          color: info ? info.hex : "",
+          known: Boolean(info), ratio, pct: ratio * 100, start, end,
+          dynamic: true
+        };
+      });
+    }
+    const weights = customWeights && customWeights.length === sigs.length && !hasDynamicBounds
       ? customWeights
-      : sigs.length === 2
-        ? SUMMIT_SPRINT_ANCHOR_WEIGHTS
-        : [100];
+      : sigs.length === 2 ? SUMMIT_SPRINT_ANCHOR_WEIGHTS : [100];
     const total = weights.reduce((acc, w) => acc + Math.max(1, Number(w) || 0), 0) || 1;
     let cursor = 0;
     return sigs.map((sig, idx) => {
@@ -254,45 +312,98 @@ export function resolveProgressSegments(meta, detail = null, { observedOnly = fa
       cursor += ratio;
       const info = biomeBySig(sig);
       return {
-        index: idx,
-        sig,
+        index: idx, sig,
         name: info ? info.name : observedOnly ? "未知地貌" : `赛段 ${idx + 1}`,
         color: info ? info.hex : "",
-        known: Boolean(info),
-        ratio,
-        pct: ratio * 100,
-        start,
-        end: idx === sigs.length - 1 ? 1 : cursor
+        known: Boolean(info), ratio, pct: ratio * 100,
+        start, end: idx === sigs.length - 1 ? 1 : cursor,
+        dynamic: false
       };
     });
   }
 
   const slots = extractFullMountainSlots(meta, detail, { observedOnly });
-  const weights = customWeights && customWeights.length === 5
-    ? customWeights
-    : FULL_MOUNTAIN_ANCHOR_WEIGHTS;
-  const total = weights.reduce((acc, w) => acc + Math.max(1, Number(w) || 0), 0) || 1;
+  // 主山固定 5 槽位: 未观测槽位保持未知地貌占位 (不剧透后续群系名, 但刻度结构稳定)
+  const mainCount = 5;
+  const nadirRequired = isNadirEligibleMatch(meta);
+  const showNadir = nadirRequired || includeNadir;
+  const mainEndCap = showNadir ? NADIR_ENTRY_PROGRESS : 1;
+
+  // 优先按新直线轴边界切分主山段
+  let mainFractions = null;
+  if (Array.isArray(customWeights) && Number(customWeights[0]) === 0 && customWeights.length >= mainCount + 1) {
+    const raw = customWeights.map((n) => Number(n));
+    if (raw.every((n, i) => Number.isFinite(n) && n >= 0 && (i === 0 || n > raw[i - 1]))) {
+      // 主山 5 段的真实千分比边界为前 mainCount+1 项, 直接归一到 [0, mainEndCap]
+      const mainTop = raw[mainCount] || 1000;
+      mainFractions = [];
+      for (let i = 0; i <= mainCount; i += 1) {
+        mainFractions.push((raw[i] / mainTop) * mainEndCap);
+      }
+    }
+  }
+
   const fallbackNames = observedOnly
     ? ["未知地貌", "未知地貌", "未知地貌", "未知地貌", "未知地貌"]
     : ["海岸", "雨林 / 森蕈", "雪山 / 方山", "火山 / 雾沼", "熔炉 / 城塞"];
-  let cursor = 0;
-  return slots.map((sig, idx) => {
-    const ratio = Math.max(1, Number(weights[idx]) || 0) / total;
-    const start = cursor;
-    cursor += ratio;
-    const info = biomeBySig(sig);
-    return {
-      index: idx,
-      sig,
-      name: info ? info.name : fallbackNames[idx],
-      color: info ? info.hex : "",
-      known: Boolean(info),
-      ratio,
-      pct: ratio * 100,
-      start,
-      end: idx === 4 ? 1 : cursor
-    };
-  });
+  const out = [];
+  if (mainFractions) {
+    for (let idx = 0; idx < mainCount; idx += 1) {
+      const start = mainFractions[idx];
+      const end = idx === mainCount - 1 ? mainEndCap : Math.min(mainEndCap, mainFractions[idx + 1]);
+      const ratio = Math.max(0.001, end - start);
+      const sig = slots[idx] || "";
+      const info = biomeBySig(sig);
+      out.push({
+        index: idx, sig,
+        name: info ? info.name : fallbackNames[idx],
+        color: info ? info.hex : "",
+        known: Boolean(info), ratio, pct: ratio * 100, start, end,
+        dynamic: true
+      });
+    }
+  } else {
+    // 旧数据回退: 按权重比例分配主山区间 (避免硬编码像素占比, 统一按传入权重计算)
+    const weights = customWeights && !hasDynamicBounds && customWeights.length >= mainCount
+      ? customWeights.slice(0, mainCount)
+      : (mainCount === 5 ? FULL_MOUNTAIN_ANCHOR_WEIGHTS : FULL_MOUNTAIN_ANCHOR_WEIGHTS.slice(0, mainCount));
+    const total = weights.reduce((acc, w) => acc + Math.max(1, Number(w) || 0), 0) || 1;
+    let cursor = 0;
+    for (let idx = 0; idx < mainCount; idx += 1) {
+      const ratio = Math.max(1, Number(weights[idx]) || 0) / total;
+      const start = cursor * mainEndCap;
+      cursor += ratio;
+      const end = idx === mainCount - 1 ? mainEndCap : cursor * mainEndCap;
+      const sig = slots[idx] || "";
+      const info = biomeBySig(sig);
+      out.push({
+        index: idx, sig,
+        name: info ? info.name : fallbackNames[idx],
+        color: info ? info.hex : "",
+        known: Boolean(info),
+        ratio: end - start, pct: (end - start) * 100, start, end,
+        dynamic: false
+      });
+    }
+  }
+
+  if (showNadir) {
+    const info = biomeBySig("N");
+    out.push({
+      index: out.length,
+      sig: "N",
+      name: info ? info.name : "天底",
+      color: info ? info.hex : "var(--biome-10)",
+      known: true,
+      isNadir: true,
+      ratio: 1 - NADIR_ENTRY_PROGRESS,
+      pct: (1 - NADIR_ENTRY_PROGRESS) * 100,
+      start: NADIR_ENTRY_PROGRESS,
+      end: 1,
+      dynamic: hasDynamicBounds
+    });
+  }
+  return out;
 }
 
 // 完赛原因解析（绝不返回 --:--.--- 占位符）
@@ -308,6 +419,8 @@ const END_REASON_MAP = {
   loser_forfeit: "败方主动投降",
   forfeit: "败方主动投降",
   surrender: "败方主动投降",
+  loser_timeout: "败方超时未完赛",
+  timeout: "超时未完赛",
   loser_left: "败方主动退出游戏",
   opp_left: "败方主动退出游戏",
   left: "败方主动退出游戏",
@@ -396,10 +509,15 @@ export function ascentMultiplier(ascent, format = -1) {
   return ASCENT_MULTIPLIERS[effective] ?? 1.0;
 }
 
-export const PURE_BODY_MULTIPLIER = 1.25;
-export const SPRINT_FACTOR = 0.22;
-export const SPRINT_SUMMIT_ROUTE_FACTOR = 1.8;
-export const SUMMIT_ROUTE_MIN = 4;
+export const PURE_BODY_MULTIPLIER = 1.2;
+// 单群系冲刺按路线取倍率
+export const SPRINT_ROUTE_FACTORS = { 1: 0.16, 2: 0.2, 3: 0.26, 4: 0.4 };
+export const SPRINT_ROUTE_DEFAULT_FACTOR = 0.2;
+
+export function sprintRouteFactor(route) {
+  const factor = Number(SPRINT_ROUTE_FACTORS[Number(route) || 0]);
+  return factor > 0 ? factor : SPRINT_ROUTE_DEFAULT_FACTOR;
+}
 
 // 展示名口径与客户端 PcsrDisplayName 一致: PCSR 昵称 > Steam 名
 export function displayName(player) {
@@ -412,6 +530,10 @@ export function displayName(player) {
 // 云端结算方式
 const VERIFY_LABELS = {
   dual_client_consensus: "双端共识",
+  pcsr_vps_cross_check: "服务器交叉验证",
+  vps_finish_time_cross_check: "服务器用时核验",
+  vps_opponent_forfeit: "对手投降/阵亡",
+  vps_opponent_dnf_deaths: "对手阵亡",
   vanilla_raceservice_cross_check: "上游交叉验证",
   reporter_self_loss: "自报认负",
   reporter_self_win: "自报胜负",
@@ -432,6 +554,60 @@ const VERIFY_LABELS = {
 export function verifyLabel(method) {
   const key = String(method || "");
   return VERIFY_LABELS[key] || (key ? "云端已结算" : "待结算");
+}
+
+const INTEGRITY_REASON_LABELS = {
+  "exploit": "利用游戏漏洞",
+  "exploit:cannon_backpack": "童子军大炮+背包弹射漏洞",
+  "cannon_backpack": "童子军大炮+背包弹射漏洞",
+  "playdead_while_climbing": "攀爬中装死布娃娃加速漏洞",
+  "drop_during_consume": "使用消耗品瞬间丢弃复制漏洞",
+  "consume_drop_race_master": "消耗品复制实体生成(房主端)",
+  "consume_drop_race_master_blocked": "消耗品复制被房主拦截",
+  "revive_consumed_item": "已消耗道具异常复活复制",
+  "illegal_end_game_rpc": "非终点伪造完赛 RPC (已被拦截)",
+  "clock_speedup": "游戏时钟流速异常加速 (Speedhack)",
+  "wallclock_too_fast": "真实完赛墙钟低于物理下限",
+  "peak_below_summit_height": "低于峰顶高度伪登顶",
+  "peak_summit_height_unlatch": "绕过登顶高度判定",
+  "ranked_kick_in_pcsr": "排位中恶意踢人指令",
+  "photon_room_hijack": "劫持排位房间所有权",
+  "live_race_bypass_while_matching": "匹配期间绕过实时通道",
+  "force_win": "强制获胜指令 (ForceWin)",
+  "teleport": "异常瞬移轨迹",
+  "flight": "异常飞行轨迹",
+  "kinematic": "无外力驱动位移",
+  "speed_impossible": "超出物理极限的速度",
+  "stamina_no_drain": "攀爬体力不消耗异常",
+  "stamina_over_max": "体力超出上限异常",
+  "time_scale": "游戏时间流速篡改",
+  "clock_mismatch": "本地与游戏时钟比异常 (卡顿/加载/变速)",
+  "flagged_ratio": "多项异常状态采样占比偏高",
+  "console_event": "控制台指令调用记录",
+  "warp_event": "跨点传送事件记录 (含换图/出生点重置)",
+  "missing_anchors": "哨兵检测锚点缺失 (环境兼容性标记)",
+  "item_spawn": "异常道具生成记录",
+  "foreign_item": "非原版道具来源记录",
+  "duration_impossible": "完赛用时低于物理下限",
+  "boost_fast_ring": "防刷分：高频低进度互刷环",
+  "boost_volume_cap": "防刷分：同对手超量交手"
+};
+
+export function integrityReasonLabel(raw) {
+  const key = String(raw || "").trim();
+  if (!key) return "未知异常";
+  if (INTEGRITY_REASON_LABELS[key]) return INTEGRITY_REASON_LABELS[key];
+  if (key.startsWith("exploit:")) {
+    const parts = key.slice("exploit:".length).split("+").filter(Boolean);
+    if (parts.length) return [...new Set(parts.map(p => integrityReasonLabel(p)))].join("、");
+  }
+  return key;
+}
+
+export function integrityReasonList(raw, separator = ",") {
+  const parts = String(raw || "").split(separator).map(s => s.trim()).filter(Boolean);
+  if (!parts.length) return "-";
+  return [...new Set(parts.map(integrityReasonLabel))].join("、");
 }
 
 // ===== BPT (最佳可能时间): 互斥层级路线 =====
