@@ -102,8 +102,9 @@ namespace PeakCSR
         }
 
         // PeakWindowStyle.CreateInputField 内部把 contentType 写死为 IntegerNumber(2),
-        // 导致所有输入框都拒收非数字。这里统一按用途重设, 并保持富文本开启:
-        // TMP_InputField 靠富文本的 <u> 标签绘制光标与选区, 把 richText 关掉就会把标签当普通文字显示出来。
+        // 导致所有输入框都拒收非数字。完全对齐 RANKED 原生 CodeInput 的做法:
+        // 只设 characterLimit 和 contentType, 不改 richText/overflowMode/lineType
+        // (内层 Text 高度仅 28px, 一旦改成 Truncate 会把超高行连同光标整行裁成空白)。
         public static void ConfigurePlainInput(TMP_InputField input, int characterLimit, bool alphanumericOnly)
         {
             if (input == null) return;
@@ -115,15 +116,20 @@ namespace PeakCSR
             input.characterValidation = alphanumericOnly
                 ? TMP_InputField.CharacterValidation.Alphanumeric
                 : TMP_InputField.CharacterValidation.None;
-            input.lineType = TMP_InputField.LineType.SingleLine;
+            input.restoreOriginalTextOnEscape = false;
 
-            if (input.textComponent != null)
+            // 40px 高的输入框默认上下各留 6px 只剩 28px 文本高度, 边缘字号容易触发 TMP 整行不绘制;
+            // 收紧到上下各 2px 并清零 margin, 保持工厂默认的 Overflow 模式
+            if (input.textViewport != null)
             {
-                // 必须保留富文本, 否则光标/选区的 <u> 标签会露出来
-                input.textComponent.richText = true;
-                input.textComponent.textWrappingMode = TextWrappingModes.NoWrap;
-                input.textComponent.overflowMode = TextOverflowModes.Truncate;
+                input.textViewport.offsetMin = new Vector2(14f, 2f);
+                input.textViewport.offsetMax = new Vector2(-14f, -2f);
             }
+            if (input.textComponent != null) input.textComponent.margin = Vector4.zero;
+
+            PcsrInputFocusGuard guard = input.GetComponent<PcsrInputFocusGuard>();
+            if (guard == null) guard = input.gameObject.AddComponent<PcsrInputFocusGuard>();
+            guard.Init(input, alphanumericOnly);
         }
 
         // 标题行右侧要放刷新按钮时, 把标题可用宽度收窄到按钮左侧, 防止长标题被压住
@@ -203,7 +209,14 @@ namespace PeakCSR
         // 确保存在可用 EventSystem (原 PcsrMenuWindow.EnsureEventSystem 迁移)
         public static void EnsureEventSystem()
         {
-            if (UnityEngine.Object.FindAnyObjectByType<UnityEngine.EventSystems.EventSystem>() != null) return;
+            UnityEngine.EventSystems.EventSystem existing =
+                UnityEngine.Object.FindAnyObjectByType<UnityEngine.EventSystems.EventSystem>();
+            if (existing != null)
+            {
+                if (!existing.gameObject.activeSelf) existing.gameObject.SetActive(true);
+                if (!existing.enabled) existing.enabled = true;
+                return;
+            }
 
             GameObject go = new GameObject("PeakCSR_EventSystem");
             UnityEngine.Object.DontDestroyOnLoad(go);
