@@ -112,6 +112,20 @@ func (c *ProfileCache) Lookup(steamID string, now time.Time) *CachedProfile {
 	return nil
 }
 
+// RefreshAsync 无视 TTL 强制触发一次后台刷新 (旧值在刷新完成前继续兜底可用)。
+// 对局结束时调用, 让结算后的最新 ELO/连胜尽快替代缓存里的旧档案。
+func (c *ProfileCache) RefreshAsync(steamID string) {
+	if c == nil || !IsValidSteamID(steamID) || c.baseURL == "" {
+		return
+	}
+	c.mu.Lock()
+	if _, busy := c.inflight[steamID]; !busy {
+		c.inflight[steamID] = struct{}{}
+		go c.fetchAsync(steamID)
+	}
+	c.mu.Unlock()
+}
+
 func (c *ProfileCache) fetchAsync(steamID string) {
 	defer func() {
 		c.mu.Lock()
