@@ -12,10 +12,9 @@ import (
 
 const (
 	// 与 RankedPeak.RunUploadService.ApiKey 保持一致
-	rankedAPIKey        = "FMP_2024_PEAK_CLIMB_AUTH_v1_7B8C9D2E"
-	maxRankedBodyBytes  = 64 * 1024
-	maxRankedClimbBytes = 16 * 1024 * 1024
-	rankedAllowedCORS   = "*"
+	rankedAPIKey       = "FMP_2024_PEAK_CLIMB_AUTH_v1_7B8C9D2E"
+	maxRankedBodyBytes = 64 * 1024
+	rankedAllowedCORS  = "*"
 )
 
 // RankedConfig 配置 RANKED 兼容服务。
@@ -50,19 +49,14 @@ func NewRankedHandler(hub *RankedHub, cfg RankedConfig) *RankedHandler {
 	}
 }
 
+// RegisterRoutes 只注册 PCSR 房间本体所需的接口。
+// 榜单 / 积分 / 成绩上传 / 白名单等 RANKED 自有服务一律由客户端直连官方, 不再落到 VPS。
 func (h *RankedHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/ranked/races/lobbies", h.handleLobbies)
 	mux.HandleFunc("/ranked/races", h.handleCreate)
 	mux.HandleFunc("/ranked/races/", h.handleRace)
-	mux.HandleFunc("/ranked/rating/mine", h.handleRating)
-	mux.HandleFunc("/ranked/mods/allowlist", h.handleAllowlist)
-	mux.HandleFunc("/ranked/items/blocklist", h.handleBlocklist)
-	mux.HandleFunc("/ranked/items/catalog", h.handleCatalog)
-	mux.HandleFunc("/ranked/updates/check/", h.handleUpdateCheck)
-	mux.HandleFunc("/ranked/daily", h.handleDaily)
-	mux.HandleFunc("/ranked/runs", h.handleRunUpload)
-	mux.HandleFunc("/api/climbs", h.handleClimbUpload)
-	mux.HandleFunc("/ranked/", h.handleMisc)
+	// Cloudflare 结算核验回查: 返回含离房墓碑的权威快照 (在途房或 30 分钟内的归档)
+	mux.HandleFunc("/internal/races/", h.handleVerifySnapshot)
 }
 
 func rankedWriteCORS(w http.ResponseWriter) {
@@ -146,7 +140,8 @@ func (h *RankedHandler) handleLobbies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mapSetHash := strings.TrimSpace(r.URL.Query().Get("mapSetHash"))
-	writeRankedRaw(w, http.StatusOK, h.hub.LobbiesJSON(mapSetHash, time.Now()))
+	gameVersion := strings.TrimSpace(r.URL.Query().Get("gameVersion"))
+	writeRankedRaw(w, http.StatusOK, h.hub.LobbiesJSON(mapSetHash, gameVersion, time.Now()))
 }
 
 func (h *RankedHandler) handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -169,7 +164,7 @@ func (h *RankedHandler) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	_, snap, err := h.hub.CreateRoom(&req, time.Now())
 	if err != nil {
-		h.writeRankedError(w, http.StatusBadRequest, err.Error())
+		h.writeSnapError(w, nil, err)
 		return
 	}
 	writeRankedRaw(w, http.StatusOK, snap)
@@ -381,6 +376,12 @@ func (h *RankedHandler) writeSnapError(w http.ResponseWriter, snap []byte, err e
 				body["code"] = "spectators_off"
 			case errors.Is(base, errAlreadyRacing):
 				body["code"] = "already_racing"
+			case errors.Is(base, errNeedOpponent):
+				body["code"] = "need_opponent"
+				body["message"] = rankedDefaultNeedOpponentMsg
+				body["error"] = rankedDefaultNeedOpponentMsg
+			case errors.Is(base, errPcsrRoomOnly):
+				body["code"] = "pcsr_room_only"
 			}
 		}
 		status := http.StatusBadRequest
@@ -391,7 +392,8 @@ func (h *RankedHandler) writeSnapError(w http.ResponseWriter, snap []byte, err e
 			status = http.StatusForbidden
 		case errors.Is(base, errRaceFull), errors.Is(base, errRaceNotJoinable),
 			errors.Is(base, errVersionMismatch), errors.Is(base, errMapSetMismatch),
-			errors.Is(base, errSpectatorsOff), errors.Is(base, errAlreadyRacing):
+			errors.Is(base, errSpectatorsOff), errors.Is(base, errAlreadyRacing),
+			errors.Is(base, errNeedOpponent):
 			status = http.StatusConflict
 		case errors.Is(base, errRaceOver):
 			status = http.StatusGone
@@ -448,207 +450,25 @@ func (h *RankedHandler) handleLive(w http.ResponseWriter, r *http.Request, code 
 	conn.close()
 }
 
-// ===== 辅助接口 (避免 RANKED 客户端对原后端反复重试) =====
-
-func (h *RankedHandler) handleRating(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		rankedWriteCORS(w)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !h.requireKey(w, r) {
-		return
-	}
-	steamID := strings.TrimSpace(r.URL.Query().Get("steamId"))
-	writeRankedJSON(w, http.StatusOK, map[string]any{
-		"steamId": steamID, "playerName": "", "elo": 0, "tier": "UNRANKED",
-		"placementGames": 0, "placementRemaining": 3, "ranked": false,
-	})
+// handleVerifySnapshot 供 Cloudflare 结算交叉核验回查: 返回含离房墓碑的权威快照。
+// 与客户端共用 X-API-Key 鉴权 (该 key 在 RANKED 客户端本就公开, 不含敏感数据)。
+func (h *RankedHandler) handleVerifySnapshot(w http.ResponseWriter, r *http.Request) {
+if r.Method != http.MethodGet {
+h.writeRankedError(w, http.StatusMethodNotAllowed, "method not allowed")
+return
 }
-
-// rankedAllowedMods 是 RANKED 官方帮助页「允许的模组」清单一对齐版本。
-// 字段对应客户端 ModAllowlistService.AllowlistEntry: 只有 guid, 大小写敏感。
-var rankedAllowedMods = []string{
-	"BadgeRemover",
-	"com.atomic.details",
-	"com.borealityy.peaktextchat",
-	"com.chouja.DisableClientSideTimeout",
-	"com.CTNOriginals.peak.FrontDesk",
-	"com.github.Kirshoo.ModVerifier",
-	"com.github.PEAKModding.PEAKLib.Core",
-	"com.github.PEAKModding.PEAKLib.ModConfig",
-	"com.github.PEAKModding.PEAKLib.UI",
-	"com.github.PEAKModding.SoftDependencyFix",
-	"com.pharmacomaniac.settingsextenderforked",
-	"com.reis.peakoptimizer",
-	"com.smckeen.morepeak",
-	"com.snosz.photoncustompropsutils",
-	"com.snosz.terrainrandomiser",
-	"com.turtledsr.peakseedpicker",
-	"com.turtledsr.peaktimer",
-	"kirigiri.peak.nekogirloffline",
-	"kirigiri.peak.peakversionbypass",
-	"LeftOut.Peak.StableThirdPersonCamera",
-	"my.pahsiv.MyBananaDontHurtMe",
-	"net.catcraze777.plugins.splitsstats",
-	"PEAKUnbound",
-	"tony4twentys.quickrestart",
+if !h.requireKey(w, r) || !h.allowRate(w, r) {
+return
 }
-
-func (h *RankedHandler) handleAllowlist(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		rankedWriteCORS(w)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !h.requireKey(w, r) {
-		return
-	}
-	mods := make([]map[string]string, 0, len(rankedAllowedMods))
-	for _, guid := range rankedAllowedMods {
-		mods = append(mods, map[string]string{"guid": guid})
-	}
-	writeRankedJSON(w, http.StatusOK, map[string]any{"mods": mods})
+code := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/internal/races/")))
+if code == "" || strings.Contains(code, "/") || !roomCodePattern.MatchString(code) {
+h.writeRankedError(w, http.StatusBadRequest, "invalid race code")
+return
 }
-
-func (h *RankedHandler) handleBlocklist(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		rankedWriteCORS(w)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !h.requireKey(w, r) {
-		return
-	}
-	writeRankedJSON(w, http.StatusOK, map[string]any{"version": "", "items": []any{}})
+snap, ok := h.hub.VerifySnapshotJSON(code, time.Now())
+if !ok {
+h.writeRankedError(w, http.StatusNotFound, "race not found")
+return
 }
-
-func (h *RankedHandler) handleCatalog(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		rankedWriteCORS(w)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !h.requireKey(w, r) {
-		return
-	}
-	_, _ = readRankedBody(r, maxRankedBodyBytes)
-	writeRankedJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (h *RankedHandler) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		rankedWriteCORS(w)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !h.requireKey(w, r) {
-		return
-	}
-	writeRankedJSON(w, http.StatusOK, map[string]any{"hasUpdate": false})
-}
-
-func (h *RankedHandler) handleDaily(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		rankedWriteCORS(w)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !h.requireKey(w, r) {
-		return
-	}
-	now := time.Now().UTC()
-	rotation := now.Add(-17 * time.Hour)
-	date := rotation.Format("2006-01-02")
-	seed := int(hashString("pcsr|"+date) & 0x7fffffff)
-	if seed <= 0 {
-		seed = 1
-	}
-	nextRot := time.Date(now.Year(), now.Month(), now.Day(), 17, 0, 0, 0, time.UTC)
-	if !nextRot.After(now) {
-		nextRot = nextRot.Add(24 * time.Hour)
-	}
-	seasonIdx := (now.Year()-2026)*12 + int(now.Month()-time.August)
-	if seasonIdx < 0 {
-		seasonIdx = 0
-	}
-	nextSeason := time.Date(now.Year(), now.Month(), 1, 17, 0, 0, 0, time.UTC)
-	if !nextSeason.After(now) {
-		nextSeason = nextSeason.AddDate(0, 1, 0)
-	}
-	writeRankedJSON(w, http.StatusOK, map[string]any{
-		"date":                    date,
-		"seed":                    seed,
-		"secondsUntilRotation":    int64(nextRot.Sub(now).Seconds()),
-		"season":                  "S" + itoa(seasonIdx+1),
-		"secondsUntilSeasonReset": int64(nextSeason.Sub(now).Seconds()),
-	})
-}
-
-func itoa(v int) string {
-	if v <= 0 {
-		return "0"
-	}
-	var buf [12]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(buf[i:])
-}
-
-func hashString(s string) int32 {
-	var h uint32 = 2166136261
-	for i := 0; i < len(s); i++ {
-		h ^= uint32(s[i])
-		h *= 16777619
-	}
-	return int32(h)
-}
-
-func (h *RankedHandler) handleRunUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		rankedWriteCORS(w)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !h.requireKey(w, r) {
-		return
-	}
-	discardRankedBody(r, maxRankedClimbBytes)
-	writeRankedJSON(w, http.StatusOK, map[string]any{"status": "ok"})
-}
-
-func (h *RankedHandler) handleClimbUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		rankedWriteCORS(w)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !h.requireKey(w, r) {
-		return
-	}
-	discardRankedBody(r, maxRankedClimbBytes)
-	writeRankedJSON(w, http.StatusCreated, map[string]any{"status": "ok"})
-}
-
-// discardRankedBody 流式丢弃请求体: 不把大段 climb/run 数据读进内存, 避免分配与 GC 抖动
-func discardRankedBody(r *http.Request, limit int64) {
-	defer r.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, limit))
-}
-
-func (h *RankedHandler) handleMisc(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		rankedWriteCORS(w)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !h.requireKey(w, r) {
-		return
-	}
-	// RANKED 主菜单的榜单/赛季/名人堂等页面查询: 无数据时返回空对象, 不阻塞启动
-	writeRankedJSON(w, http.StatusOK, map[string]any{})
+writeRankedRaw(w, http.StatusOK, snap)
 }
