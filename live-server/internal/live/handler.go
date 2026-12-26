@@ -28,6 +28,7 @@ type Handler struct {
 	cfg          ServerConfig
 	limiter      *RateLimiter
 	curveLimiter *RateLimiter
+	traffic      *TrafficGuard
 	logger       *slog.Logger
 }
 
@@ -56,7 +57,7 @@ func NewHandler(hub *Hub, cfg ServerConfig) *Handler {
 		hub:     hub,
 		cfg:     cfg,
 		limiter: NewRateLimiter(cfg.PushRatePerMin, time.Minute, 4096),
-		// 曲线查询由观战页每 5 秒轮询一次 (展开几张卡 = 几路), 按 IP 给 120 次/分钟
+		// 曲线查询只在展开卡片或切回前台时拉取历史, 后续由 SSE 增量更新, 按 IP 给 120 次/分钟
 		curveLimiter: NewRateLimiter(120, time.Minute, 4096),
 		logger:       logger,
 	}
@@ -74,7 +75,15 @@ func (h *Handler) writeCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", h.cfg.AllowedCORSOrigin)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Access-Control-Expose-Headers", "X-PCSR-Traffic-Level, Retry-After, X-PCSR-Traffic-Notice")
+	if h.traffic != nil {
+		w.Header().Set("X-PCSR-Traffic-Level", fmt.Sprint(h.traffic.Level()))
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+}
+
+func (h *Handler) SetTrafficGuard(g *TrafficGuard) {
+	h.traffic = g
 }
 
 func (h *Handler) writeJSON(w http.ResponseWriter, status int, body any) {
@@ -167,7 +176,7 @@ func (h *Handler) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleCurve: GET /api/live/curve?id=m_xxxxxxxxxxxx
-// 返回某场公开对局双方的攀爬曲线; 网页展开卡片时轮询, 避免把整条曲线塞进每次 SSE upsert。
+// 返回某场公开对局双方的攀爬曲线; 供网页展开卡片或恢复前台时补齐历史, 避免把整条曲线塞进每次 SSE upsert。
 func (h *Handler) handleCurve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		h.writeCORS(w)
@@ -204,12 +213,16 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	matches, clients, uptime := h.hub.Stats()
-	h.writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"ok":        true,
 		"matches":   matches,
 		"clients":   clients,
 		"uptimeSec": uptime,
-	})
+	}
+	if h.traffic != nil {
+		body["traffic"] = h.traffic.Snapshot()
+	}
+	h.writeJSON(w, http.StatusOK, body)
 }
 
 func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request) {
