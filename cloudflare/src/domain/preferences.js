@@ -91,8 +91,10 @@ export function normalizeCountry(raw) {
 }
 
 // ===== 推导结果短缓存 =====
-const DERIVE_TTL_MS = 30 * 1000;
+const DERIVE_TTL_MS = 120 * 1000;
 const MAX_DERIVE_KEYS = 2000;
+// 偏好只反映近期常玩风格: 限定近 180 天窗口, 配合 (steam_id, settled_at) 索引避免全历史扫描
+const PREF_WINDOW_MS = 180 * 24 * 60 * 60 * 1000;
 const _deriveCache = new Map();
 
 function cacheGet(key, now) {
@@ -135,11 +137,11 @@ export async function derivePreferences(db, steamId) {
       .prepare(
         `SELECT ascent, format, COUNT(*) AS games
          FROM settled_matches
-        WHERE is_void = 0
+        WHERE is_void = 0 AND settled_at >= ?
           AND (winner_steam_id = ? OR loser_steam_id = ?)
         GROUP BY ascent, format`,
       )
-      .bind(steamId, steamId)
+      .bind(Date.now() - PREF_WINDOW_MS, steamId, steamId)
       .all();
     rows = (res && res.results) || [];
   } catch (e) {
@@ -193,6 +195,7 @@ export async function derivePreferencesBatch(db, steamIds) {
   const cached = cacheGet(cacheKey, now);
   if (cached) return cached;
 
+  const sinceMs = now - PREF_WINDOW_MS;
   for (let start = 0; start < ids.length; start += BATCH_CHUNK_SIZE) {
     const chunk = ids.slice(start, start + BATCH_CHUNK_SIZE);
     const placeholders = chunk
@@ -206,14 +209,14 @@ export async function derivePreferencesBatch(db, steamIds) {
         .prepare(
           `SELECT sid, ascent, format, COUNT(*) AS games FROM (
            SELECT winner_steam_id AS sid, ascent, format FROM settled_matches
-            WHERE is_void = 0 AND winner_steam_id IN (${placeholders})
+            WHERE is_void = 0 AND settled_at >= ? AND winner_steam_id IN (${placeholders})
            UNION ALL
            SELECT loser_steam_id AS sid, ascent, format FROM settled_matches
-            WHERE is_void = 0 AND loser_steam_id IN (${placeholders})
+            WHERE is_void = 0 AND settled_at >= ? AND loser_steam_id IN (${placeholders})
          ) GROUP BY sid, ascent, format`,
         )
-        .bind(...chunk, ...chunk)
-        .all();
+          .bind(sinceMs, ...chunk, sinceMs, ...chunk)
+          .all();
       rows = (res && res.results) || [];
     } catch (e) {
       // 整片失败不影响其它片: 这一片玩家退回原列值
