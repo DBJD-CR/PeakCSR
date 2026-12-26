@@ -14,7 +14,8 @@ const POLICIES = {
   report: 20,
   profile: 15,
   pbs: 30,
-  admin: 5,
+  // 管理接口本身有 ADMIN_TOKEN 鉴权, 放宽到 30 次/分钟
+  admin: 30,
   read: 240,
   presence: 60,
 };
@@ -34,6 +35,7 @@ const SUBJECT_ENDPOINTS = {
   "/api/history": "readonly",
   "/api/pbs": "readonly",
   "/api/reportdetail": "readonly",
+  "/api/inbox": "readonly",
 };
 
 // bucket -> wrangler.toml 里 [[ratelimits]] 的 name
