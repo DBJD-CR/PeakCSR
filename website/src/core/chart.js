@@ -1,7 +1,6 @@
 // 公共 Canvas 折线面积图：统一 DPR、主题监听、悬停/触控、键盘导航、辅助虚线与防溢出 Tooltip
 export function mountLineChart(canvas, options) {
   const {
-    rawPoints,
     buildSeries,
     computeDomain,
     computeX,
@@ -16,10 +15,11 @@ export function mountLineChart(canvas, options) {
     padLeftNarrow = 42,
     padLeftWide = 50,
     ticks = 4,
-    initialAriaLabel = "数据趋势图",
     formatTooltip,
     formatAriaLabel
   } = options;
+  let rawPoints = options.rawPoints;
+  let initialAriaLabel = options.initialAriaLabel || "数据趋势图";
 
   if (!canvas || !Array.isArray(rawPoints) || !rawPoints.length) return () => {};
 
@@ -243,7 +243,7 @@ export function mountLineChart(canvas, options) {
   observer.observe(wrap);
   draw();
 
-  return () => {
+  const cleanup = () => {
     observer.disconnect();
     window.removeEventListener("pcsr-theme-change", onThemeChange);
     canvas.removeEventListener("pointermove", onPointer);
@@ -253,4 +253,15 @@ export function mountLineChart(canvas, options) {
     canvas.removeEventListener("keydown", onKeyDown);
     tooltip.remove();
   };
+
+  // 原地刷新曲线数据, 复用 canvas 与监听器, 不重建图表容器
+  cleanup.update = (nextPoints, nextAriaLabel) => {
+    if (!Array.isArray(nextPoints) || !nextPoints.length) return;
+    rawPoints = nextPoints;
+    if (nextAriaLabel) initialAriaLabel = nextAriaLabel;
+    if (activeIndex >= 0) showPoint(activeIndex);
+    else draw();
+  };
+
+  return cleanup;
 }
