@@ -151,9 +151,9 @@ namespace PeakCSR
             list.Add(new ClimbCurvePoint { T = peakMs, P = 1000 });
         }
 
-        // 剔除孤立回退毛刺: 骤降后短时间内恢复原高位视为脏采样
-        // 起点不是持续下降段才算骤降, 缓慢下坡/天底切换等真实回落原样保留
-        private const long SpikeRecoverMaxMs = 30000L;
+        // 剔除孤立回退毛刺: 骤降后极短时间内恢复原高位视为脏采样
+        // 窗口只覆盖单次瞬时脏采样; 摔落后的真实回落 (哪怕几秒后爬回) 必须原样保留
+        private const long SpikeRecoverMaxMs = 5000L;
 
         private static List<ClimbCurvePoint> DropIsolatedDips(List<ClimbCurvePoint> src)
         {
