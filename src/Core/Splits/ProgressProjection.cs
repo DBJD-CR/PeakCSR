@@ -49,6 +49,120 @@ namespace PeakCSR
         public int DroppedAnchors;
     }
 
+    // 起终点直线代价轴: 全山主山段与单群系共用 (天底阶段仍由独立 Y 区间接管)
+    // 纯函数、无中间段号切换; S 与 T 固定后, 进度 = 1 - 玩家到 T 的加权剩余代价 / S->T 总代价。
+    // 对 X/Y/Z 全局 Lipschitz 连续, 绕路偏离峰顶连线会有轻微代价, 跨群系/点灯不触发跳变。
+    public struct LineProgressAxis
+    {
+        public bool Valid;
+        public float Sx;
+        public float Sy;
+        public float Sz;
+        public float Tx;
+        public float Ty;
+        public float Tz;
+        public float Total;
+        public float ClimbWeight;
+        public float DownWeight;
+
+        public static bool TryCreate(
+            float sx, float sy, float sz, float tx, float ty, float tz,
+            float climbWeight, float downWeight, out LineProgressAxis axis)
+        {
+            axis = new LineProgressAxis();
+            if (float.IsNaN(sx) || float.IsNaN(sy) || float.IsNaN(sz)
+                || float.IsNaN(tx) || float.IsNaN(ty) || float.IsNaN(tz)) return false;
+            if (float.IsInfinity(sx) || float.IsInfinity(sy) || float.IsInfinity(sz)
+                || float.IsInfinity(tx) || float.IsInfinity(ty) || float.IsInfinity(tz)) return false;
+            if (climbWeight <= 0f || downWeight <= 0f || float.IsNaN(climbWeight) || float.IsNaN(downWeight)) return false;
+
+            float dz = tz - sz;
+            float dy = ty - sy;
+            // 终点必须显著高于且在 Z 向位于起点前方 (兼容全山与单段路线跨度), 否则说明点表尚未就绪或取错终点
+            if (dz < 10f || dy < 20f) return false;
+
+            axis.Valid = true;
+            axis.Sx = sx;
+            axis.Sy = sy;
+            axis.Sz = sz;
+            axis.Tx = tx;
+            axis.Ty = ty;
+            axis.Tz = tz;
+            axis.ClimbWeight = climbWeight;
+            axis.DownWeight = downWeight;
+            axis.Total = axis.RemainingCost(sx, sy, sz);
+            return axis.Total > 1f;
+        }
+
+        private float RemainingCost(float px, float py, float pz)
+        {
+            float dy = Ty - py;
+            float weightedY = dy >= 0f ? dy * ClimbWeight : -dy * DownWeight;
+            return Math.Abs(Tx - px) + Math.Abs(Tz - pz) + weightedY;
+        }
+
+        // 累计已付代价 (与 SegmentProgressPlan.Bound 同一量纲)
+        public float CostAt(float px, float py, float pz)
+        {
+            if (!Valid) return 0f;
+            float cost = Total - RemainingCost(px, py, pz);
+            if (float.IsNaN(cost) || float.IsInfinity(cost)) return 0f;
+            if (cost < 0f) cost = 0f;
+            if (cost > Total) cost = Total;
+            return cost;
+        }
+
+        public float Compute(float px, float py, float pz)
+        {
+            if (!Valid || Total <= 0f) return 0f;
+            if (float.IsNaN(px) || float.IsNaN(py) || float.IsNaN(pz)) return 0f;
+            return CostAt(px, py, pz) / Total;
+        }
+    }
+
+    public static class LineProgressRoute
+    {
+        // 按路线语义解析直线轴起终点:
+        //   起点 S: 链首入口篝火 (route=0 为海岸入口篝火; 单群系为本段入口篝火)
+        //   终点 T: route<=0 或 route>=4 (全山/火山/雾沼) 取 IsSummit 的 PEAK 峰顶进度点;
+        //           route 1..3 (海岸/雨林森蕈/雪山方山) 取链尾点亮即完赛的出口篝火 (非 summit)
+        // 若终点类型与路线语义不符 (例如出口篝火尚未加载), 返回 false 由调用方回退原锚点链。
+        public static bool TryBuildAxis(ProgressAnchor[] anchors, int route, out LineProgressAxis axis)
+        {
+            axis = new LineProgressAxis();
+            if (route < 0 || anchors == null || anchors.Length < 2) return false;
+
+            bool needSummitEnd = route <= 0 || route >= 4;
+            ProgressAnchor s = anchors[0];
+            ProgressAnchor t;
+            if (needSummitEnd)
+            {
+                t = new ProgressAnchor();
+                bool foundSummit = false;
+                for (int i = anchors.Length - 1; i >= 0; i--)
+                {
+                    if (anchors[i].IsSummit)
+                    {
+                        t = anchors[i];
+                        foundSummit = true;
+                        break;
+                    }
+                }
+                if (!foundSummit) return false;
+            }
+            else
+            {
+                // 单段篝火收尾路线: 末锚点必须是出口篝火, 不能是峰顶点
+                t = anchors[anchors.Length - 1];
+                if (t.IsSummit) return false;
+            }
+
+            return LineProgressAxis.TryCreate(
+                s.X, s.Y, s.Z, t.X, t.Y, t.Z,
+                ProgressProjection.ClimbWeight, ProgressProjection.DownWeight, out axis);
+        }
+    }
+
     // 进度几何计算，度量用可加的线性代价
     public static class ProgressProjection
     {
