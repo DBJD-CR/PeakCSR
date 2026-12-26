@@ -1,15 +1,13 @@
 // 完整 ELO 实时预估（与 shared/rating-rules.json、Cloudflare Worker 及客户端 EloEngine 同口径）
 
 const RULES = {
-  scaleDenominator: 550,
+  scaleDenominator: 650,
   clampMin: 100,
   clampMax: 5000,
   ascentMultipliers: [1.0, 1.06, 1.12, 1.18, 1.2, 1.35, 1.5, 1.6, 1.75],
   tenderfootMultiplier: 0.75,
-  pureBodyMultiplier: 1.25,
-  biomeSprintFactor: 0.22,
-  biomeSprintSummitRouteFactor: 1.8,
-  summitRouteMin: 4,
+  pureBodyMultiplier: 1.2,
+  biomeSprintRouteFactors: { 1: 0.16, 2: 0.2, 3: 0.26, 4: 0.4 },
   biomeSprintAscentRemap: { 4: 3, 8: 7 },
   placementMatches: 10,
   kPlacement: 50,
@@ -67,14 +65,17 @@ function resolveAscentForFormat(format, ascent) {
   return a;
 }
 
+// 单群系冲刺路线倍率: 1 海岸 0.16 / 2 雨林·森蕈 0.20 / 3 雪山·方山 0.26 / 4 火山·雾沼 0.40
+export function getBiomeSprintRouteFactor(route) {
+  const factor = Number(RULES.biomeSprintRouteFactors[Number(route) || 0]);
+  return factor > 0 ? factor : 0.2;
+}
+
 export function getModeMultiplier(format, ascent, route = 0, playstyle = 0) {
   const ascentMult = getAscentMultiplier(resolveAscentForFormat(format, ascent));
   let mult = ascentMult;
   if (Number(format) === 2) {
-    let factor = RULES.biomeSprintFactor;
-    if ((Number(route) || 0) >= RULES.summitRouteMin) {
-      factor *= RULES.biomeSprintSummitRouteFactor;
-    }
+    const factor = getBiomeSprintRouteFactor(route);
     mult = factor * ascentMult;
   }
   if (Number(playstyle) === 1) mult *= RULES.pureBodyMultiplier;
