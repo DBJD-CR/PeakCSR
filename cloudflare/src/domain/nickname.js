@@ -7,8 +7,8 @@ const NICK_MIN_LEN = 2;
 // 原始名输入上限: 即使嵌套多层 TMP 标签也远用不到 256 字符, 先截断可杜绝超长嵌套标签导致的 CPU DoS
 const MAX_RAW_NAME_LEN = 256;
 const MAX_TAG_STRIP_PASSES = 6;
-// 昵称修改冷却: 24 小时, 防止频繁改名骚扰他人
-export const NICK_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+// 昵称修改冷却: 31 天 (一个月), 防止频繁改名骚扰他人
+export const NICK_COOLDOWN_MS = 31 * 24 * 60 * 60 * 1000;
 
 // TMP 富文本标签 (用作黑名单剥离)
 const TMP_TAG_RE =
