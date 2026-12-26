@@ -23,6 +23,14 @@ namespace PeakCSR
         {
             if (race == null) return;
             MatchSession s = _session;
+            if (!string.IsNullOrEmpty(s.InviteCode)
+                && !string.IsNullOrEmpty(race.InviteCode)
+                && !string.Equals(s.InviteCode, race.InviteCode, System.StringComparison.OrdinalIgnoreCase))
+            {
+                PcsrLog.LogWarning("[PeakCSR] SessionRaceSync 拒绝跨房快照: 会话房=" + s.InviteCode
+                    + ", 快照房=" + race.InviteCode);
+                return;
+            }
 
             ApplyRaceIdentity(s, race);
 
@@ -221,6 +229,18 @@ namespace PeakCSR
                 return;
             }
 
+            // 提前缓存服务端权威开赛时间 StartAt: 倒计时归零后服务端会把它清空
+            if (s.MatchStartAtUnixMs <= 0L && race.StartAt.HasValue
+                && (race.Status == "countdown" || race.Status == "loading"))
+            {
+                long candidate = race.StartAt.Value;
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (candidate > nowMs - 2L * 60L * 60L * 1000L && candidate < nowMs + 60L * 1000L)
+                {
+                    s.MatchStartAtUnixMs = candidate;
+                }
+            }
+
             if (race.Status == "loading" && s.State != CsMatchState.Finished)
             {
                 // 每次进入加载阶段都重新计时
@@ -241,11 +261,13 @@ namespace PeakCSR
                     // 倒计时已归零: 直接进入 Running
                     s.State = CsMatchState.Running;
                     if (s.MatchStartTime < 0f) s.MatchStartTime = Time.realtimeSinceStartup;
+                    EnsureMatchStartUnixMs(s);
                     s.StatusMessage = CsrLoc.T("status.running", s.OpponentName, s.OpponentElo);
                     if (!s.StartAnnounced)
                     {
                         s.StartAnnounced = true;
                         gw.PushSystemChat(CsrLoc.T("chat.match.start"));
+                        AnnounceAntiBoost(gw, s);
                     }
                 }
             }
@@ -253,6 +275,7 @@ namespace PeakCSR
             {
                 s.State = CsMatchState.Running;
                 if (s.MatchStartTime < 0f) s.MatchStartTime = Time.realtimeSinceStartup;
+                EnsureMatchStartUnixMs(s);
 
                 // 开赛期场景校验: 服务端已把房间推进到 running, 本机却从未加载过本局地图
                 // 这种局没有任何可比性, 打上地图不一致标记, 结算侧会直接作废
@@ -267,6 +290,7 @@ namespace PeakCSR
                 {
                     s.StartAnnounced = true;
                     gw.PushSystemChat(CsrLoc.T("chat.match.start"));
+                    AnnounceAntiBoost(gw, s);
                 }
 
                 if (!s.AnyVoteActive)
@@ -291,6 +315,39 @@ namespace PeakCSR
                     }
                 }
             }
+        }
+
+        // 确保本局锁定一个可靠的开赛 Unix 毫秒时间戳
+        private static void EnsureMatchStartUnixMs(MatchSession s)
+        {
+            if (s.MatchStartAtUnixMs > 0L) return;
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long elapsed = s.WallClockElapsedMs();
+            s.MatchStartAtUnixMs = nowMs - (elapsed > 0L ? elapsed : 0L);
+        }
+
+        // 开赛时提示本局防刷分权重 (重复匹配同对手 / 分差过大 / 超过频次上限)
+        private static void AnnounceAntiBoost(IRankedPeakGateway gw, MatchSession s)
+        {
+            if (!s.IsRatedMatch) return;
+            MatchCoordinator mc = MatchCoordinator.Instance;
+            PlayerProfileBridge profile = mc != null ? mc.Profile : null;
+            if (profile == null || string.IsNullOrEmpty(s.OpponentSteamId)) return;
+
+            EnsureMatchStartUnixMs(s);
+            string key;
+            double weight = AntiBoostPolicy.Preview(
+                s.IsRatedMatch, s.OpponentSteamId, s.OpponentElo, profile.CurrentElo, profile, out key,
+                s.MatchStartAtUnixMs);
+            if (weight >= 0.999 || string.IsNullOrEmpty(key)) return;
+
+            string chatKey = key == "antiboost.limit" ? "chat.antiboost.limit"
+                : key == "antiboost.gap" ? "chat.antiboost.gap"
+                : key == "antiboost.fast_ring" ? "chat.antiboost.fast_ring"
+                : "chat.antiboost.half";
+            PcsrLog.LogInfo("[PeakCSR] 开赛防刷分提示: 权重=" + weight + " 原因=" + key
+                + " T_start=" + s.MatchStartAtUnixMs);
+            try { gw.PushSystemChat(CsrLoc.T(chatKey)); } catch { }
         }
 
         // 等待对手时房间已经没了: 退房并回到搜索队列, 保留本会话的换图期望
