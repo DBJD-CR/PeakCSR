@@ -51,6 +51,10 @@ namespace PeakCSR
         //   2) 无本地会话 (从 RANKED 原生大厅直接进房, 或纯观战) -> 按房级状态兜底
         public static bool IsRevealed()
         {
+            // 正在观战别人时一律放行地图/种子信息
+            // 且避免上一局未清理的本地会话状态把观战信息遮成占位符
+            if (PcsrLiveRaceGate.IsWatchingOthers()) return true;
+
             MatchCoordinator mc = MatchCoordinator.Instance;
             MatchSession s = mc != null ? mc.CurrentSession : null;
             if (s != null) return IsSessionRevealed(s);
