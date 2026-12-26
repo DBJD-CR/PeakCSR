@@ -27,6 +27,8 @@ namespace PeakCSR
         public int AbsoluteIndex;
         // 来源优先级, 用于同槽位覆盖判定
         public SplitSource Source;
+        // 是否来自真实篝火点亮事件 (false = 进度点兜底/天底入口过渡, 曲线不应画成篝火图标)
+        public bool FromCampfire;
     }
 
     // PCSR 自建分段采集器
@@ -118,6 +120,12 @@ namespace PeakCSR
                 if (_preFinalBoundaryIndex < 0) return false;
                 clamped = _preFinalBoundaryIndex;
             }
+            // 天底是独立空间, 主山进度点最多只能完成 preFinal 段, 不能把城塞/熔炉写成天底
+            if (_finalBoundaryIndex >= 0 && string.Equals(_finalSegmentKey, "NADIR", StringComparison.Ordinal)
+                && _preFinalBoundaryIndex >= 0 && completedIndex > _preFinalBoundaryIndex)
+            {
+                clamped = _preFinalBoundaryIndex;
+            }
             if (_routeStartIndex >= 0 && clamped < _routeStartIndex) return false;
             if (_routeEndIndex >= 0 && clamped > _routeEndIndex) return false;
             return clamped >= 0;
@@ -133,7 +141,30 @@ namespace PeakCSR
             if (string.IsNullOrEmpty(segmentKey)) return;
             if (elapsedMs <= 0) return;
             if (boundaryIndex < 0) boundaryIndex = 0;
-            Write(steamId, boundaryIndex, segmentKey, elapsedMs, false, SplitSource.Campfire);
+            Write(steamId, boundaryIndex, segmentKey, elapsedMs, false, SplitSource.Campfire, true);
+        }
+
+        // 天底入口过渡记录: 主山末段在交付信物进入天底时完成, 不视为普通出口篝火事件
+        public void ObserveNadirTransition(string steamId, string segmentKey, int boundaryIndex, long elapsedMs)
+        {
+            if (string.IsNullOrEmpty(steamId) || string.IsNullOrEmpty(segmentKey) || elapsedMs <= 0) return;
+            if (boundaryIndex < 0) boundaryIndex = 0;
+            // 强制覆盖同槽位早期记录的篝火时刻: 主山末段的权威终点是「交付信物进入天底」而非出口篝火点亮
+            SortedDictionary<int, SplitEntry> map;
+            if (!_splits.TryGetValue(steamId, out map))
+            {
+                map = new SortedDictionary<int, SplitEntry>();
+                _splits[steamId] = map;
+            }
+            map[boundaryIndex] = new SplitEntry
+            {
+                Key = segmentKey,
+                ElapsedMs = elapsedMs,
+                Estimated = false,
+                AbsoluteIndex = boundaryIndex,
+                Source = SplitSource.Campfire,
+                FromCampfire = false
+            };
         }
 
         // 真正完赛时刻写入终段, 这是终段唯一的权威来源
@@ -146,7 +177,7 @@ namespace PeakCSR
             if (boundaryIndex < 0) return;
             if (string.IsNullOrEmpty(segmentKey)) segmentKey = _finalSegmentKey;
             if (string.IsNullOrEmpty(segmentKey)) return;
-            Write(steamId, boundaryIndex, segmentKey, elapsedMs, false, SplitSource.Completion);
+            Write(steamId, boundaryIndex, segmentKey, elapsedMs, false, SplitSource.Completion, false);
         }
 
         // 本地进度点首次到达 (分段的一个补充来源: 有些段没有篝火, 只有进度点)
@@ -159,7 +190,7 @@ namespace PeakCSR
             if (string.IsNullOrEmpty(steamId)) return;
             if (absoluteIndex < 0) return;
             if (elapsedMs <= 0) return;
-            Write(steamId, absoluteIndex, segmentKey, elapsedMs, false, SplitSource.ProgressPoint);
+            Write(steamId, absoluteIndex, segmentKey, elapsedMs, false, SplitSource.ProgressPoint, false);
         }
 
         // 本地跳帧回填: 中间漏掉的段用同一帧时间标记, UI 上带 ~
@@ -168,7 +199,7 @@ namespace PeakCSR
             if (string.IsNullOrEmpty(steamId)) return;
             if (absoluteIndex < 0) return;
             if (elapsedMs <= 0) return;
-            Write(steamId, absoluteIndex, segmentKey, elapsedMs, true, SplitSource.ProgressPoint);
+            Write(steamId, absoluteIndex, segmentKey, elapsedMs, true, SplitSource.ProgressPoint, false);
         }
 
         // ===== 对手投影采集 (进度点索引 + 帧时间) =====
@@ -199,11 +230,15 @@ namespace PeakCSR
             if (pointIndex <= lastIdx) return;
             _lastIndex[steamId] = pointIndex;
 
-            // maxProgressPointReached = N 表示"已进入第 N 段", 因此完成的是第 N-1 段
-            // 终段 (含并入的顶峰) 一律不在这里写: 进度点判据是纯几何高度,
-            // 玩家越过顶峰点位后还要等直升机倒计时才完赛, 两者差约半分钟
+            // maxProgressPointReached = N 表示"已到达第 N 个进度点", 完成的是第 N-1 段。
+            // 天底段槽位由独立的天底完成信号写, 这里只允许写到 preFinal 边界。
             int lastCompleted;
             if (!TryClampProgressBoundary(pointIndex - 1, out lastCompleted)) return;
+            if (_finalBoundaryIndex >= 0 && string.Equals(_finalSegmentKey, "NADIR", StringComparison.Ordinal)
+                && _preFinalBoundaryIndex >= 0 && lastCompleted > _preFinalBoundaryIndex)
+            {
+                lastCompleted = _preFinalBoundaryIndex;
+            }
 
             // lastIdx 是上一次的 pointIndex, 也就是本次第一个待补的槽位
             int from = lastIdx;
@@ -214,7 +249,7 @@ namespace PeakCSR
                 string key = keyAt(idx);
                 if (string.IsNullOrEmpty(key)) continue;
                 bool estimated = (idx != lastCompleted);
-                Write(steamId, idx, key, liveTimeMs, estimated, SplitSource.ProgressPoint);
+                Write(steamId, idx, key, liveTimeMs, estimated, SplitSource.ProgressPoint, false);
             }
         }
 
@@ -235,7 +270,7 @@ namespace PeakCSR
             _lastIndex[steamId] = absoluteIndex;
         }
 
-        private void Write(string steamId, int index, string key, long elapsedMs, bool estimated, SplitSource source)
+        private void Write(string steamId, int index, string key, long elapsedMs, bool estimated, SplitSource source, bool fromCampfire)
         {
             SortedDictionary<int, SplitEntry> map;
             if (!_splits.TryGetValue(steamId, out map))
@@ -253,14 +288,15 @@ namespace PeakCSR
                 if (existing.Source == source)
                 {
                     // 同源: 精确记录不被估算值覆盖, 估算值可被精确值修正
-                    if (!existing.Estimated) return;
+                    if (!existing.Estimated && !existing.FromCampfire) return;
                     if (estimated) return;
+                    if (!fromCampfire && existing.FromCampfire) return;
                 }
-                // existing.Source < source: 篝火改写进度点占位, 直接覆盖
 
                 existing.ElapsedMs = elapsedMs;
                 existing.Estimated = estimated;
                 existing.Source = source;
+                existing.FromCampfire = fromCampfire;
                 if (!string.IsNullOrEmpty(key)) existing.Key = key;
                 existing.AbsoluteIndex = index;
                 map[index] = existing;
@@ -272,6 +308,7 @@ namespace PeakCSR
             entry.ElapsedMs = elapsedMs;
             entry.Estimated = estimated;
             entry.Source = source;
+            entry.FromCampfire = fromCampfire;
             entry.AbsoluteIndex = index;
             map[index] = entry;
         }
