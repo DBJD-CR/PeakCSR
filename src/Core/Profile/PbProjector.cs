@@ -173,7 +173,9 @@ namespace PeakCSR
                 if (biome < 0) continue;
                 if (!BptCalculator.IsCollectibleSegmentBiome(biome)) continue;
 
-                long segMs = i == 0 ? row.MyMs : row.MySegMs;
+                long segMs = (string.Equals(row.Key, "NADIR", System.StringComparison.Ordinal) && data.NadirEntryMs > 0L)
+                    ? (row.MyMs - data.NadirEntryMs)
+                    : (i == 0 ? row.MyMs : row.MySegMs);
                 if (segMs <= 0) continue;
                 if (!PersonalBestLedger.IsRunTimePlausible(PbKey.BiomeSegmentFor(biome, playstyle), segMs)) continue;
 
