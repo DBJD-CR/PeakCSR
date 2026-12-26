@@ -1,4 +1,4 @@
-import { esc, icon } from "../../core/dom.js";
+import { createElementFromHtml, esc, icon, reconcileKeyedList, setSlotHtml } from "../../core/dom.js";
 import { clockHM, fullTime, integer, timeAgo } from "../../core/format.js";
 import { formatInfo } from "../../core/game.js";
 import { gradePill } from "../../core/grade.js";
@@ -14,6 +14,7 @@ function playstyleBadge(playstyle) {
 // 在线状态卡: 实时人数 + 观战 + 赛制/玩法分布 + 天阶明细
 export function presenceCard(summary, { showRefresh = false } = {}) {
   const online = integer(summary.online);
+  const lobby = integer(summary.lobby);
   const spectating = integer(summary.spectating);
   const waiting = integer(summary.waiting);
   const active = integer(summary.active);
@@ -23,39 +24,6 @@ export function presenceCard(summary, { showRefresh = false } = {}) {
   const status = stale
     ? `<span class="presence-state is-idle"><span class="presence-dot" aria-hidden="true"></span>暂无在线数据</span>`
     : `<span class="presence-state is-live"><span class="presence-dot" aria-hidden="true"></span>实时在线</span>`;
-
-  const formats = Array.isArray(summary.byFormat) ? summary.byFormat : [];
-  const ascents = Array.isArray(summary.ascents) ? summary.ascents : [];
-  const playTotal = Math.max(0, waiting + active);
-
-  const formatRows = FORMAT_KEYS.map((key) => {
-    const fmt = formatInfo(key);
-    const hit = formats.find((row) => Number(row.format) === key);
-    const players = hit ? integer(hit.players) : 0;
-    const fmtWaiting = hit ? integer(hit.waiting) : 0;
-    const fmtActive = hit ? integer(hit.active) : 0;
-    const pct = playTotal > 0 ? Math.round((players / playTotal) * 100) : 0;
-    return `<li class="presence-format${players ? "" : " is-empty"}">
-      <span class="presence-format-name">${esc(fmt.name)}</span>
-      <span class="presence-format-count">共 <strong>${players}</strong> 人 <small>匹配中 ${fmtWaiting} · 激战中 ${fmtActive}</small></span>
-      <span class="presence-format-bar" aria-hidden="true"><i style="width:${pct}%"></i></span>
-    </li>`;
-  }).join("");
-
-  const ascentRows = ascents.length
-    ? ascents
-      .slice()
-      .sort((a, b) => Number(a.format) - Number(b.format) || Number(a.playstyle) - Number(b.playstyle) || Number(a.ascent) - Number(b.ascent))
-      .map((cell) => {
-        const fmt = formatInfo(cell.format);
-        return `<li class="presence-ascent">
-          <span class="presence-ascent-format">${esc(fmt.name)}${playstyleBadge(cell.playstyle)}</span>
-          <span class="presence-ascent-name">${gradePill(cell.ascent, { compact: true })}</span>
-          <span class="presence-ascent-count">${integer(cell.players)} 人<small> 匹配中 ${integer(cell.waiting)} · 激战中 ${integer(cell.active)}</small></span>
-        </li>`;
-      })
-      .join("")
-    : `<li class="presence-ascent is-empty">当前没有玩家在匹配</li>`;
 
   const refreshBtn = showRefresh
     ? `<button class="button button-secondary button-compact" id="presence-refresh-btn" type="button">${icon("retry")} 刷新</button>`
@@ -69,7 +37,7 @@ export function presenceCard(summary, { showRefresh = false } = {}) {
         <p>数据由正在运行的 PCSR 客户端实时上报，每 30 秒自动刷新。</p>
       </div>
       <div class="presence-refresh">
-        <div class="presence-refresh-meta">${status}<small>${refreshed ? `更新于 ${esc(timeAgo(refreshed))}` : "等待首次上报"}</small></div>
+        <div class="presence-refresh-meta"><span class="presence-state-slot">${status}</span><small>${refreshed ? `更新于 ${esc(timeAgo(refreshed))}` : "等待首次上报"}</small></div>
         ${refreshBtn}
       </div>
     </div></div>
@@ -77,32 +45,159 @@ export function presenceCard(summary, { showRefresh = false } = {}) {
     <div class="presence-total">
       <strong class="presence-number">${online}</strong>
       <span class="presence-unit">人正在 PCSR 中</span>
-      <span class="presence-split"><b>${waiting}</b> 匹配中 · <b>${active}</b> 激战中 · <b>${spectating}</b> 观战中</span>
+      <span class="presence-split">${renderPresenceSplitInner(summary)}</span>
     </div>
     <div class="presence-strip">
-      <span class="presence-pill"><span class="dot dot-wait" aria-hidden="true"></span>匹配中 ${waiting}</span>
-      <span class="presence-pill"><span class="dot dot-active" aria-hidden="true"></span>激战中 ${active}</span>
-      <span class="presence-pill"><span class="dot dot-spectate" aria-hidden="true"></span>观战中 ${spectating}</span>
-      <span class="presence-pill presence-pill-note">${icon("eye")} 观战者只统计总数，不细分赛制与天阶</span>
+      <span class="presence-pill"><span class="dot dot-lobby" aria-hidden="true"></span>在大厅 <span data-pp="lobby">${lobby}</span></span>
+      <span class="presence-pill"><span class="dot dot-wait" aria-hidden="true"></span>匹配中 <span data-pp="waiting">${waiting}</span></span>
+      <span class="presence-pill"><span class="dot dot-active" aria-hidden="true"></span>激战中 <span data-pp="active">${active}</span></span>
+      <span class="presence-pill"><span class="dot dot-spectate" aria-hidden="true"></span>观战中 <span data-pp="spectating">${spectating}</span></span>
+      <span class="presence-pill presence-pill-note">${icon("eye")} 大厅与观战只统计总数，不细分赛制与天阶</span>
     </div>
-    <ul class="presence-formats">${formatRows}</ul>
+    <ul class="presence-formats">${renderFormatRowsHtml(summary)}</ul>
     <div class="presence-ascent-head"><span>天阶与玩法分布</span><small>按赛制、玩法与天阶</small></div>
-    <ul class="presence-ascents">${ascentRows}</ul>
+    <ul class="presence-ascents">${renderAscentsListHtml(summary)}</ul>
   </section>`;
 }
 
-export function presenceTrend(trend) {
-  const points = Array.isArray(trend.points) ? trend.points : [];
+function sortedAscents(summary) {
+  const ascents = Array.isArray(summary?.ascents) ? summary.ascents : [];
+  return ascents
+    .slice()
+    .sort((a, b) => Number(a.format) - Number(b.format) || Number(a.playstyle) - Number(b.playstyle) || Number(a.ascent) - Number(b.ascent));
+}
+
+function renderPresenceSplitInner(summary) {
+  return `<b>${integer(summary.lobby)}</b> 在大厅 · <b>${integer(summary.waiting)}</b> 匹配中 · <b>${integer(summary.active)}</b> 激战中 · <b>${integer(summary.spectating)}</b> 观战中`;
+}
+
+function formatRowMetrics(summary, key) {
+  const formats = Array.isArray(summary?.byFormat) ? summary.byFormat : [];
+  const hit = formats.find((row) => Number(row.format) === key);
+  const players = hit ? integer(hit.players) : 0;
+  const fmtWaiting = hit ? integer(hit.waiting) : 0;
+  const fmtActive = hit ? integer(hit.active) : 0;
+  const waiting = integer(summary?.waiting);
+  const active = integer(summary?.active);
+  const playTotal = Math.max(0, waiting + active);
+  const pct = playTotal > 0 ? Math.round((players / playTotal) * 100) : 0;
+  return { players, fmtWaiting, fmtActive, pct };
+}
+
+function renderFormatRowsHtml(summary) {
+  return FORMAT_KEYS.map((key) => {
+    const fmt = formatInfo(key);
+    const { players, fmtWaiting, fmtActive, pct } = formatRowMetrics(summary, key);
+    return `<li class="presence-format${players ? "" : " is-empty"}" data-fmt="${key}">
+      <span class="presence-format-name">${esc(fmt.name)}</span>
+      <span class="presence-format-count">共 <strong>${players}</strong> 人 <small>匹配中 ${fmtWaiting} · 激战中 ${fmtActive}</small></span>
+      <span class="presence-format-bar" role="progressbar" aria-label="${esc(fmt.name)} 在线占比" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></span>
+    </li>`;
+  }).join("");
+}
+
+// 行列 key: 供 reconcileKeyedList 复用/移除旧节点, 必须与渲染出的 data-key 一致
+function ascentCellKey(cell) {
+  return cell === null ? "__empty__" : `${Number(cell.format)}|${Number(cell.playstyle)}|${Number(cell.ascent)}`;
+}
+
+function renderAscentRowHtml(cell) {
+  const key = ascentCellKey(cell);
+  if (cell === null) return `<li class="presence-ascent is-empty" data-key="${key}">当前没有玩家在匹配</li>`;
+  const fmt = formatInfo(cell.format);
+  return `<li class="presence-ascent" data-key="${esc(key)}">
+    <span class="presence-ascent-format">${esc(fmt.name)}${playstyleBadge(cell.playstyle)}</span>
+    <span class="presence-ascent-name">${gradePill(cell.ascent, { compact: true })}</span>
+    <span class="presence-ascent-count">${integer(cell.players)} 人<small> 匹配中 ${integer(cell.waiting)} · 激战中 ${integer(cell.active)}</small></span>
+  </li>`;
+}
+
+function renderAscentsListHtml(summary) {
+  const ascents = sortedAscents(summary);
+  const items = ascents.length ? ascents : [null];
+  return items.map(renderAscentRowHtml).join("");
+}
+
+// 首次挂载后就地更新在线状态卡: 不替换 section 外壳, 不重播 .enter, 滚动位置与按钮焦点保持不变
+export function patchPresenceCard(section, summary) {
+  if (!section || !summary) return;
+  const online = integer(summary.online);
+  const lobby = integer(summary.lobby);
+  const waiting = integer(summary.waiting);
+  const active = integer(summary.active);
+  const spectating = integer(summary.spectating);
+  const stale = summary.empty === true || online === 0;
+  const refreshed = Number(summary.refreshedAt) || 0;
+
+  setSlotHtml(section.querySelector(".presence-state-slot"), stale
+    ? `<span class="presence-state is-idle"><span class="presence-dot" aria-hidden="true"></span>暂无在线数据</span>`
+    : `<span class="presence-state is-live"><span class="presence-dot" aria-hidden="true"></span>实时在线</span>`);
+
+  const updatedSmall = section.querySelector(".presence-refresh-meta small");
+  if (updatedSmall) updatedSmall.textContent = refreshed ? `更新于 ${timeAgo(refreshed)}` : "等待首次上报";
+
+  const numEl = section.querySelector(".presence-number");
+  if (numEl) numEl.textContent = String(online);
+  setSlotHtml(section.querySelector(".presence-split"), renderPresenceSplitInner(summary));
+
+  for (const [k, val] of [["lobby", lobby], ["waiting", waiting], ["active", active], ["spectating", spectating]]) {
+    const el = section.querySelector(`[data-pp="${k}"]`);
+    if (el) el.textContent = String(val);
+  }
+
+  for (const key of FORMAT_KEYS) {
+    const row = section.querySelector(`.presence-format[data-fmt="${key}"]`);
+    if (!row) continue;
+    const { players, fmtWaiting, fmtActive, pct } = formatRowMetrics(summary, key);
+    row.classList.toggle("is-empty", !players);
+    setSlotHtml(row.querySelector(".presence-format-count"), `共 <strong>${players}</strong> 人 <small>匹配中 ${fmtWaiting} · 激战中 ${fmtActive}</small>`);
+    const bar = row.querySelector(".presence-format-bar");
+    if (bar) bar.setAttribute("aria-valuenow", String(pct));
+    const fill = row.querySelector(".presence-format-bar i");
+    if (fill) fill.style.width = `${pct}%`;
+  }
+
+  const ascentsList = section.querySelector(".presence-ascents");
+  if (ascentsList) {
+    // 无 data-key 的历史残留行不会被 reconcile 识别, 先清掉避免继续堆积
+    ascentsList.querySelectorAll(":scope > .presence-ascent:not([data-key])").forEach((node) => node.remove());
+    const ascents = sortedAscents(summary);
+    const items = ascents.length ? ascents : [null];
+    reconcileKeyedList(ascentsList, items, {
+      keyOf: ascentCellKey,
+      nodeKey: (node) => node.dataset.key || "",
+      render: renderAscentRowHtml,
+      patch: (node, cell) => {
+        if (cell === null) return;
+        setSlotHtml(node.querySelector(".presence-ascent-count"), `${integer(cell.players)} 人<small> 匹配中 ${integer(cell.waiting)} · 激战中 ${integer(cell.active)}</small>`);
+      }
+    });
+  }
+}
+
+function renderTrendEmptyHtml() {
+  return `<p class="presence-trend-empty">趋势每 5 分钟记录一次，稍后回来就能看到曲线。</p>`;
+}
+
+function renderTrendChartBodyHtml(points) {
+  const latest = points[points.length - 1];
+  return `<div class="presence-chart-body">
+    <div class="chart-wrap presence-chart"><canvas id="presence-chart"></canvas></div>
+    <div class="chart-axis-note"><span data-trend-start>${esc(fullTime(points[0].at))}</span><span>悬停、触控或方向键查看采样点</span><span data-trend-end>${esc(fullTime(latest.at))}</span></div>
+  </div>`;
+}
+
+export function presenceTrend(trend, summary = null) {
+  const points = mergeCurrentPoint(trend?.points, summary || {});
   if (!points.length) {
     return `<section class="presence-trend notice-sheet enter" aria-labelledby="trend-title">
       <div class="sheet-head"><div class="section-heading section-compact"><div><div class="eyebrow">PRESENCE LOG</div><h2 id="trend-title">在线趋势</h2></div></div></div>
       <div class="perforation" aria-hidden="true"></div>
-      <p class="presence-trend-empty">趋势每 5 分钟记录一次，稍后回来就能看到曲线。</p>
+      <div class="presence-trend-body">${renderTrendEmptyHtml()}</div>
     </section>`;
   }
 
   const peak = points.reduce((max, p) => Math.max(max, integer(p.online)), 0);
-  const latest = points[points.length - 1];
   return `<section class="presence-trend notice-sheet enter enter-delay" aria-labelledby="trend-title">
     <div class="sheet-head"><div class="section-heading section-compact">
       <div>
@@ -113,11 +208,30 @@ export function presenceTrend(trend) {
       <div class="presence-trend-peak"><span>峰值</span><strong>${peak}</strong></div>
     </div></div>
     <div class="perforation" aria-hidden="true"></div>
-    <div class="presence-chart-body">
-      <div class="chart-wrap presence-chart"><canvas id="presence-chart"></canvas></div>
-      <div class="chart-axis-note"><span>${esc(fullTime(points[0].at))}</span><span>悬停、触控或方向键查看采样点</span><span>${esc(fullTime(latest.at))}</span></div>
-    </div>
+    <div class="presence-trend-body">${renderTrendChartBodyHtml(points)}</div>
   </section>`;
+}
+
+// 原地刷新趋势卡: 有数据时复用原 canvas 节点返回给调用方增量更新, 无数据时返回 null
+export function patchPresenceTrend(section, trend, summary = null) {
+  if (!section) return null;
+  const points = mergeCurrentPoint(trend?.points, summary || {});
+  const bodySlot = section.querySelector(".presence-trend-body") || section;
+  if (!points.length) {
+    setSlotHtml(bodySlot, renderTrendEmptyHtml());
+    return null;
+  }
+  if (!bodySlot.querySelector("#presence-chart")) {
+    setSlotHtml(bodySlot, renderTrendChartBodyHtml(points));
+  }
+  const peak = points.reduce((max, p) => Math.max(max, integer(p.online)), 0);
+  const peakEl = section.querySelector(".presence-trend-peak strong");
+  if (peakEl) peakEl.textContent = String(peak);
+  const startEl = section.querySelector("[data-trend-start]");
+  if (startEl) startEl.textContent = fullTime(points[0].at);
+  const endEl = section.querySelector("[data-trend-end]");
+  if (endEl) endEl.textContent = fullTime(points[points.length - 1].at);
+  return bodySlot.querySelector("#presence-chart");
 }
 
 // 通用规整步长 (1/2/5 × 10^n): 让刻度既不重复也不出现跳号
@@ -163,10 +277,25 @@ function pad2(value) {
   return String(value).padStart(2, "0");
 }
 
+// 末尾并入当前 summary 实时桶 (服务端 trend 已带当前桶, 这里按 at 去重覆盖, 防止缓存时序差)
+export function mergeCurrentPoint(points, summary) {
+  const list = Array.isArray(points) ? points.slice() : [];
+  const at = Number(summary?.refreshedAt) || 0;
+  if (at > 0) {
+    const bucketAt = Math.floor(at / 300000) * 300000;
+    const idx = list.findIndex((p) => Math.floor(Number(p.at) / 300000) * 300000 === bucketAt);
+    const live = { at: bucketAt, online: integer(summary.online), lobby: integer(summary.lobby), waiting: integer(summary.waiting), active: integer(summary.active), spectating: integer(summary.spectating) };
+    if (idx >= 0) list[idx] = live;
+    else list.push(live);
+  }
+  return list.sort((a, b) => Number(a.at) - Number(b.at));
+}
+
 export function mountPresenceChart(canvas, points) {
   const rawData = points
     .map((p) => ({
       value: integer(p.online),
+      lobby: integer(p.lobby),
       waiting: integer(p.waiting),
       active: integer(p.active),
       spectating: integer(p.spectating),
@@ -177,7 +306,7 @@ export function mountPresenceChart(canvas, points) {
   if (!canvas || !rawData.length) return () => {};
 
   let axis = buildCountAxis(1);
-  return mountLineChart(canvas, {
+  const ctrl = mountLineChart(canvas, {
     rawPoints: rawData,
     strokeVar: "--live",
     fillTopVar: "--chart-live-fill-top",
@@ -251,10 +380,26 @@ export function mountPresenceChart(canvas, points) {
     },
     formatTooltip(p) {
       const merged = p.merged > 1 ? ` · 合并 ${p.merged} 个采样` : "";
-      return `<strong>${p.value} 人在线</strong><span>匹配中 ${p.waiting} · 激战中 ${p.active} · 观战中 ${p.spectating}</span><span>${esc(clockHM(p.at))}（${esc(timeAgo(p.at))}）${merged}</span>`;
+      return `<strong>${p.value} 人在线</strong><span>大厅 ${p.lobby} · 匹配中 ${p.waiting} · 激战中 ${p.active} · 观战中 ${p.spectating}</span><span>${esc(clockHM(p.at))}（${esc(timeAgo(p.at))}）${merged}</span>`;
     },
     formatAriaLabel(p) {
-      return `${fullTime(p.at)}，在线 ${p.value} 人，匹配中 ${p.waiting}，激战中 ${p.active}，观战中 ${p.spectating}。使用左右方向键切换采样点。`;
+      return `${fullTime(p.at)}，在线 ${p.value} 人，在大厅 ${p.lobby}，匹配中 ${p.waiting}，激战中 ${p.active}，观战中 ${p.spectating}。使用左右方向键切换采样点。`;
     }
   });
+
+  // 包装 update 接收原始采样点数组, 与初次挂载入参保持一致
+  const cleanup = () => ctrl();
+  cleanup.update = (nextPoints) => {
+    if (!Array.isArray(nextPoints) || !nextPoints.length || typeof ctrl.update !== "function") return;
+    const mapped = nextPoints.map((p) => ({
+      value: integer(p.online),
+      lobby: integer(p.lobby),
+      waiting: integer(p.waiting),
+      active: integer(p.active),
+      spectating: integer(p.spectating),
+      at: Number(p.at) || 0
+    })).filter((p) => p.at > 0).sort((a, b) => a.at - b.at);
+    if (mapped.length) ctrl.update(mapped, `在线人数趋势，共 ${mapped.length} 个采样点。使用左右方向键查看。`);
+  };
+  return cleanup;
 }
