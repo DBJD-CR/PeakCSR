@@ -69,7 +69,7 @@ namespace PeakCSR
 
             // 记录这次开赛请求的时刻, 由 TickStartWatchdog 判断它到底有没有生效
             s.StartAttemptAt = Time.realtimeSinceStartup;
-            if (_owner.Gateway.IsHost && _owner.Gateway.CurrentRace != null && _owner.Gateway.CurrentRace.RunnerCount >= 2)
+            if (_owner.Gateway.IsHost && PcsrLiveRaceGate.CountActiveRunners(_owner.Gateway.CurrentRace) >= 2)
             {
                 s.StatusMessage = CsrLoc.T("status.verified_starting", s.OpponentElo);
                 PcsrLog.LogInfo("[PeakCSR] 倒计时结束，房主发起同步开赛。");
@@ -156,13 +156,15 @@ namespace PeakCSR
                 PcsrLog.LogWarning("[PeakCSR] 加载超时 " + MatchSession.LoadingWatchdogSeconds
                     + "s 仍未进入对局场景，本局无法续接。");
                 _owner.NotifyStateChanged();
-                _owner.Settlement.ConcludeVoid(s, CsrLoc.T("status.void_left_map"));
+                _owner.Settlement.ConcludeVoid(s, CsrLoc.T("status.void_left_map"), "loading_timeout");
             }
         }
 
         // 排队状态文案实时刷新已匹配时长 (倒计时中不覆盖)
         public void RefreshQueueStatusText(MatchSession s)
         {
+            // 建房/邀请码加入等请求在途时保留操作进行中的文案, 不被排队计时文案刷掉
+            if (s.RoomOpInFlight) return;
             // 版本/模组阻断是必须让玩家看到的原因, 不能被"房间等待对手"刷掉
             if (!string.IsNullOrEmpty(s.BlockReason))
             {
