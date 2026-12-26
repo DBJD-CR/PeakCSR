@@ -25,7 +25,10 @@ namespace PeakCSR
         private readonly Dictionary<string, PersonalBestLedger> _remote =
             new Dictionary<string, PersonalBestLedger>(StringComparer.Ordinal);
         private readonly LocalPbStore _store = new LocalPbStore();
-        private bool _loaded;
+        // 当前 _local 绑定的 SteamID; 空表示 Steam 身份尚未就绪 (此时禁止落盘与采集)
+        private string _ownerSteamId = "";
+        // 一次性把旧共享台账备份留底, 不再把混合数据灌给任何一个账号
+        private bool _legacyBackupChecked;
 
         // 本轮有刷新时置位, 供云端同步服务取走
         private readonly List<PersonalBest> _pendingUpload = new List<PersonalBest>();
@@ -43,14 +46,24 @@ namespace PeakCSR
 
         private void Load()
         {
-            if (_loaded) return;
-            _loaded = true;
+            string current = ResolveCurrentSteamId();
+            if (string.IsNullOrEmpty(current)) return;
+            if (string.Equals(_ownerSteamId, current, StringComparison.Ordinal)) return;
 
-            // 台账与待上传队列在同一轮读完再决定是否回写
-            int dropped = _store.Load(_local);
+            // 切换账号前先落盘旧账号台账 (仅当旧归属仍有效)
+            if (!string.IsNullOrEmpty(_ownerSteamId) && _local.Count > 0)
+            {
+                _store.Save(_ownerSteamId, _local, _pendingUpload);
+            }
 
-            // 上次退出时没推成功的 PB 捡回来, 下次结算继续补传
-            List<PersonalBest> restored = _store.LoadPending();
+            _local.Clear();
+            _pendingUpload.Clear();
+            _lastBreakages.Clear();
+            _ownerSteamId = current;
+            BackupLegacySharedStoreOnce();
+
+            int dropped = _store.Load(_ownerSteamId, _local);
+            List<PersonalBest> restored = _store.LoadPending(_ownerSteamId);
             if (restored != null) _pendingUpload.AddRange(restored);
 
             if (dropped > 0)
@@ -60,19 +73,72 @@ namespace PeakCSR
                 PersistAll();
             }
 
-            PcsrLog.LogInfo("[PeakCSR] 已加载本地 PB 台账 (" + _local.Count + " 条, 待补传 "
-                + _pendingUpload.Count + " 条)。");
+            PcsrLog.LogInfo("[PeakCSR] 已加载玩家 " + _ownerSteamId + " 的独立 PB 台账 ("
+                + _local.Count + " 条, 待补传 " + _pendingUpload.Count + " 条)。");
         }
 
-        // 把台账与待补传队列一起落盘
+        // 外部在轮询/结算前主动调用: 保证 Steam 就绪后或换号后及时切换台账
+        public void EnsureLoadedForCurrentPlayer()
+        {
+            Load();
+        }
+
+        // 当前台账是否已绑定到有效 SteamID (未绑定前禁止上传, 避免推错号)
+        public bool IsBoundToCurrentPlayer
+        {
+            get
+            {
+                Load();
+                string current = ResolveCurrentSteamId();
+                return !string.IsNullOrEmpty(current)
+                    && string.Equals(_ownerSteamId, current, StringComparison.Ordinal);
+            }
+        }
+
+        private static string ResolveCurrentSteamId()
+        {
+            try
+            {
+                string id = SteamIdentity.GetSteamId64();
+                return string.IsNullOrEmpty(id) ? "" : id.Trim();
+            }
+            catch { return ""; }
+        }
+
+        private void BackupLegacySharedStoreOnce()
+        {
+            if (_legacyBackupChecked) return;
+            _legacyBackupChecked = true;
+            try
+            {
+                string legacy = PcsrDataPaths.Resolve("personal_best.json");
+                if (System.IO.File.Exists(legacy))
+                {
+                    string bak = legacy + ".shared_legacy.bak";
+                    if (!System.IO.File.Exists(bak))
+                    {
+                        System.IO.File.Copy(legacy, bak, false);
+                        PcsrLog.LogInfo("[PeakCSR] 已备份旧共享 PB 存档 (不再直接继承以避免串号): " + bak);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 备份旧共享 PB 存档失败 (不影响独立存档): " + ex.Message);
+            }
+        }
+
+        // 把台账与待补传队列一起落盘 (严格写回归属账号目录)
         private void PersistAll()
         {
-            _store.Save(_local, _pendingUpload);
+            if (string.IsNullOrEmpty(_ownerSteamId)) return;
+            _store.Save(_ownerSteamId, _local, _pendingUpload);
         }
 
         // 单例生命周期收尾: 退出前把待补传队列落盘
         public void FlushOnQuit()
         {
+            if (!IsBoundToCurrentPlayer) return;
             PersistAll();
         }
 
@@ -86,6 +152,13 @@ namespace PeakCSR
         }
 
         public PersonalBestSnapshot LocalSnapshot { get { return new PersonalBestSnapshot(_local); } }
+
+        // 读取本人台账中某键当前的完整记录 (含已累加的完赛次数与总用时, 供上报与 Top1 预同步使用)
+        public bool TryGetLocalPb(PbKey key, out PersonalBest pb)
+        {
+            Load();
+            return _local.TryGet(key, out pb) && pb != null;
+        }
 
         private static bool IsSelf(string steamId)
         {
@@ -102,6 +175,7 @@ namespace PeakCSR
         {
             _lastBreakages.Clear();
             if (data == null) return 0;
+            if (!IsBoundToCurrentPlayer) return 0;
             if (data.IsVoid) return 0;
             // 非计分/练习局不计入 PB
             if (!data.IsRatedMatch) return 0;
@@ -279,6 +353,7 @@ namespace PeakCSR
         // 用本地战报归档按当前口径补全 PB
         public int RescanArchive()
         {
+            if (!IsBoundToCurrentPlayer) return 0;
             LocalReportArchive archive = LocalReportArchive.Instance;
             if (archive == null) return 0;
             List<CsrPostMatchData> all = archive.ExportAll();
@@ -371,6 +446,7 @@ namespace PeakCSR
         // 注意: 取出后就从持久化队列里移除了, 上传失败必须 Requeue, 否则这一批会丢
         public List<PersonalBest> DrainPendingUpload()
         {
+            if (!IsBoundToCurrentPlayer) return null;
             if (_pendingUpload.Count == 0) return null;
             // 拷贝时带上台账里已累加完整的原料, 避免上传只带走"本轮增量"
             List<PersonalBest> copy = new List<PersonalBest>(_pendingUpload.Count);
@@ -417,6 +493,11 @@ namespace PeakCSR
         public void MergeFromCloud(string steamId, IEnumerable<PersonalBest> remote)
         {
             if (remote == null) return;
+            // 本人回灌前确保绑定到当前账号台账, 绝不写进上一个账号的 _local
+            if (string.IsNullOrEmpty(steamId) || IsSelf(steamId))
+            {
+                if (!IsBoundToCurrentPlayer) return;
+            }
 
             bool self = string.IsNullOrEmpty(steamId) || IsSelf(steamId);
             PersonalBestLedger target;
