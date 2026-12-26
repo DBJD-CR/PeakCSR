@@ -1,40 +1,43 @@
 import { api } from "./core/api.js";
 import { mountThemeToggle } from "./core/theme.js";
+import { mountPerforations } from "./core/perforation.js";
 import { mountTooltipSystem } from "./core/tooltip.js";
 import { mountGradeStars } from "./core/grade.js";
 import { parseRoute, replaceRouteQuery, startRouter } from "./core/router.js";
-import { emptyState, esc, icon } from "./core/dom.js";
+import { emptyState, esc, icon, reconcileKeyedList, setSlotHtml, stripEnterClasses } from "./core/dom.js";
 import { clockHM, fullTime, integer, winRate } from "./core/format.js";
 import { displayName, TRACKABLE_BIOMES } from "./core/game.js";
 import { hero, statsGrid, summitPreview, formatLegend } from "./domains/stats/view.js";
 import { podium, rankBoard, tierLegend } from "./domains/ranking/view.js";
-import { buildPublicMetaMap, matchesSummaryStrip, matchFeed } from "./domains/match/view.js";
+import { clampPage, lbRouteParams, normalizeLbQuery, renderLbBottomPager, renderLbToolbar } from "./domains/ranking/pager.js";
+import { buildPublicMetaMap, matchesSummaryStrip, matchCard, matchFeed } from "./domains/match/view.js";
 import { bindMatchFeed } from "./domains/match/detail.js";
 import { searchPanel, searchResults } from "./domains/player/search.js";
 import {
   buildHistoryMetaMap, filterHistory, historyCard, historyFilters, modeGrid, pbBestSection,
-  preferencePanel, profileHero
+  preferencePanel, profileHero, accountStatusPanel
 } from "./domains/player/profile.js";
 import { mountEloChart } from "./domains/player/chart.js";
-import { presenceCard, presenceTrend, mountPresenceChart } from "./domains/presence/view.js";
+import {
+  patchPresenceCard, patchPresenceTrend, presenceCard, presenceTrend, mountPresenceChart, mergeCurrentPoint
+} from "./domains/presence/view.js";
 import { createLiveMatchStream } from "./domains/presence/live-stream.js";
-import { destroyLiveCurves, formatLiveClock, patchLiveSection } from "./domains/presence/live-view.js";
+import { destroyLiveCurves, formatLiveClock, patchLiveSection, setLiveSplitMode } from "./domains/presence/live-view.js";
 import { ensureItemAtlas } from "./core/items.js";
 import { SR_KINDS, speedrunBoard, speedrunGrid, speedrunHero, speedrunToolbar } from "./domains/speedrun/view.js";
 import { rulesPage } from "./domains/rules/view.js";
+import { downloadPage, changelogPage, loadReleaseData, loadMirrorStatus, loadTrafficStatus, bindReleasePage } from "./domains/release/view.js";
 
 const app = document.getElementById("app");
 const tabs = document.getElementById("tabs");
 const footStats = document.getElementById("foot-stats");
 const footRefresh = document.getElementById("foot-refresh");
-const LB_LIMIT = 20;
 const SR_LIMIT = 20;
 const PRESENCE_POLL_MS = 30000;
 const VALID_BIOME_INDICES = new Set(TRACKABLE_BIOMES.map((b) => b.index));
 const VALID_MATCH_FILTERS = new Set(["all", "standard", "hardcore", "sprint", "pure"]);
 const VALID_HISTORY_FILTERS = new Set(["all", "win", "loss", "void"]);
 
-let leaderboardOffset = 0;
 let renderVersion = 0;
 let pageController = null;
 let cleanup = () => {};
@@ -46,8 +49,9 @@ let profileState = null;
 
 function setActive(routeName) {
   document.body.dataset.page = routeName || "not-found";
+  const navKey = routeName === "changelog" ? "release" : routeName;
   tabs.querySelectorAll("a").forEach((link) => {
-    const active = link.dataset.route === routeName;
+    const active = link.dataset.route === navKey;
     link.classList.toggle("active", active);
     if (active) {
       link.setAttribute("aria-current", "page");
@@ -104,7 +108,7 @@ async function renderHome() {
       api("/stats", { signal }),
       api("/matches/recent?limit=5", { signal }),
       api("/leaderboard?limit=3&offset=0", { signal }),
-      api("/presence/summary", { signal }).catch(() => ({ online: 0, waiting: 0, active: 0, spectating: 0, empty: true, byFormat: [], ascents: [] }))
+      api("/presence/summary", { signal }).catch(() => ({ online: 0, lobby: 0, waiting: 0, active: 0, spectating: 0, empty: true, byFormat: [], ascents: [] }))
     ]);
     if (isStale(version)) return;
     const matches = Array.isArray(recent.matches) ? recent.matches : [];
@@ -127,69 +131,150 @@ async function renderHome() {
 }
 
 // ===== 冲线榜 =====
-function renderLeaderboardContent(entries, offset, total) {
+function renderLeaderboardContent(entries, offset, total, limit) {
   const leaders = offset === 0 ? entries.slice(0, 3) : [];
   const remaining = offset === 0 ? entries.slice(3) : entries;
-  return `${entries.length ? `${podium(leaders)}${remaining.length ? rankBoard(remaining, offset + leaders.length) : ""}` : emptyState("冲线榜还在等第一位攀登者", "第一场对局结算之后，这里就会亮起第一个名字。", '<a class="button button-primary" href="#/rules">了解 PCSR 规则</a>')}
-    ${total > LB_LIMIT ? `<nav class="pager" aria-label="排行榜分页"><button class="button button-secondary" id="lb-prev" type="button" ${offset <= 0 ? "disabled" : ""}>${icon("back")} 上一页</button><span>${total ? offset + 1 : 0}–${Math.min(total, offset + entries.length)} / ${total}</span><button class="button button-secondary" id="lb-next" type="button" ${offset + LB_LIMIT >= total ? "disabled" : ""}>下一页 ${icon("arrow")}</button></nav>` : ""}`;
+  const showPager = total > limit;
+  return `${total > 0 ? renderLbToolbar(offset, limit, total) : ""}
+    <div class="lb-board-body">${entries.length ? `${podium(leaders)}${remaining.length ? rankBoard(remaining, offset + leaders.length) : ""}` : emptyState("冲线榜还在等第一位攀登者", "第一场对局结算之后，这里就会亮起第一个名字。", '<a class="button button-primary" href="#/rules">了解 PCSR 规则</a>')}</div>
+    ${showPager ? renderLbBottomPager(offset, limit, total, entries.length) : ""}`;
 }
 
 async function renderLeaderboard(params = new URLSearchParams()) {
-  const rawOffset = Number(params.get("offset"));
-  leaderboardOffset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset / LB_LIMIT) * LB_LIMIT : 0;
+  const initialQuery = normalizeLbQuery(params);
+  let currentOffset = initialQuery.offset;
+  let currentLimit = initialQuery.limit;
   const { version, signal } = beginPage("leaderboard", "冲线榜");
   loadingPage(4);
+  let pageSeq = 0;
+  let listController = null;
+
+  async function fetchPage(targetOffset, targetLimit, { scrollBoard = true } = {}) {
+    if (isStale(version)) return;
+    const seq = ++pageSeq;
+    if (listController) listController.abort();
+    listController = new AbortController();
+    const reqController = listController;
+    const onOuterAbort = () => reqController.abort();
+    signal.addEventListener("abort", onOuterAbort, { once: true });
+
+    let content = document.getElementById("lb-content");
+    if (!content) return;
+    content.classList.add("is-loading");
+    content.setAttribute("aria-busy", "true");
+
+    try {
+      let data = await api(`/leaderboard?limit=${targetLimit}&offset=${targetOffset}`, { signal: listController.signal });
+      if (isStale(version) || seq !== pageSeq) return;
+      let total = integer(data.total);
+      const pageCount = Math.max(1, Math.ceil(total / targetLimit));
+      // 数据变少导致页码越界时自动回收到最后一页
+      const lastOffset = (pageCount - 1) * targetLimit;
+      if (targetOffset > lastOffset) {
+        targetOffset = lastOffset;
+        data = await api(`/leaderboard?limit=${targetLimit}&offset=${targetOffset}`, { signal: listController.signal });
+        if (isStale(version) || seq !== pageSeq) return;
+        total = integer(data.total);
+      }
+
+      currentOffset = Math.max(0, integer(data.offset, targetOffset));
+      currentLimit = targetLimit;
+      replaceRouteQuery("/leaderboard", lbRouteParams(currentOffset, currentLimit));
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      const totalEl = document.getElementById("lb-total");
+      if (totalEl) totalEl.textContent = String(total);
+      content = document.getElementById("lb-content");
+      if (content) {
+        content.innerHTML = renderLeaderboardContent(entries, currentOffset, total, currentLimit);
+        content.classList.remove("is-loading");
+        content.removeAttribute("aria-busy");
+      }
+      footStats.textContent = `冲线榜共 ${total} 名攀登者 · 当前第 ${Math.floor(currentOffset / currentLimit) + 1} 页`;
+      setRefreshed(data.refreshedAt);
+      if (scrollBoard && content) {
+        const top = content.getBoundingClientRect().top + window.scrollY - 92;
+        if (window.scrollY > top) window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+      }
+    } catch (error) {
+      if (!isStale(version) && seq === pageSeq && !isAbortError(error)) showError(error);
+    } finally {
+      signal.removeEventListener("abort", onOuterAbort);
+      const el = document.getElementById("lb-content");
+      if (el && seq === pageSeq) {
+        el.classList.remove("is-loading");
+        el.removeAttribute("aria-busy");
+      }
+      // 列表请求随外层 signal 中止
+    }
+  }
+
   try {
-    const data = await api(`/leaderboard?limit=${LB_LIMIT}&offset=${leaderboardOffset}`, { signal });
+    const data = await api(`/leaderboard?limit=${currentLimit}&offset=${currentOffset}`, { signal });
     if (isStale(version)) return;
     const entries = Array.isArray(data.entries) ? data.entries : [];
-    const offset = integer(data.offset, leaderboardOffset);
     const total = integer(data.total);
+    const pageCount = Math.max(1, Math.ceil(total / currentLimit));
+    const lastOffset = (pageCount - 1) * currentLimit;
+    if (currentOffset > lastOffset) {
+      currentOffset = lastOffset;
+      replaceRouteQuery("/leaderboard", lbRouteParams(currentOffset, currentLimit));
+      return renderLeaderboard(new URLSearchParams(lbRouteParams(currentOffset, currentLimit)));
+    }
+    currentOffset = integer(data.offset, currentOffset);
     app.innerHTML = `<div class="page-masthead enter"><div><div class="eyebrow">THE SUMMIT BOARD</div><h1>冲线榜</h1>
       <p>从大本营到山顶，每一分都有来路。这里记录着全服攀登者的实时高度与交手战绩。</p>${tierLegend()}</div>
       <div class="page-total"><strong id="lb-total">${total}</strong><span>名攀登者</span></div></div>
-      <div id="lb-content">${renderLeaderboardContent(entries, offset, total)}</div>`;
-    bindLeaderboardPager(version, offset);
+      <div id="lb-content">${renderLeaderboardContent(entries, currentOffset, total, currentLimit)}</div>`;
+
+    // 事件委托: 顶部/底部所有翻页、每页条数与跳页表单共用一套逻辑
+    const content = document.getElementById("lb-content");
+    content.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      const sizeBtn = target.closest("[data-lb-size]");
+      if (sizeBtn) {
+        const nextLimit = Number(sizeBtn.dataset.lbSize);
+        if (nextLimit && nextLimit !== currentLimit) {
+          // 保持当前浏览位置尽量落在原附近名次
+          const anchorRank = currentOffset + 1;
+          const nextOffset = Math.max(0, Math.floor((anchorRank - 1) / nextLimit) * nextLimit);
+          fetchPage(nextOffset, nextLimit);
+        }
+        return;
+      }
+      const offsetBtn = target.closest("[data-lb-offset]");
+      if (offsetBtn && !offsetBtn.disabled) {
+        const nextOffset = Math.max(0, Number(offsetBtn.dataset.lbOffset) || 0);
+        if (nextOffset !== currentOffset) fetchPage(nextOffset, currentLimit);
+      }
+    });
+
+    content.addEventListener("submit", (event) => {
+      const form = event.target instanceof Element ? event.target.closest("[data-lb-jump]") : null;
+      if (!form) return;
+      event.preventDefault();
+      const kind = form.dataset.lbJump;
+      const input = form.querySelector("input");
+      const value = Number(input?.value);
+      if (!input || !Number.isFinite(value) || value < 1) return;
+      const total = integer(document.getElementById("lb-total")?.textContent, 0);
+      const pageCount = Math.max(1, Math.ceil(total / currentLimit));
+      if (kind === "page") {
+        const page = clampPage(value, pageCount);
+        fetchPage((page - 1) * currentLimit, currentLimit);
+      } else {
+        const rank = Math.min(Math.max(1, Math.floor(value)), Math.max(1, total));
+        fetchPage(Math.floor((rank - 1) / currentLimit) * currentLimit, currentLimit);
+      }
+      input.value = "";
+      input.blur();
+    });
+
     footStats.textContent = `冲线榜共 ${total} 名攀登者`;
     setRefreshed(data.refreshedAt);
   } catch (error) {
     if (!isStale(version) && !isAbortError(error)) showError(error);
   }
-}
-
-function bindLeaderboardPager(version, currentOffset) {
-  const content = document.getElementById("lb-content");
-  const previous = document.getElementById("lb-prev");
-  const next = document.getElementById("lb-next");
-  const go = async (targetOffset) => {
-    if (!content || isStale(version)) return;
-    leaderboardOffset = Math.max(0, targetOffset);
-    replaceRouteQuery("/leaderboard", leaderboardOffset > 0 ? { offset: leaderboardOffset } : {});
-    content.classList.add("is-loading");
-    content.setAttribute("aria-busy", "true");
-    try {
-      const data = await api(`/leaderboard?limit=${LB_LIMIT}&offset=${leaderboardOffset}`, { signal: pageController?.signal });
-      if (isStale(version)) return;
-      const entries = Array.isArray(data.entries) ? data.entries : [];
-      const offset = integer(data.offset, leaderboardOffset);
-      const total = integer(data.total);
-      const totalEl = document.getElementById("lb-total");
-      if (totalEl) totalEl.textContent = String(total);
-      content.innerHTML = renderLeaderboardContent(entries, offset, total);
-      bindLeaderboardPager(version, offset);
-      footStats.textContent = `冲线榜共 ${total} 名攀登者`;
-      setRefreshed(data.refreshedAt);
-      const top = content.getBoundingClientRect().top + window.scrollY - 96;
-      if (window.scrollY > top) window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
-    } catch (error) {
-      if (!isStale(version) && !isAbortError(error)) showError(error);
-    } finally {
-      content.classList.remove("is-loading");
-      content.removeAttribute("aria-busy");
-    }
-  };
-  if (previous) previous.addEventListener("click", () => go(Math.max(0, currentOffset - LB_LIMIT)));
-  if (next) next.addEventListener("click", () => go(currentOffset + LB_LIMIT));
 }
 
 // ===== 全服速通榜 =====
@@ -201,7 +286,8 @@ function hydrateSrState(params) {
   const kindParam = params.get("kind");
   srState.kind = SR_KINDS.some((item) => item.key === kindParam) ? kindParam : "allpeak";
   srState.playstyle = params.get("playstyle") === "1" ? 1 : 0;
-  srState.view = params.get("view") === "avg" ? "avg" : "best";
+  // BPT 只有最佳视图语义
+  srState.view = params.get("view") === "avg" && srState.kind !== "bpt" ? "avg" : "best";
   const biomeParam = Number(params.get("biome"));
   srState.biome = VALID_BIOME_INDICES.has(biomeParam) ? biomeParam : 0;
   const offsetParam = Number(params.get("offset"));
@@ -213,7 +299,7 @@ function syncSrQuery() {
   const query = {};
   if (srState.kind !== "allpeak") query.kind = srState.kind;
   if (srState.playstyle === 1) query.playstyle = 1;
-  if (srState.view === "avg") query.view = "avg";
+  if (srState.view === "avg" && srState.kind !== "bpt") query.view = "avg";
   if (info.hasGrid && srState.biome !== 0) query.biome = srState.biome;
   if (srState.offset > 0) query.offset = srState.offset;
   replaceRouteQuery("/speedrun", query);
@@ -231,6 +317,7 @@ function renderSpeedrunContent(data, info) {
 
 async function renderSpeedrun(params = new URLSearchParams()) {
   hydrateSrState(params);
+  if (srState.kind === "bpt") srState.view = "best";
   const { version, signal } = beginPage("speedrun", "全服速通榜");
   loadingPage(4);
   const info = srKindInfo(srState.kind);
@@ -305,14 +392,23 @@ function updateToolbarSelection() {
   });
 }
 
+function rebuildSpeedrunToolbar(version) {
+  const slot = document.getElementById("sr-toolbar-slot");
+  if (!slot || isStale(version)) return;
+  slot.innerHTML = speedrunToolbar(srState.kind, srState.playstyle, srState.view);
+  mountGradeStars(slot);
+  bindSpeedrunToolbar(version);
+}
+
 function bindSpeedrunToolbar(version) {
   app.querySelectorAll("[data-sr-kind]").forEach((button) => {
     button.addEventListener("click", () => {
       const next = button.dataset.srKind;
       if (next === srState.kind) return;
       srState.kind = next;
+      if (srState.kind === "bpt" && srState.view !== "best") srState.view = "best";
+      rebuildSpeedrunToolbar(version);
       srState.offset = 0;
-      updateToolbarSelection();
       refreshSpeedrunContent(version);
     });
   });
@@ -328,6 +424,7 @@ function bindSpeedrunToolbar(version) {
   });
   app.querySelectorAll("[data-sr-view]").forEach((button) => {
     button.addEventListener("click", () => {
+      if (srState.kind === "bpt") return;
       const next = button.dataset.srView === "avg" ? "avg" : "best";
       if (next === srState.view) return;
       srState.view = next;
@@ -457,103 +554,174 @@ async function renderMatches(params = new URLSearchParams()) {
   loadingPage(4);
 
   const mountMatchesPage = (matches, refreshedAt) => {
-    const visible = filterMatches(matches, matchesState.filter, matchesState.query);
-    app.innerHTML = `<div class="matches-page">
-      <div class="page-masthead enter"><div><div class="eyebrow">FIELD REPORT CHRONICLE</div><h1>对局战报</h1></div>
-        <div class="page-total"><strong>${matches.length}</strong><span>场最近战报</span></div></div>
-      <section class="matches-toolbar notice-sheet enter" aria-label="战报筛选与统计">
-        ${matchesSummaryStrip(matches)}
-        <div class="perforation" aria-hidden="true"></div>
-        <div class="matches-controls">
-          <div class="matches-search-row">
-            <div class="matches-search-field">
-              <label class="sr-only" for="matches-search-input">按选手名、房间号或种子筛选战报</label>
-              ${icon("search")}
-              <input id="matches-search-input" type="search" value="${esc(matchesState.query)}" placeholder="搜选手名、房间号或种子…" autocomplete="off" spellcheck="false">
-            </div>
-            <button type="button" class="button button-secondary button-compact" id="matches-refresh-btn">${icon("retry")} 刷新</button>
+  const allMatches = Array.isArray(matches) ? matches : [];
+  matchesState.cache = allMatches;
+  const visible = filterMatches(allMatches, matchesState.filter, matchesState.query);
+  app.innerHTML = `<div class="matches-page">
+    <div class="page-masthead enter"><div><div class="eyebrow">FIELD REPORT CHRONICLE</div><h1>对局战报</h1></div>
+      <div class="page-total"><strong id="matches-total">${allMatches.length}</strong><span>场最近战报</span></div></div>
+    <section class="matches-toolbar notice-sheet enter" aria-label="战报筛选与统计">
+      <div id="matches-kpis-slot">${matchesSummaryStrip(allMatches)}</div>
+      <div class="perforation" aria-hidden="true"></div>
+      <div class="matches-controls">
+        <div class="matches-search-row">
+          <div class="matches-search-field">
+            <label class="sr-only" for="matches-search-input">按选手名、房间号或种子筛选战报</label>
+            ${icon("search")}
+            <input id="matches-search-input" type="search" value="${esc(matchesState.query)}" placeholder="搜选手名、房间号或种子…" autocomplete="off" spellcheck="false">
           </div>
-          <div class="matches-filter-row">
-            ${matchesFilterBar(matchesState.filter, matches)}
-            <span class="muted mono" id="matches-count" aria-live="polite">${visible.length} / ${matches.length}</span>
-          </div>
+          <button type="button" class="button button-secondary button-compact" id="matches-refresh-btn">${icon("retry")} 刷新</button>
         </div>
-      </section>
-      <div id="matches-board-slot" class="enter">${renderMatchesBody(matches, visible, matchesState.highlightKey, matchesState.filter)}</div></div>`;
+        <div class="matches-filter-row">
+          <div id="matches-filter-slot">${matchesFilterBar(matchesState.filter, allMatches)}</div>
+          <span class="muted mono" id="matches-count" aria-live="polite">${visible.length} / ${allMatches.length}</span>
+        </div>
+      </div>
+    </section>
+    <div id="matches-board-slot" class="enter">${renderMatchesBody(allMatches, visible, matchesState.highlightKey, matchesState.filter)}</div></div>`;
 
-    const slot = document.getElementById("matches-board-slot");
-    const count = document.getElementById("matches-count");
-    const repaint = ({ autoExpand = false } = {}) => {
-      const nextVisible = filterMatches(matchesState.cache || [], matchesState.filter, matchesState.query);
-      if (slot) {
-        slot.innerHTML = renderMatchesBody(matchesState.cache || [], nextVisible, matchesState.highlightKey, matchesState.filter);
-        if (nextVisible.length) {
-          bindMatchFeed(slot, buildPublicMetaMap(nextVisible), {
-            autoExpandKey: autoExpand ? matchesState.highlightKey : ""
-          });
+  const slot = document.getElementById("matches-board-slot");
+  const count = document.getElementById("matches-count");
+
+  // 按 key 复用未变化的战报卡片节点, 保留已展开抽屉与正在加载的详情, 不重建外层卡片
+  const patchMatchList = (listParent, listMatches) => {
+    reconcileKeyedList(listParent, listMatches, {
+      keyOf: (m) => String(m.matchKey || `${m.inviteCode || ""}|${m.seed || ""}|${m.settledAt || ""}`),
+      render: (m) => matchCard(m, { highlighted: Boolean(matchesState.highlightKey && m.matchKey === matchesState.highlightKey) }),
+      patch: (node, m) => {
+        node.classList.toggle("is-highlight", Boolean(matchesState.highlightKey && m.matchKey === matchesState.highlightKey));
+      },
+      nodeKey: (node) => node.dataset.matchKey || ""
+    });
+  };
+
+  const patchMatchesDom = (nextVisible) => {
+    if (!slot) return;
+    const cache = matchesState.cache || [];
+    if (!cache.length || !nextVisible.length) {
+      setSlotHtml(slot, renderMatchesBody(cache, nextVisible, matchesState.highlightKey, matchesState.filter));
+    } else {
+      const useSplitView = matchesState.filter === "all" || matchesState.filter === "pure";
+      const curSplit = slot.querySelector(".matches-split-grid");
+      if (useSplitView) {
+        const fullList = nextVisible.filter((m) => Number(m.format) !== 2);
+        const sprintList = nextVisible.filter((m) => Number(m.format) === 2);
+        const cols = curSplit ? curSplit.querySelectorAll(".matches-col") : [];
+        const fullListEl = cols[0]?.querySelector(".mcard-list");
+        const sprintListEl = cols[1]?.querySelector(".mcard-list");
+        // 双栏且两侧列表容器都在时原地协调节点, 否则回退单次局部模板写入
+        if (cols.length === 2 && fullListEl && sprintListEl) {
+          setSlotHtml(cols[0].querySelector(".matches-col-count"), `${fullList.length} 场`);
+          setSlotHtml(cols[1].querySelector(".matches-col-count"), `${sprintList.length} 场`);
+          fullListEl.hidden = fullList.length === 0;
+          sprintListEl.hidden = sprintList.length === 0;
+          let emptyFull = cols[0].querySelector(".matches-col-empty");
+          if (!fullList.length && !emptyFull) {
+            cols[0].insertAdjacentHTML("beforeend", `<div class="matches-col-empty">暂无全山或高难天阶战报</div>`);
+          } else if (fullList.length && emptyFull) {
+            emptyFull.remove();
+          }
+          let emptySprint = cols[1].querySelector(".matches-col-empty");
+          if (!sprintList.length && !emptySprint) {
+            cols[1].insertAdjacentHTML("beforeend", `<div class="matches-col-empty">暂无单群系冲刺战报</div>`);
+          } else if (sprintList.length && emptySprint) {
+            emptySprint.remove();
+          }
+          patchMatchList(fullListEl, fullList);
+          patchMatchList(sprintListEl, sprintList);
+        } else {
+          setSlotHtml(slot, renderMatchesBody(cache, nextVisible, matchesState.highlightKey, matchesState.filter));
+        }
+      } else {
+        const board = slot.querySelector(".matches-board");
+        const listEl = board?.querySelector(".mcard-list");
+        if (board && listEl) {
+          patchMatchList(listEl, nextVisible);
+        } else {
+          setSlotHtml(slot, renderMatchesBody(cache, nextVisible, matchesState.highlightKey, matchesState.filter));
         }
       }
-      if (count) count.textContent = `${nextVisible.length} / ${(matchesState.cache || []).length}`;
-      footStats.textContent = `最近 ${(matchesState.cache || []).length} 场对局 · 显示 ${nextVisible.length} 场`;
-    };
-
-    if (visible.length) {
-      bindMatchFeed(slot, buildPublicMetaMap(visible), { autoExpandKey: matchesState.highlightKey });
     }
+    if (nextVisible.length) {
+      bindMatchFeed(slot, buildPublicMetaMap(nextVisible));
+    }
+  };
 
-    app.querySelectorAll("[data-match-filter]").forEach((button) => {
-      button.addEventListener("click", () => {
-        const next = button.dataset.matchFilter || "all";
-        if (next === matchesState.filter) return;
-        matchesState.filter = next;
-        syncMatchesQuery();
-        app.querySelectorAll("[data-match-filter]").forEach((chip) => {
-          const selected = chip.dataset.matchFilter === next;
-          chip.classList.toggle("selected", selected);
-          chip.setAttribute("aria-pressed", String(selected));
-        });
-        repaint();
+  const repaint = () => {
+    const nextVisible = filterMatches(matchesState.cache || [], matchesState.filter, matchesState.query);
+    patchMatchesDom(nextVisible);
+    if (count) count.textContent = `${nextVisible.length} / ${(matchesState.cache || []).length}`;
+    footStats.textContent = `最近 ${(matchesState.cache || []).length} 场对局 · 显示 ${nextVisible.length} 场`;
+  };
+
+  if (visible.length) {
+    bindMatchFeed(slot, buildPublicMetaMap(visible), { autoExpandKey: matchesState.highlightKey });
+  }
+
+  const filterRow = app.querySelector(".matches-filter-row");
+  if (filterRow) {
+    filterRow.addEventListener("click", (event) => {
+      const button = event.target?.closest?.("[data-match-filter]");
+      if (!button) return;
+      const next = button.dataset.matchFilter || "all";
+      if (next === matchesState.filter) return;
+      matchesState.filter = next;
+      syncMatchesQuery();
+      filterRow.querySelectorAll("[data-match-filter]").forEach((chip) => {
+        const selected = chip.dataset.matchFilter === next;
+        chip.classList.toggle("selected", selected);
+        chip.setAttribute("aria-pressed", String(selected));
       });
+      repaint();
     });
+  }
 
-    const searchInput = document.getElementById("matches-search-input");
-    if (searchInput) {
-      searchInput.addEventListener("input", () => {
-        matchesState.query = searchInput.value.trim();
-        syncMatchesQuery();
+  const searchInput = document.getElementById("matches-search-input");
+  if (searchInput) {
+    searchInput.addEventListener("input", () => {
+      matchesState.query = searchInput.value.trim();
+      syncMatchesQuery();
+      repaint();
+    });
+  }
+
+  const refreshBtn = document.getElementById("matches-refresh-btn");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", async () => {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = "刷新中…";
+      try {
+        const fresh = await api("/matches/recent?limit=100", { force: true, signal: pageController?.signal });
+        if (isStale(version)) return;
+        matchesState.cache = Array.isArray(fresh.matches) ? fresh.matches : [];
+        setSlotHtml(document.getElementById("matches-kpis-slot"), matchesSummaryStrip(matchesState.cache));
+        setSlotHtml(document.getElementById("matches-filter-slot"), matchesFilterBar(matchesState.filter, matchesState.cache));
+        const totalEl = document.getElementById("matches-total");
+        if (totalEl) totalEl.textContent = String(matchesState.cache.length);
         repaint();
-      });
-    }
-
-    const refreshBtn = document.getElementById("matches-refresh-btn");
-    if (refreshBtn) {
-      refreshBtn.addEventListener("click", async () => {
-        refreshBtn.disabled = true;
-        refreshBtn.textContent = "刷新中…";
-        try {
-          const fresh = await api("/matches/recent?limit=100", { force: true, signal: pageController?.signal });
-          if (isStale(version)) return;
-          const nextMatches = Array.isArray(fresh.matches) ? fresh.matches : [];
-          matchesState.cache = nextMatches;
-          mountMatchesPage(nextMatches, fresh.refreshedAt);
-        } catch (error) {
-          if (!isStale(version) && !isAbortError(error)) {
-            refreshBtn.disabled = false;
-            refreshBtn.innerHTML = `${icon("retry")} 重试`;
-          }
+        setRefreshed(fresh.refreshedAt);
+      } catch (error) {
+        if (!isStale(version) && !isAbortError(error)) {
+          refreshBtn.disabled = false;
+          refreshBtn.innerHTML = `${icon("retry")} 重试`;
+          return;
         }
-      });
-    }
+      }
+      if (!isStale(version)) {
+        refreshBtn.disabled = false;
+        refreshBtn.innerHTML = `${icon("retry")} 刷新`;
+      }
+    });
+  }
 
-    footStats.textContent = `最近 ${matches.length} 场对局已归档 · 显示 ${visible.length} 场`;
-    setRefreshed(refreshedAt);
+  footStats.textContent = `最近 ${allMatches.length} 场对局已归档 · 显示 ${visible.length} 场`;
+  setRefreshed(refreshedAt);
   };
 
   try {
     const data = await api("/matches/recent?limit=100", { signal });
     if (isStale(version)) return;
     const matches = Array.isArray(data.matches) ? data.matches : [];
-    matchesState.cache = matches;
     mountMatchesPage(matches, data.refreshedAt);
   } catch (error) {
     if (!isStale(version) && !isAbortError(error)) showError(error);
@@ -677,6 +845,7 @@ function paintProfile(version) {
   document.title = `${player.nickname || player.player_name || "玩家档案"}｜PeakCSR 天梯`;
   app.innerHTML = `<a class="text-link back-link profile-back" href="#/players">${icon("back")} 返回玩家名录</a>
     ${profileHero(player, rank)}
+    ${accountStatusPanel(player)}
     <div class="profile-dashboard notice-sheet enter enter-delay">
       <section class="chart-panel" aria-labelledby="elo-chart-title">
         <div class="chart-head"><div><div class="eyebrow">ALTITUDE LOG</div><h2 id="elo-chart-title">ELO 攀爬曲线</h2></div><span class="chart-change ${change >= 0 ? "up" : "down"}">${ratedHistory.length ? `${change >= 0 ? "+" : "−"}${Math.abs(change)} ELO` : "暂无变化"}</span></div>
@@ -775,6 +944,17 @@ async function renderPresence() {
         paintLive();
       });
     });
+    if (!root.dataset.liveSplitBound) {
+      root.dataset.liveSplitBound = "1";
+      // 分段口径切换走事件委托: 抽屉内容会随实时推送重绘, 不能绑在瞬时按钮上
+      root.addEventListener("click", (event) => {
+        const btn = event.target?.closest?.("[data-live-split-mode]");
+        if (!btn) return;
+        event.stopPropagation();
+        const card = btn.closest(".live-card");
+        if (card) setLiveSplitMode(card, btn.dataset.liveSplitMode);
+      });
+    }
   };
 
   const bindLiveCards = (root) => {
@@ -833,28 +1013,53 @@ async function renderPresence() {
     slot.querySelectorAll("[data-live-clock]").forEach((el) => {
       const start = Number(el.dataset.liveClock);
       if (Number.isFinite(start) && start > 0) {
-        el.textContent = formatLiveClock(Math.max(0, now - start));
+        const elapsed = Math.max(0, now - start);
+        if (el.dataset.cumElapsed === "1" || el.closest(".live-splits-slot")) {
+          // 天底赛段行使用 mm:ss 紧凑格式 (秒级跳动)
+          const totalSec = Math.floor(elapsed / 1000);
+          const h = Math.floor(totalSec / 3600);
+          const m = Math.floor((totalSec % 3600) / 60);
+          const s = totalSec % 60;
+          const pad = (v) => String(v).padStart(2, "0");
+          el.textContent = h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+        } else {
+          el.textContent = formatLiveClock(elapsed);
+        }
       }
     });
   };
 
   const paintPresence = (summary, trend) => {
-    chartCleanup();
-    chartCleanup = () => {};
-    const points = Array.isArray(trend.points) ? trend.points : [];
+    const points = mergeCurrentPoint(trend.points, summary);
     const totalEl = document.getElementById("presence-total-count");
     const slot = document.getElementById("presence-body");
     if (totalEl) totalEl.textContent = String(integer(summary.online));
     if (slot) {
-      slot.innerHTML = `${presenceCard(summary, { showRefresh: true })}${presenceTrend(trend)}`;
-      mountGradeStars(slot);
-      const btn = document.getElementById("presence-refresh-btn");
-      if (btn) btn.addEventListener("click", () => loadPresence(true));
-      if (points.length) {
-        chartCleanup = mountPresenceChart(document.getElementById("presence-chart"), points);
+      let sheet = slot.querySelector(".presence-sheet");
+      if (!sheet) {
+        slot.innerHTML = `${presenceCard(summary, { showRefresh: true })}${presenceTrend(trend, summary)}`;
+        mountGradeStars(slot);
+        const btn = document.getElementById("presence-refresh-btn");
+        if (btn) btn.addEventListener("click", () => loadPresence(true));
+        if (points.length) {
+          chartCleanup = mountPresenceChart(document.getElementById("presence-chart"), points);
+        }
+      } else {
+        patchPresenceCard(sheet, summary);
+        mountGradeStars(sheet);
+        const canvas = patchPresenceTrend(slot.querySelector(".presence-trend"), trend, summary);
+        if (!canvas) {
+          chartCleanup();
+          chartCleanup = () => {};
+        } else if (chartCleanup && typeof chartCleanup.update === "function") {
+          chartCleanup.update(points);
+        } else {
+          chartCleanup();
+          chartCleanup = mountPresenceChart(canvas, points);
+        }
       }
     }
-    footStats.textContent = `在线 ${integer(summary.online)} · 匹配中 ${integer(summary.waiting)} · 激战中 ${integer(summary.active)} · 观战中 ${integer(summary.spectating)}`;
+    footStats.textContent = `在线 ${integer(summary.online)} · 在大厅 ${integer(summary.lobby)} · 匹配中 ${integer(summary.waiting)} · 激战中 ${integer(summary.active)} · 观战中 ${integer(summary.spectating)}`;
     setRefreshed(summary.refreshedAt);
     lastLoadedAt = Date.now();
   };
@@ -884,6 +1089,11 @@ async function renderPresence() {
       }
     } finally {
       refreshing = false;
+      const nextBtn = document.getElementById("presence-refresh-btn");
+      if (manual && nextBtn) {
+        nextBtn.disabled = false;
+        if (nextBtn.textContent.includes("刷新中")) nextBtn.innerHTML = `${icon("retry")} 刷新`;
+      }
     }
   };
 
@@ -946,6 +1156,41 @@ async function renderPresence() {
   }
 }
 
+// ===== 模组下载与更新日志 =====
+async function renderDownload() {
+  const { version, signal } = beginPage("download", "下载与安装");
+  loadingPage(3);
+  try {
+    const [data, mirrorStatus, trafficStatus] = await Promise.all([
+      loadReleaseData(signal),
+      loadMirrorStatus(signal),
+      loadTrafficStatus(signal)
+    ]);
+    if (isStale(version)) return;
+    app.innerHTML = downloadPage(data, mirrorStatus, trafficStatus);
+    cleanup = bindReleasePage(app, { mode: "download" });
+    footStats.textContent = `最新模组版本 v${data.latest} · VPS 镜像与 GitHub 双线路分发`;
+    setRefreshed();
+  } catch (error) {
+    if (!isStale(version) && !isAbortError(error)) showError(error);
+  }
+}
+
+async function renderChangelog(params = new URLSearchParams()) {
+  const { version } = beginPage("changelog", "更新日志");
+  loadingPage(4);
+  try {
+    const data = await loadReleaseData(pageController?.signal);
+    if (isStale(version)) return;
+    app.innerHTML = changelogPage(data);
+    cleanup = bindReleasePage(app, { mode: "changelog", initialTarget: String(params.get("v") || "") });
+    footStats.textContent = `共收录 ${data.releases.length} 个版本记录 · 最新 v${data.latest}`;
+    setRefreshed();
+  } catch (error) {
+    if (!isStale(version) && !isAbortError(error)) showError(error);
+  }
+}
+
 // ===== 规则 =====
 function renderRules() {
   beginPage("rules", "赛制与规则");
@@ -968,6 +1213,8 @@ function route() {
   if (parts[0] === "matches" && parts.length === 1) return renderMatches(params);
   if (parts[0] === "players" && parts.length === 1) return renderPlayers(params);
   if (parts[0] === "presence" && parts.length === 1) return renderPresence();
+  if (parts[0] === "download" && parts.length === 1) return renderDownload();
+  if (parts[0] === "changelog" && parts.length === 1) return renderChangelog(params);
   if (parts[0] === "rules" && parts.length === 1) return renderRules();
   if (parts[0] === "player" && parts[1] && parts.length === 2) return renderProfile(parts[1], params);
   notFound();
@@ -986,4 +1233,5 @@ window.addEventListener("hashchange", () => {
 });
 mountThemeToggle(document.getElementById("theme-toggle"));
 mountTooltipSystem();
+mountPerforations(app);
 startRouter(route);
