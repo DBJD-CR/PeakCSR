@@ -36,6 +36,8 @@ namespace PeakCSR
         private TextMeshProUGUI _profileBody;
         private TextMeshProUGUI _profileModes;
         private TextMeshProUGUI _profileFav;
+        private TextMeshProUGUI _profileAcctStatus;
+        private TextMeshProUGUI _profileAcctDetail;
 
         // ---- 最佳时间页 ----
         private TextMeshProUGUI _lblAllPeakPb;
@@ -269,6 +271,69 @@ namespace PeakCSR
                     p.WinsSprint + p.LossesSprint, p.WinsSprint, p.LossesSprint, p.ModeWinRatePercent(2));
             }
             if (_profileFav != null) _profileFav.text = BuildFavoriteLine(p, isSelf);
+            RenderAccountStatus(p.AccountStatus);
+        }
+
+        private void RenderAccountStatus(CloudAccountStatus s)
+        {
+            if (_profileAcctStatus == null) return;
+            CloudAccountStatus st = s ?? new CloudAccountStatus();
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            string hex = PcsrColors.Positive;
+            string labelKey = "profile.acct.good";
+            if (st.Status == "banned" || st.Banned) { labelKey = "profile.acct.banned"; hex = PcsrColors.Danger; }
+            else if (st.Status == "cooldown" || (st.CooldownActive && st.CooldownUntilMs > nowMs)) { labelKey = "profile.acct.cooldown"; hex = PcsrColors.GoldNum; }
+            else if (st.Status == "marked" || st.Marked) { labelKey = "profile.acct.marked"; hex = PcsrColors.GoldNum; }
+
+            string head = CsrLoc.T("profile.acct.title") + ":  " + PcsrColors.WrapBold(hex, CsrLoc.T(labelKey));
+            if (st.Marked && labelKey != "profile.acct.marked")
+            {
+                head += PcsrColors.Wrap(PcsrColors.GoldNum, "  [" + CsrLoc.T("profile.acct.marked") + "]");
+            }
+            _profileAcctStatus.text = head;
+
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            if (labelKey == "profile.acct.banned")
+            {
+                sb.Append(st.Permanent ? CsrLoc.T("profile.acct.permanent") : CsrLoc.T("profile.acct.until", FormatStamp(st.BanUntilAtMs)));
+                sb.Append("  ·  ");
+            }
+            else if (st.CooldownActive && st.CooldownUntilMs > nowMs)
+            {
+                long remainMs = Math.Max(0L, st.CooldownUntilMs - nowMs);
+                sb.Append(CsrLoc.T("profile.acct.cooluntil",
+                    BehaviorRules.FormatMinutes(Math.Max(1, (int)Math.Ceiling(remainMs / 60000.0))),
+                    FormatStamp(st.CooldownUntilMs)));
+                sb.Append("  ·  ");
+            }
+            if (labelKey == "profile.acct.banned" || labelKey == "profile.acct.cooldown")
+            {
+                string r = string.IsNullOrEmpty(st.Reason) ? CsrLoc.T("profile.acct.noReason") : st.Reason;
+                sb.AppendLine(CsrLoc.T("profile.acct.reason", r));
+            }
+            else
+            {
+                sb.Append(CsrLoc.T("profile.acct.warns", st.Warnings, st.CooldownStage)).AppendLine();
+            }
+
+            sb.AppendLine(CsrLoc.T("profile.acct.exploit", st.HardHits, st.SuspiciousRows, st.ForceWinEvents));
+            long lastAt = st.LastRecordAtMs > 0 ? st.LastRecordAtMs : st.LastExploitAtMs;
+            string lastRaw = !string.IsNullOrEmpty(st.LastReasons) ? st.LastReasons : st.LastExploitKinds;
+            if (lastAt > 0 && !string.IsNullOrEmpty(lastRaw))
+            {
+                bool zh = CsrLoc.Current == CsrLanguage.ZhCn;
+                string sep = lastRaw.IndexOf(',') >= 0 ? "," : "+";
+                string readable = IntegrityReasonLabels.DescribeList(lastRaw, sep, zh);
+                sb.Append(CsrLoc.T("profile.acct.lastExploit", FormatStamp(lastAt), readable));
+            }
+            _profileAcctDetail.text = sb.ToString();
+        }
+
+        private static string FormatStamp(long utcMs)
+        {
+            if (utcMs <= 0) return "-";
+            try { return DateTimeOffset.FromUnixTimeMilliseconds(utcMs).ToOffset(TimeSpan.FromHours(8)).ToString("MM-dd HH:mm"); }
+            catch { return "-"; }
         }
 
 
@@ -712,7 +777,13 @@ namespace PeakCSR
             PeakWindowStyle.CreateSeparator(pt, "ProfSep3", 26f, 292f, inner);
 
             // 最常玩难度/模式已独立成第二行, 这里留够两行高度
-            _profileFav = UiKit.CreateText(pt, "ProfFav", "", 21f, PeakWindowStyle.TextMuted, 26f, 304f, inner, 84f, wrap: true);
+            _profileFav = UiKit.CreateText(pt, "ProfFav", "", 21f, PeakWindowStyle.TextMuted, 26f, 304f, inner, 56f, wrap: true);
+            PeakWindowStyle.CreateSeparator(pt, "ProfSep4", 26f, 364f, inner);
+
+            // 账号状态卡: 状态标签 + 原因/时长 + 漏洞利用证据统计
+            RectTransform box = PeakWindowStyle.CreateBox(pt, "ProfAcctBox", CsrLoc.T("profile.acct.title"), 26f, 378f, inner, 248f);
+            _profileAcctStatus = UiKit.CreateText(box, "ProfAcctStatus", "", 22f, PeakWindowStyle.TextPrimary, 22f, 38f, inner - 44f, 32f, wrap: true);
+            _profileAcctDetail = UiKit.CreateText(box, "ProfAcctDetail", "", 17f, PeakWindowStyle.TextMuted, 22f, 80f, inner - 44f, 152f, wrap: true);
             return page;
         }
 
@@ -1050,6 +1121,8 @@ namespace PeakCSR
             if (_profileBody != null) _profileBody.text = "";
             if (_profileModes != null) _profileModes.text = "";
             if (_profileFav != null) _profileFav.text = "";
+            if (_profileAcctStatus != null) _profileAcctStatus.text = CsrLoc.T("cloud.loading");
+            if (_profileAcctDetail != null) _profileAcctDetail.text = "";
             if (_profileNickInput != null && !_profileNickInput.isFocused) _profileNickInput.text = "";
         }
 
@@ -1142,8 +1215,17 @@ namespace PeakCSR
             if (err.StartsWith("Nickname cooldown:", StringComparison.Ordinal))
             {
                 string h = err.Substring("Nickname cooldown:".Length);
+                int hours = 0;
+                int.TryParse(h, out hours);
+                if (hours >= 48)
+                {
+                    int days = Mathf.CeilToInt(hours / 24f);
+                    return CsrLoc.Current == CsrLanguage.ZhCn
+                        ? ("昵称 " + days + " 天后再改")
+                        : ("cooldown, retry in " + days + " days");
+                }
                 return CsrLoc.Current == CsrLanguage.ZhCn
-                    ? ("昵称 " + h + " 小时后再试")
+                    ? ("昵称 " + h + " 小时后再改")
                     : ("cooldown, retry in " + h + "h");
             }
             if (err == "Nickname already taken")
