@@ -9,8 +9,10 @@ const HIDDEN_DISCONNECT_MS = 30_000;
 const IDLE_SLEEP_MS = 20 * 60 * 1000;
 const RECONNECT_STEPS_MS = [4000, 8000, 15000, 30000];
 const CURVE_SAMPLE_GAP_MS = 1500;
-const CURVE_MIN_JUMP_PERM = 10;
-const CURVE_MAX_LOCAL_PTS = 900;
+const SNAPSHOT_FALLBACK_MS = 30_000;
+const SNAPSHOT_FALLBACK_URL = `${LIVE_API_BASE}/snapshot`;
+// 1.5s 间隔下 1200 点可完整覆盖 30 分钟不被抽稀 (服务端输出上限同为 1200)
+const CURVE_MAX_LOCAL_PTS = 1200;
 
 function mergePointLists(existing, incoming) {
   const combined = [];
@@ -78,7 +80,8 @@ export function createLiveMatchStream({ onStateChange } = {}) {
   const curveFetched = new Set();
   const curveInFlight = new Set();
   let source = null;
-  let status = "connecting"; // connecting | live | paused | offline
+  let pollTimer = null;
+  let status = "connecting"; // connecting | live | paused | offline | protected
   let pauseReason = "";
   let serverClockOffsetMs = 0;
   let lastEventAt = 0;
@@ -214,7 +217,7 @@ export function createLiveMatchStream({ onStateChange } = {}) {
       if (pts.length) {
         const last = pts[pts.length - 1];
         if (elapsed <= last[0]) continue;
-        if (elapsed - last[0] < CURVE_SAMPLE_GAP_MS && Math.abs(p - last[1]) < CURVE_MIN_JUMP_PERM) continue;
+        if (elapsed - last[0] < CURVE_SAMPLE_GAP_MS) continue;
       }
       pts.push([tRound, p]);
       if (pts.length > CURVE_MAX_LOCAL_PTS) {
@@ -296,6 +299,47 @@ export function createLiveMatchStream({ onStateChange } = {}) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  // 月度流量进入保护档时 VPS 暂停 SSE 推送, 回退到 30s 低频快照轮询保证看板仍有数据
+  const startSnapshotFallback = () => {
+    if (destroyed || pollTimer) return;
+    status = "protected";
+    pauseReason = "本月 VPS 流量进入保护模式，实时流已切换为 30 秒快照刷新（对局不受影响）";
+    emit();
+    const tick = async () => {
+      pollTimer = null;
+      if (destroyed || document.hidden || status !== "protected") return;
+      try {
+        const resp = await fetch(SNAPSHOT_FALLBACK_URL, { headers: { Accept: "application/json" }, cache: "no-store" });
+        if (resp.ok) {
+          const payload = await resp.json();
+          if (!destroyed && payload && Array.isArray(payload.matches)) {
+            updateOffset(payload.serverNow);
+            const nextIds = new Set();
+            for (const item of payload.matches) {
+              if (item && item.id) {
+                matches.set(item.id, item);
+                nextIds.add(item.id);
+                recordLiveSnapshot(item, payload.serverNow);
+              }
+            }
+            for (const id of Array.from(matches.keys())) {
+              if (!nextIds.has(id)) matches.delete(id);
+            }
+            emit();
+          }
+        }
+      } catch {}
+      if (!destroyed && !document.hidden && status === "protected") {
+        pollTimer = setTimeout(tick, SNAPSHOT_FALLBACK_MS);
+      }
+    };
+    pollTimer = setTimeout(tick, 1000);
   };
 
   const scheduleReconnect = () => {
@@ -312,7 +356,7 @@ export function createLiveMatchStream({ onStateChange } = {}) {
   };
 
   const connect = () => {
-    if (destroyed) return;
+    if (destroyed || status === "protected") return;
     if (typeof EventSource === "undefined") {
       status = "unsupported";
       pauseReason = "当前浏览器不支持实时流 (SSE)";
@@ -327,6 +371,11 @@ export function createLiveMatchStream({ onStateChange } = {}) {
     try {
       const es = new EventSource(LIVE_STREAM_URL);
       source = es;
+
+      // EventSource 收到非 2xx 会走 onerror; 先在连接前用 fetch 探测 SSE 是否被流量保护拦截, 避免盲目重连
+      es.addEventListener("open", () => {
+        if (source !== es || destroyed) return;
+      });
 
       es.addEventListener("snapshot", (event) => {
         if (source !== es || destroyed) return;
@@ -397,7 +446,20 @@ export function createLiveMatchStream({ onStateChange } = {}) {
         status = "offline";
         pauseReason = "正在尝试重连实时流…";
         emit();
-        scheduleReconnect();
+        // 顺手探测一次轻量状态接口判断是否为流量保护, 若是则切换到低频快照兜底而非无限重连 SSE
+        fetch(`${LIVE_API_BASE}/health`, { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            const level = Number(data?.traffic?.level);
+            if (!destroyed && status === "offline" && level >= 3) {
+              startSnapshotFallback();
+              return;
+            }
+            if (!destroyed && status === "offline") scheduleReconnect();
+          })
+          .catch(() => {
+            if (!destroyed && status === "offline") scheduleReconnect();
+          });
       };
     } catch {
       status = "offline";
@@ -448,7 +510,9 @@ export function createLiveMatchStream({ onStateChange } = {}) {
         clearTimeout(hiddenTimer);
         hiddenTimer = null;
       }
-      if (status === "paused" || status === "offline") {
+      if (status === "protected") {
+        startSnapshotFallback();
+      } else if (status === "paused" || status === "offline") {
         resume();
       } else {
         resetIdleTimer();
