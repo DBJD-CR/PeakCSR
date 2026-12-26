@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using PeakCSR.Practice;
+using RankedPeak.Services;
 using RankedPeak.Ui.Native;
 using TMPro;
 using UnityEngine;
@@ -187,6 +189,12 @@ namespace PeakCSR
             if (Mc == null) return;
             if (_forfeitSubmitted) return;
             if (!ClickGuard.Allow("match.forfeit", 1f)) return;
+            if (!Mc.CanForfeitNow)
+            {
+                Mc.NotifyForfeitLocked();
+                _host.RefreshAll();
+                return;
+            }
             PeakCsrPrompt.Confirm(CsrLoc.T("win.prompt.forfeit"), () =>
             {
                 if (Mc == null || _forfeitSubmitted) return;
@@ -213,9 +221,37 @@ namespace PeakCSR
         {
             if (_lblStatus != null)
             {
+                // 状态文案里的对手 Steam 名统一替换为 PCSR 昵称 (防止握手包或缓存晚到导致 "vs <Steam名>")
+                string msg = mc != null ? mc.StatusMessage : "";
+                MatchSession cur = mc != null ? mc.CurrentSession : null;
+                if (cur != null && !string.IsNullOrEmpty(cur.OpponentSteamId) && !string.IsNullOrEmpty(msg))
+                {
+                    string preferred = PcsrDisplayName.Resolve(cur.OpponentSteamId, cur.OpponentName);
+                    if (!string.IsNullOrEmpty(preferred) && !string.Equals(preferred, cur.OpponentName, StringComparison.Ordinal))
+                    {
+                        if (!string.IsNullOrEmpty(cur.OpponentName)) msg = MapRevealMask.ReplaceToken(msg, cur.OpponentName, preferred);
+                        cur.OpponentName = preferred;
+                    }
+                    // 昵称已知时额外把房里 Participant.PlayerName (Steam 名) 一并替换
+                    RaceInfo race = RankedPeak.Services.RaceService.Instance != null
+                        ? RankedPeak.Services.RaceService.Instance.CurrentRace : null;
+                    if (race != null && race.Participants != null)
+                    {
+                        for (int i = 0; i < race.Participants.Count; i++)
+                        {
+                            RaceParticipant p = race.Participants[i];
+                            if (p == null || p.SteamId != cur.OpponentSteamId) continue;
+                            if (!string.IsNullOrEmpty(p.PlayerName) && p.PlayerName != preferred)
+                            {
+                                msg = MapRevealMask.ReplaceToken(msg, p.PlayerName, preferred);
+                            }
+                            break;
+                        }
+                    }
+                }
                 // 练习期间的状态由游戏内 PracticeHud 承担, 面板只反映排位状态机
                 _lblStatus.text = mc != null
-                    ? CsrLoc.T("hud.status", mc.StatusMessage)
+                    ? CsrLoc.T("hud.status", msg)
                     : CsrLoc.T("status.not_ready");
             }
             if (_lblEnv != null && mc != null)
@@ -389,6 +425,9 @@ namespace PeakCSR
             bool inMatch = state == CsMatchState.LoadingLevel
                 || state == CsMatchState.Countdown
                 || state == CsMatchState.Running;
+            // 投降按钮 60 秒解锁提示
+            bool canForfeit = mc != null && mc.CanForfeitNow;
+            int forfeitRemain = mc != null ? mc.ForfeitUnlockRemainingSeconds : 0;
             // 赛前等待期也保留换图区, 让玩家知道这功能存在, 只是暂时不可用
             bool showRerollZone = inMatch || state == CsMatchState.WaitingOpponent;
 
@@ -415,6 +454,21 @@ namespace PeakCSR
             UiKit.SetActive(_btnDrawAccept, drawVoting);
             UiKit.SetActive(_btnDrawDecline, drawVoting);
             UiKit.SetActive(_btnForfeit, inMatch);
+            if (_btnForfeit != null)
+            {
+                if (inMatch && !canForfeit)
+                {
+                    PeakWindowStyle.SetPillText(_btnForfeit, forfeitRemain > 0
+                        ? CsrLoc.T("hud.btn.forfeit_unlock", forfeitRemain)
+                        : CsrLoc.T("hud.btn.forfeit_locked"));
+                    _btnForfeit.interactable = false;
+                }
+                else
+                {
+                    PeakWindowStyle.SetPillText(_btnForfeit, CsrLoc.T("hud.btn.forfeit"));
+                    _btnForfeit.interactable = inMatch;
+                }
+            }
 
             if (voting)
             {
