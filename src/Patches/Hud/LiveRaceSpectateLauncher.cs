@@ -17,7 +17,9 @@ namespace PeakCSR
         {
             try
             {
-                CustomRunModal.OpenRace();
+                ChatInputEscapeCapture.InternalOpenAllowed = true;
+                try { CustomRunModal.OpenRace(); }
+                finally { ChatInputEscapeCapture.InternalOpenAllowed = false; }
                 // 已在房间里时原版会显示当前房间面板, 不强改视图
                 if (RaceService.Instance != null && RaceService.Instance.CurrentRace != null) return true;
                 if (!Resolve()) return false;
@@ -28,6 +30,8 @@ namespace PeakCSR
                 catch { joinEntry = Enum.ToObject(_viewField.FieldType, 2); }
                 _viewField.SetValue(modal, joinEntry);
                 if (_refreshDisplay != null) _refreshDisplay.Invoke(modal, null);
+                // 若刷新前已在 JoinEntry(_browserVisible 已是 true) 不触发自动清旧, 这里兜底再清一次并立即重拉
+                LobbyBrowserStaleness.ResetBrowserLoading((CustomRunModal)modal);
                 return true;
             }
             catch (Exception ex)
