@@ -26,6 +26,33 @@ namespace PeakCSR
             }
         }
 
+        public static string SelfSteamId
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(_cachedSteamId))
+                {
+                    try { _cachedSteamId = SteamIdentity.GetSteamId64() ?? ""; }
+                    catch { return ""; }
+                }
+                return _cachedSteamId;
+            }
+        }
+
+        // 活跃参赛选手数 (排除观战者与已移除成员; 原版 RunnerCount 未过滤 Removed)
+        public static int CountActiveRunners(RaceInfo race)
+        {
+            if (race == null || race.Participants == null) return 0;
+            int count = 0;
+            for (int i = 0; i < race.Participants.Count; i++)
+            {
+                RaceParticipant p = race.Participants[i];
+                if (p == null || p.Removed || p.IsSpectator) continue;
+                count++;
+            }
+            return count;
+        }
+
         // 房间是不是本版本的 PCSR 房: AutoEndMs 编了赛制魔数
         public static bool IsPcsrRoom()
         {
@@ -81,6 +108,36 @@ namespace PeakCSR
                 if (svc != null && svc.IsSpectator) return true;
                 SpectatorService spec = SpectatorService.Instance;
                 return spec != null && spec.Active;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // 是否正在观看一场仍然有效进行中的对局 (用于 Presence 上报, 排除已结算/无活跃选手的死房间)
+        public static bool IsEffectivelyWatchingLiveRace()
+        {
+            try
+            {
+                if (!IsWatchingOthers()) return false;
+                RaceInfo race = CurrentRace;
+                if (race == null) return false;
+                string st = race.Status ?? "";
+                if (st != "running" && st != "countdown" && st != "loading") return false;
+
+                // 场上至少还有一名未退赛/未完赛/未掉线的活跃选手 (刚完赛瞬间到 finished 广播前可容忍宽限, 由 finished 状态最终收敛)
+                if (race.Runners != null)
+                {
+                    foreach (RaceParticipant p in race.Runners)
+                    {
+                        if (p == null || p.IsSpectator || p.Removed) continue;
+                        if (p.State == "dnf" || p.State == "disconnected") continue;
+                        if (p.State == "finished") continue;
+                        return true;
+                    }
+                }
+                return false;
             }
             catch
             {
