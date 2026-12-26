@@ -10,8 +10,10 @@ namespace PeakCSR
     // 口径统一: 全部字段都是"人数"语义, 一个 2 人房里的两个玩家算 2 人
     public class CsrQueueStats
     {
-        // 正在玩 PCSR 的总人数 (匹配中 + 激战中 + 观战中)
+        // 当前实时在线总人数 (在大厅 + 匹配中 + 激战中 + 观战中)
         public int OnlinePlayers;
+        // 在大厅人数 (在线但未在排队/激战/观战, 含主菜单与结算页)
+        public int LobbyPlayers;
         // 匹配中人数 (还在 lobby 等对手, 含自己)
         public int WaitingPlayers;
         // 激战中人数 (已开打/载图/倒计时的房内玩家, 含自己)
@@ -130,6 +132,7 @@ namespace PeakCSR
         public void ResetToSelf(int online, int waiting, int active)
         {
             OnlinePlayers = online;
+            LobbyPlayers = 0;
             WaitingPlayers = waiting;
             ActivePlayers = active;
             SpectatingPlayers = 0;
