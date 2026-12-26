@@ -22,9 +22,6 @@ namespace PeakCSR
         public BepInEx.Configuration.ConfigEntry<bool> PreferChineseUi;
         public BepInEx.Configuration.ConfigEntry<string> CloudApiUrl;
         public BepInEx.Configuration.ConfigEntry<bool> VerboseHttpLog;
-        // RANKED 后端改道: 把 followme-peak 的 HTTPS/WSS 转到我们自己的中转
-        public BepInEx.Configuration.ConfigEntry<bool> RankedRelayEnabled;
-        public BepInEx.Configuration.ConfigEntry<string> RankedRelayUrl;
         // 云端接入点策略, 手册设置页可实时切换
         public BepInEx.Configuration.ConfigEntry<int> CloudEndpointMode;
 
@@ -37,6 +34,17 @@ namespace PeakCSR
         public BepInEx.Configuration.ConfigEntry<bool> EnableTips;
         // 主播模式: HUD 里对手 ID 换别名, 只动本地显示
         public BepInEx.Configuration.ConfigEntry<bool> StreamerMode;
+        // 全服聊天室与播报
+        public BepInEx.Configuration.ConfigEntry<bool> EnableGlobalChat;
+        public BepInEx.Configuration.ConfigEntry<bool> EnableGlobalChatSfx;
+        public BepInEx.Configuration.ConfigEntry<bool> EnableGlobalHighlightDisplay;
+        public BepInEx.Configuration.ConfigEntry<bool> EnableShareHighlights;
+        // 观战体验设置
+        public BepInEx.Configuration.ConfigEntry<float> SpectatorDefaultAttachDistance;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorHideGhostAtZeroDistance;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorFirstPersonLook;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorSyncNativeHud;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorHudStaminaSfx;
 
 #if PCSR_DEV
         // 日志窗口: 启动游戏时自动拉一个独立终端实时 tail BepInEx/LogOutput.log
@@ -60,14 +68,21 @@ namespace PeakCSR
             PreferChineseUi = _config.PreferChineseUi;
             CloudApiUrl = _config.CloudApiUrl;
             VerboseHttpLog = _config.VerboseHttpLog;
-            RankedRelayEnabled = _config.RankedRelayEnabled;
-            RankedRelayUrl = _config.RankedRelayUrl;
             CloudEndpointMode = _config.CloudEndpointMode;
             EnableSfx = _config.EnableSfx;
             SfxVolume = _config.SfxVolume;
             EnablePbToast = _config.EnablePbToast;
             EnableTips = _config.EnableTips;
             StreamerMode = _config.StreamerMode;
+            EnableGlobalChat = _config.EnableGlobalChat;
+            EnableGlobalChatSfx = _config.EnableGlobalChatSfx;
+            EnableGlobalHighlightDisplay = _config.EnableGlobalHighlightDisplay;
+            EnableShareHighlights = _config.EnableShareHighlights;
+            SpectatorDefaultAttachDistance = _config.SpectatorDefaultAttachDistance;
+            SpectatorHideGhostAtZeroDistance = _config.SpectatorHideGhostAtZeroDistance;
+            SpectatorFirstPersonLook = _config.SpectatorFirstPersonLook;
+            SpectatorSyncNativeHud = _config.SpectatorSyncNativeHud;
+            SpectatorHudStaminaSfx = _config.SpectatorHudStaminaSfx;
 #if PCSR_DEV
             LogWindowAutoOpen = _config.LogWindowAutoOpen;
             LogWindowFilterPeakCsr = _config.LogWindowFilterPeakCsr;
@@ -113,6 +128,8 @@ namespace PeakCSR
             store.Load(record, ModConfig.DefaultInitialElo);
             PlayerProfileBridge profile = new PlayerProfileBridge(record, store);
             HookVanillaRatingSeed(profile);
+            // 原版积分恢复直连官方后, 启动早期 Steam 未就绪导致的首次拉取失败在这里延迟补刷一次
+            StartCoroutine(RefreshVanillaRatingForSeedRoutine(profile));
 
             // 对局编排: 双轨 Tick 管道由本组件驱动
             _coordinator = new MatchCoordinator(new RankedPeakGateway(), profile);
@@ -154,6 +171,8 @@ namespace PeakCSR
             go.AddComponent<CountdownSfxDriver>();
             // 开赛倒计时期间预测本局宝石分布并播报, 同时写入会话供上报
             go.AddComponent<SeedTypeDriver>();
+            // 开赛倒数之前, 在屏幕中央说明文字下方横排展示四群系宝石图标
+            go.AddComponent<GemCountdownOverlay>();
             // 开赛倒计时第一刻播一条游戏本体冷知识 (词库可在 config 里手改)
             // 词库只在这里做一次内存加载: 它会往 config 目录释放可编辑副本
             VanillaTipCatalog.EnsureLoaded();
@@ -162,6 +181,29 @@ namespace PeakCSR
             go.AddComponent<PlayerChatNotify>();
             // PB 突破 toast HUD (宿主常驻, 有突破才显形)
             PbBreakToast.Ensure();
+            // 行为惩罚状态与提示条 / 通知中心
+            go.AddComponent<BehaviorPenaltyService>();
+            BehaviorPenaltyToast.Ensure();
+            go.AddComponent<NotificationCenter>();
+
+            // 高优横幅通告 / 全服聊天室 / 双频道聊天控制 / 赛后高光与版本提醒
+            BroadcastNoticeToast.Ensure();
+            LobbyChatService chatSvc = go.AddComponent<LobbyChatService>();
+            go.AddComponent<LiveChatChannelController>();
+            LobbyHighlightService highlightSvc = go.AddComponent<LobbyHighlightService>();
+            VersionNoticeBridge.Ensure(go);
+            // 观战分段真实边沿记录器 (避免中途进观战把旧篝火全部填成加入时刻)
+            go.AddComponent<SpectatorSplitLedgerDriver>();
+            // 房间归属路由宿主: Join/Spectate 未知房号探测 + 原版大厅双源合并协程宿主
+            go.AddComponent<RankedRoomRouteHost>();
+            LiveChatChannelController.TryApplyOutsideRaceConfigOnce();
+            chatSvc.OnServerAnnounce += delegate (string title, string msg, bool sound, float dur)
+            {
+                string tag = CsrLoc.T("broadcast.tag.notice");
+                string plain = msg.Length > 90 ? msg.Substring(0, 90) + "…" : msg;
+                BroadcastNoticeToast.Enqueue("srv:" + System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    tag, title, plain, EscapeRichChat(msg), dur, sound, false);
+            };
 
             // UI 宿主 (旧 IMGUI PeakCsrHud 已删除, F10 热键统一在本组件 Update 处理)
             go.AddComponent<PcsrMenuWindow>();
@@ -254,6 +296,8 @@ namespace PeakCSR
             PhotonRoomOwnershipGate.Tick();
             // 观战态巡检: 参赛视角下残留的观战态强制清理
             SpectatorStateGuard.Tick();
+            // 观战 HUD 道具燃料采样上报
+            SpectatorFuelSync.TickSender();
 
 #if PCSR_DEV
             // Ctrl + 主键 组合触发, 避免与游戏内普通按键冲突
@@ -326,6 +370,22 @@ namespace PeakCSR
             }
         }
 
+        private System.Collections.IEnumerator RefreshVanillaRatingForSeedRoutine(PlayerProfileBridge profile)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                yield return new UnityEngine.WaitForSecondsRealtime(i == 0 ? 6f : 15f);
+                if (profile == null || profile.Record == null || profile.Record.SeededFromVanilla) yield break;
+                if (profile.Record.Wins > 0 || profile.Record.Losses > 0 || profile.Record.Draws > 0) yield break;
+                try
+                {
+                    RankedPeak.Services.RatingService svc = RankedPeak.Services.RatingService.Instance;
+                    if (svc != null && !svc.IsLoading && !svc.IsLoaded) svc.RefreshRating();
+                }
+                catch { }
+            }
+        }
+
         private void OnVanillaRatingUpdated(PlayerProfileBridge profile, RankedPeak.Models.PlayerRating rating)
         {
             PlayerRecord rec = profile.Record;
@@ -344,6 +404,12 @@ namespace PeakCSR
             EventBus.PublishRatingChanged();
         }
 
+        private static string EscapeRichChat(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            return raw.Replace("<", "‹").Replace(">", "›");
+        }
+
         private void OnDestroy()
         {
 #if PCSR_DEV
@@ -355,6 +421,8 @@ namespace PeakCSR
             FlagSprites.Clear();
             // 手册内二维码图片同理
             QrSprites.Clear();
+            // 倒计时宝石图标 Sprite 同理
+            GemSprites.Clear();
             if (_coordinator != null)
             {
                 _coordinator.Dispose();
