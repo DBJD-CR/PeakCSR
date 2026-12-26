@@ -40,9 +40,6 @@ namespace PeakCSR
         // 排查期打开: 每次云端 GET/POST 都打一行耗时与字节数
         public readonly ConfigEntry<bool> VerboseHttpLog;
 
-        // RANKED 后端改道开关与中转基址 (留空则不改道, 恢复 RANKED 原生行为)
-        public readonly ConfigEntry<bool> RankedRelayEnabled;
-        public readonly ConfigEntry<string> RankedRelayUrl;
 
         // ===== 云端接入点策略 =====
         // 0 = 自动 (官方优先中转 -> Cloudflare 直连, 默认)
@@ -80,6 +77,24 @@ namespace PeakCSR
         // 只改本地 HUD 显示: 对手 ID 一律换成随机化名, 数据本体与战报上报完全不动
         public readonly ConfigEntry<bool> StreamerMode;
 
+        // ===== 全服聊天室与高优播报 =====
+        public readonly ConfigEntry<bool> EnableGlobalChat;
+        public readonly ConfigEntry<bool> EnableGlobalChatSfx;
+        public readonly ConfigEntry<bool> EnableGlobalHighlightDisplay;
+        public readonly ConfigEntry<bool> EnableShareHighlights;
+
+        // ===== 观战体验 =====
+        // 进入观战/切人/切回附着时的默认视距 (默认 9, 可设 0 第一人称或 1~80)
+        public readonly ConfigEntry<float> SpectatorDefaultAttachDistance;
+        // 第一视角 (零视距) 时是否隐藏被跟随选手幽灵的头部、身体与帽饰 (默认开启; 手持道具/背包等其余部分照常画出)
+        public readonly ConfigEntry<bool> SpectatorHideGhostAtZeroDistance;
+        // 视距滚到 0 时是否采用被观战选手的视角朝向 (默认关闭, 实时生效)
+        public readonly ConfigEntry<bool> SpectatorFirstPersonLook;
+        // 观战态原生 HUD (状态条/额外体力/道具栏) 是否同步被观战选手 (实验性, 默认关闭)
+        public readonly ConfigEntry<bool> SpectatorSyncNativeHud;
+        // 同步原生 HUD 时是否播放被观战选手的低体力提示音 (默认开启)
+        public readonly ConfigEntry<bool> SpectatorHudStaminaSfx;
+
         public ModConfig(ConfigFile file)
         {
             ToggleMenuKey = file.Bind("General", "ToggleMenuKey", KeyCode.F10, "开关 PeakCSR 1v1 排位面板快捷键");
@@ -90,12 +105,6 @@ namespace PeakCSR
 
             VerboseHttpLog = file.Bind("Cloud", "VerboseHttpLog", false,
                 "true = 每次云端请求都打印耗时/状态码/字节数 (排查中转问题时才开, 平时保持 false 免得刷屏)");
-
-            // RANKED 后端改道: 默认开启, 只在 URL 命中 followme-peak 时才生效
-            RankedRelayEnabled = file.Bind("Ranked", "RelayEnabled", true,
-                "true = 把 RANKED 自己后端的请求改走中转地址 (国内直连 followme-peak 会失败时用它)");
-            RankedRelayUrl = file.Bind("Ranked", "RelayUrl", DefaultRankedRelayUrl,
-                "RANKED 后端中转基址。留空或关闭则不改道, 恢复 RANKED 原生行为");
 
             CloudEndpointMode = file.Bind("Cloud", "EndpointMode", EndpointAuto,
                 new ConfigDescription(
@@ -168,6 +177,28 @@ namespace PeakCSR
 
             StreamerMode = file.Bind("Privacy", "StreamerMode", false,
                 "true = 主播模式: 游戏内 HUD 里对手的 ID 一律替换成随机化名 (童子军#XXXX), 只影响本地显示, 不影响战绩与上报");
+
+            EnableGlobalChat = file.Bind("ChatRoom", "EnableGlobalChat", true,
+                "true = 启用全服大厅聊天室 (主菜单与对局中均可通过左下角聊天框顶部频道按钮或 Tab 键切换)");
+            EnableGlobalChatSfx = file.Bind("ChatRoom", "EnableGlobalChatSfx", true,
+                "true = 启用大厅聊天提示音 (他人发言、高光播报提示音)");
+            EnableGlobalHighlightDisplay = file.Bind("ChatRoom", "EnableGlobalHighlightDisplay", true,
+                "true = 在全服聊天频道显示全服高光播报");
+            EnableShareHighlights = file.Bind("ChatRoom", "EnableShareHighlights", true,
+                "true = 允许将我打出的高光对局结果上报到全服播报");
+
+            SpectatorDefaultAttachDistance = file.Bind("Spectator", "DefaultAttachDistance", 9f,
+                new ConfigDescription(
+                    "进入观战/切换选手/切回附着时的默认视距 (0 = 第一人称视角, 9 = 默认跟随距离, 可设 0~80)",
+                    new AcceptableValueRange<float>(0f, 80f)));
+            SpectatorHideGhostAtZeroDistance = file.Bind("Spectator", "HideGhostAtZeroDistance", true,
+                "true = 第一视角 (零视距) 时只隐藏被跟随选手幽灵的头部和身体防止挡视线; false = 不隐藏, 完整画出该选手");
+            SpectatorFirstPersonLook = file.Bind("Spectator", "FirstPersonLookAtZeroDistance", false,
+                "true = 观战视距滚到 0 (第一人称档位) 时相机朝向实时跟随被观战选手的视角朝向; false = 仍由鼠标自由控制朝向");
+            SpectatorSyncNativeHud = file.Bind("Spectator", "SyncNativeHud", false,
+                "实验性: true = 观战时游戏原生体力条/额外体力条/状态图标/道具栏同步显示当前跟随选手的实时状态");
+            SpectatorHudStaminaSfx = file.Bind("Spectator", "HudStaminaSfx", true,
+                "true = 同步原生 HUD 时播放被观战选手的低体力提示音 (增强沉浸感)");
         }
     }
 }
