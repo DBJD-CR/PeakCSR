@@ -261,6 +261,8 @@ type rankedRoom struct {
 	nextSlot          int
 	looks             map[int]string
 	placed            map[int]map[string]rankedPlacedItem
+	worldState        map[int]*worldSlotBucket
+	lastWorldResyncAt time.Time
 	closed            bool
 }
 
@@ -292,6 +294,10 @@ func (r *rankedRoom) markRemovedLocked(p *rankedParticipant, now time.Time) {
 	p.lastFields = [14][]byte{}
 	delete(r.looks, p.slot)
 	delete(r.placed, p.slot)
+	if _, hadWorld := r.worldState[p.slot]; hadWorld {
+		delete(r.worldState, p.slot)
+		broadcastWorldToSpectatorsCore(r, makeWorldDownFrame(worldMsgClear, p.slot, nil), "")
+	}
 	if c := r.conns[p.steamID]; c != nil {
 		delete(r.conns, p.steamID)
 		// 给 writeLoop 留一点时间把已入队的 kicked 帧发出去再断连
@@ -590,6 +596,7 @@ type RankedHub struct {
 	rooms    map[string]*rankedRoom
 	archived map[string]*rankedHubArchive
 	profiles *ProfileCache
+	traffic  *TrafficGuard
 	nowFn    func() time.Time
 	stop     chan struct{}
 	done     chan struct{}
@@ -646,6 +653,7 @@ func (h *RankedHub) runLoop() {
 			h.mu.Lock()
 			now := h.nowFn()
 			for _, r := range h.rooms {
+				r.pruneWorldStateLocked(now)
 				h.advanceRoomLocked(r, now)
 			}
 			for code, a := range h.archived {
@@ -1700,6 +1708,10 @@ func (h *RankedHub) AttachLive(code, steamID, name string, ws *wsConn) (*rankedC
 	// 中途加入的观战者/重连客户端: 立即补发各参赛者当前最新字段的合成帧,
 	// 避免差分帧里"暂时未变化"的字段 (如进度) 长时间停留在初始 0
 	sendPrimingFramesLocked(r, c)
+	// 已处于观战态的重连连接: 同步补发当前世界实体桶, 不必等下一次 Resync
+	if r.connIsSpectatorLocked(c) {
+		h.replayWorldBucketsLocked(r, c)
+	}
 	go c.writeLoop()
 	h.broadcastJoinedLocked(r)
 	return c, nil
@@ -1719,8 +1731,7 @@ func (h *RankedHub) Disconnect(c *rankedConn) {
 		return
 	}
 	delete(r.conns, c.steamID)
-	delete(r.looks, c.slot)
-	delete(r.placed, c.slot)
+	// WS 抖动重连时保留 looks 与 placed 缓存, 避免重连后 hello 回放空放置物列表导致已拉绳索消失
 	r.updatedAt = h.nowFn()
 	// 不在这里发 sys leave: WS 抖动会自动重连, 只有 HTTP leave/kick 才算真的离房
 	h.broadcastGoneLocked(r, c.slot)
@@ -1767,8 +1778,10 @@ func (h *RankedHub) HandleText(c *rankedConn, payload []byte) {
 			payload["sp"] = true
 		}
 		if b, err := json.Marshal(payload); err == nil {
-			// 观战者发言只发给观战者, 选手不可见; 选手发言发给全部 (含观战者)
-			r.broadcastChatLocked(b, fromSpec)
+			// 观战者普通发言只发给观战者; PCSR 内部协议包 (如 SPLIT_Q / SEEDTYPE_Q) 需透传给选手,
+			// 客户端聊天渲染层会静默过滤 __PCSR1V1| 前缀, 不会污染选手聊天框
+			isProtocol := strings.HasPrefix(text, "__PCSR1V1|")
+			r.broadcastChatLocked(b, fromSpec && !isProtocol)
 		}
 	case "look":
 		d := sanitizeShortText(env.D, 512)
@@ -1812,6 +1825,8 @@ func (h *RankedHub) HandleText(c *rankedConn, payload []byte) {
 			// 刚切到观战态: 补发当前完整字段, 避免幽灵位置/进度等字段等下一次变化才出现
 			if c.spectating {
 				sendPrimingFramesLocked(r, c)
+				h.replayWorldBucketsLocked(r, c)
+				h.requestWorldResyncFromRacersLocked(r, c)
 			}
 		}
 	}
@@ -1973,7 +1988,33 @@ func makeRankedBundle(slot int, payload []byte) []byte {
 	return b
 }
 
+func (h *RankedHub) requestWorldResyncFromRacersLocked(r *rankedRoom, except *rankedConn) {
+	if r == nil {
+		return
+	}
+	now := h.nowFn()
+	// 全房间 3 秒内最多触发一次选手全量重发, 防止多个观战者频繁请求或恶意刷包导致流量洪峰
+	if !r.lastWorldResyncAt.IsZero() && now.Sub(r.lastWorldResyncAt) < worldResyncMinInterval {
+		return
+	}
+	r.lastWorldResyncAt = now
+	req := []byte{worldSyncMagic, worldMsgResync}
+	for _, rc := range r.conns {
+		if rc == nil || rc == except {
+			continue
+		}
+		// 只发给参赛选手, 不把 Resync 请求发给其它观战连接
+		if r.connIsSpectatorLocked(rc) {
+			continue
+		}
+		rc.trySendBinary(req)
+	}
+}
+
 func (h *RankedHub) HandleBinary(c *rankedConn, raw []byte) {
+	if h.HandleWorldBinary(c, raw) {
+		return
+	}
 	full, stripped, info, ok := decodeAndFilterSample(raw)
 	if !ok {
 		return
