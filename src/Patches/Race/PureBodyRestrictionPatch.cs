@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using HarmonyLib;
 using Peak;
 using Photon.Pun;
@@ -105,14 +106,28 @@ namespace PeakCSR
     }
 
     // 所有带护符组件的物品: 纯体术下禁止主副操作, 但拾取与放进雕像不受影响
+    internal static class AmuletLookupCache
+    {
+        private static readonly Dictionary<Item, bool> HasAmulet = new Dictionary<Item, bool>();
+
+        public static bool IsAmulet(Item item)
+        {
+            bool result;
+            if (HasAmulet.TryGetValue(item, out result)) return result;
+            result = item != null && item.GetComponent<AmuletBase>() != null;
+            if (HasAmulet.Count > 256) HasAmulet.Clear();
+            HasAmulet[item] = result;
+            return result;
+        }
+    }
+
     [HarmonyPatch(typeof(Item), "CanUsePrimary")]
     public static class PureBodyAmuletPrimaryUsePatch
     {
         public static bool Prefix(Item __instance, ref bool __result)
         {
             if (!PureBodyPolicy.IsActive()) return true;
-            if (__instance == null) return true;
-            if (__instance.GetComponent<AmuletBase>() == null) return true;
+            if (__instance == null || !AmuletLookupCache.IsAmulet(__instance)) return true;
             __result = false;
             return false;
         }
@@ -124,8 +139,7 @@ namespace PeakCSR
         public static bool Prefix(Item __instance, ref bool __result)
         {
             if (!PureBodyPolicy.IsActive()) return true;
-            if (__instance == null) return true;
-            if (__instance.GetComponent<AmuletBase>() == null) return true;
+            if (__instance == null || !AmuletLookupCache.IsAmulet(__instance)) return true;
             __result = false;
             return false;
         }
