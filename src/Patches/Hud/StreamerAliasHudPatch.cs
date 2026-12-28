@@ -647,6 +647,10 @@ namespace PeakCSR
     public static class TimerPanelAliasPatch
     {
         private static AccessTools.FieldRef<NativeTimerPanel, TextMeshProUGUI> _metaLabel;
+        private static string _lastRaw;
+        private static string _lastMasked;
+        private static string _lastRoomCode;
+        private static bool _lastAlias;
 
         public static void Postfix(NativeTimerPanel __instance)
         {
@@ -665,10 +669,20 @@ namespace PeakCSR
                 string raw = label.text;
                 if (string.IsNullOrEmpty(raw)) return;
 
-                string masked = HudAlias.MaskText(raw, race);
+                string masked = _lastMasked;
+                string code = race.InviteCode;
+                if (!string.Equals(raw, _lastRaw, StringComparison.Ordinal) || masked == null
+                    || _lastRoomCode != code || _lastAlias != HudAlias.Enabled)
+                {
+                    masked = HudAlias.MaskText(raw, race);
+                    _lastRaw = raw;
+                    _lastMasked = masked;
+                    _lastRoomCode = code;
+                    _lastAlias = HudAlias.Enabled;
+                }
                 if (masked != null && !string.Equals(raw, masked, StringComparison.Ordinal))
                 {
-                    label.text = masked;
+                    if (label.text != masked) label.text = masked;
                 }
             }
             catch (Exception ex)
