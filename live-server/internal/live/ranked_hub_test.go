@@ -567,6 +567,17 @@ func TestRankedSysBroadcastAndSpectatorChatIsolation(t *testing.T) {
 		t.Fatalf("spectator chat leaked to player: %v", hostMsgs)
 	}
 
+	// 观战者内部协议请求 (SPLIT_Q): 必须透传给选手, 且不带普通聊天语义干扰 (客户端自行过滤前缀)
+	hub.HandleText(specC, []byte(`{"t":"chat","m":"__PCSR1V1|SPLIT_Q"}`))
+	specMsgs = drain(specC)
+	hostMsgs = drain(hostC)
+	if len(hostMsgs) != 1 || strings.Index(hostMsgs[0], "__PCSR1V1|SPLIT_Q") < 0 {
+		t.Fatalf("spectator protocol query should reach player: %v", hostMsgs)
+	}
+	if len(specMsgs) != 1 {
+		t.Fatalf("spectator should still receive own protocol echo: %v", specMsgs)
+	}
+
 	// 选手发言: 双方都要收到, 且不带观战标记
 	hub.HandleText(hostC, []byte(`{"t":"chat","m":"from player"}`))
 	specMsgs = drain(specC)
