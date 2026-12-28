@@ -160,9 +160,41 @@ namespace PeakCSR
             _card = new MatchReportCard(body);
 
             Button closeBtn = PeakWindowStyle.CreatePill(body, "ReportCloseBottom", CsrLoc.T("post.btn.close"),
-                (MatchReportCard.WindowWidth - 240f) / 2f, MatchReportCard.FooterButtonY, 240f, MatchReportCard.FooterButtonHeight, 18f);
+                (MatchReportCard.WindowWidth - 240f) / 2f + 125f, MatchReportCard.FooterButtonY, 240f, MatchReportCard.FooterButtonHeight, 18f);
             closeBtn.onClick.AddListener(new UnityAction(Close));
             LocalizedTextBinder.BindPill(closeBtn, "post.btn.close");
+
+            Button replayBtn = PeakWindowStyle.CreatePill(body, "ReportWatchReplay",
+                CsrLoc.Current == CsrLanguage.ZhCn ? "观看 3D 回放" : "Watch 3D Replay",
+                (MatchReportCard.WindowWidth - 240f) / 2f - 245f, MatchReportCard.FooterButtonY, 240f, MatchReportCard.FooterButtonHeight, 18f);
+            PeakWindowStyle.SetPillSelected(replayBtn, true);
+            replayBtn.onClick.AddListener(new UnityAction(() =>
+            {
+                try
+                {
+                    if (_entry == null) return;
+                    string code = (_entry.InviteCode ?? "").Trim().ToUpperInvariant();
+                    string matchKey = !string.IsNullOrEmpty(_entry.MatchKey) ? _entry.MatchKey : (code + "|" + _entry.Seed);
+                    // 只有本地已有完整双人包才直接本地播放; 半轨走下载页补齐第二人视角
+                    if (ReplayLocalLibrary.HasCompleteLocal(matchKey))
+                    {
+                        ReplayLocalLibrary.Entry local = ReplayLocalLibrary.Find(matchKey);
+                        ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(System.IO.File.ReadAllBytes(local.FullPath));
+                        Close();
+                        if (PcsrMenuWindow.Instance != null && PcsrMenuWindow.Instance.IsOpen) PcsrMenuWindow.Instance.Close();
+                        ReplayPlaybackService.StartReplay(pkg);
+                        if (!string.IsNullOrEmpty(ReplayPlaybackService.LastLaunchError))
+                            PcsrLog.LogWarning("[PeakCSR] 回放启动未成功: " + ReplayPlaybackService.LastLaunchError);
+                        return;
+                    }
+                    ReplayLibraryView.ShowWindow(matchKey);
+                }
+                catch (System.Exception ex)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 观看 3D 回放按钮异常: " + ex.Message);
+                    try { ReplayLibraryView.ShowWindow(_entry != null ? _entry.MatchKey : ""); } catch { }
+                }
+            }));
 
             _root.gameObject.SetActive(false);
         }
