@@ -314,11 +314,15 @@ Common options are built directly into the in-game **`PCSR Manual → Mod Settin
 | General | `[Privacy]` | `StreamerMode` | `false` | Streamer Mode: replace opponent IDs on HUD with randomized aliases locally |
 | General | `[Audio]` | `EnableSfx` | `true` | Enable custom PCSR sound effects |
 | General | `[Audio]` | `SfxVolume` | `0.8` | Global volume multiplier for PCSR sound effects (`0.0 ~ 1.0`), multiplied with the game's master SFX slider |
-| Spectator Settings | `[Spectator]` | `DefaultAttachDistance` | `9` | Default Attach Distance: initial camera distance when entering spectator mode, switching racers with `Tab`, or re-attaching with `F` range `0 ~ 80` |
-| Spectator Settings | `[Spectator]` | `HideGhostAtZeroDistance` | `true` | Hide Head & Body in First Person: when `true`, at zero zoom hides the followed racer's head, body and hat cosmetics while held items and backpack stay drawn; when `false`, renders the full model |
-| Spectator Settings | `[Spectator]` | `FirstPersonLookAtZeroDistance` | `false` | Zero-Zoom First-Person Look: at zoom distance `0`, smoothly adopts the followed racer's live look direction and suppresses mouse look; zooming out restores free mouse look |
-| Spectator Settings | `[Spectator]` | `SyncNativeHud` | `false` | Sync Native HUD (Experimental): while attached, mirrors the followed racer's stamina, extra stamina, afflictions, and hotbar/backpack onto the game's native HUD |
+| Spectator Settings | `[Spectator]` | `DefaultAttachDistance` | `0` | Default Attach Distance: initial camera distance when entering spectator mode, switching racers with `Tab`, or re-attaching with `F` range `0 ~ 80`; `0` attaches in first person |
+| Spectator Settings | `[Spectator]` | `FirstPersonLookAtZeroDistance` | `true` | Zero-Zoom First-Person Look: at zoom distance `0`, smoothly adopts the followed racer's live look direction and suppresses mouse look; zooming out restores free mouse look |
+| Spectator Settings | `[Spectator]` | `FirstPersonItemOpacity` | `1` | First-Person Held Item Opacity: opacity of the followed racer's held item, rendered with original item materials |
+| Spectator Settings | `[Spectator]` | `SyncNativeHud` | `true` | Sync Native HUD: while attached, mirrors the followed racer's stamina, extra stamina, afflictions, and hotbar/backpack onto the game's native HUD |
 | Spectator Settings | `[Spectator]` | `HudStaminaSfx` | `true` | Spectator Low-Stamina Sound: plays the low-stamina alert sound when the followed racer runs out of stamina while native HUD sync is active |
+| Spectator Settings | `[Spectator]` | `WorldSyncEnabled` | `true` | Sync World Items & Structures: shows racers' dropped/placed items and opened luggage in spectator view |
+| Spectator Settings | `[Spectator]` | `PlacementShowAll` | `false` | Show All Racers' Placements: shows both racers' placements with slight per-slot tinting |
+| Spectator Settings | `[Spectator]` | `NumbHudMask` | `true` | Sync Numb HUD Mask: hides the native stamina bar and shows the mushroom hallucination overlay when the followed racer is Numb |
+| Spectator Settings | `[Spectator]` | `BlindWhiteout` | `false` | Sync Blind Whiteout: shows a whiteout overlay in attached first-person view when the followed racer is blinded (reduced by photosensitivity mode) |
 | Global Chat | `[ChatRoom]` | `EnableGlobalChat` | `true` | Connect to the global public lobby chat channel to chat live in menus or matches |
 | Global Chat | `[ChatRoom]` | `EnableGlobalChatSfx` | `true` | Play notification sounds for other players' global messages and highlights |
 | Global Chat | `[ChatRoom]` | `EnableGlobalHighlightDisplay` | `true` | Show highlight broadcasts in the Global channel |

@@ -314,11 +314,15 @@ PCSR 采用与原版 `PEAK RANKED` 完全一致的原生视觉语言（蓝白标
 | 常规 | `[Privacy]` | `StreamerMode` | `false` | 主播模式：HUD 中对手 ID 替换为随机化名，仅改本地显示 |
 | 常规 | `[Audio]` | `EnableSfx` | `true` | 启用 PCSR 模组内音效 |
 | 常规 | `[Audio]` | `SfxVolume` | `0.8` | PCSR 音效全局音量系数（`0.0 ~ 1.0`），与游戏原生音效滑条相乘 |
-| 观战设置 | `[Spectator]` | `DefaultAttachDistance` | `9` | 默认附着视距：进入观战、`Tab` 切人、`F` 切回附着时的初始视距，范围 `0 ~ 80` |
-| 观战设置 | `[Spectator]` | `HideGhostAtZeroDistance` | `true` | 第一视角隐藏玩家头身：开启后零视距只隐藏被跟随选手幽灵的头部、身体与帽饰，手持道具/背包等其余部分照常画出；关闭后不隐藏，完整画出该选手模型 |
-| 观战设置 | `[Spectator]` | `FirstPersonLookAtZeroDistance` | `false` | 零视距时使用第一人称朝向：观战视距滚到 `0` 时，相机朝向实时平滑跟随被观战选手的视角朝向并屏蔽鼠标转向，拉远恢复鼠标自由视角 |
-| 观战设置 | `[Spectator]` | `SyncNativeHud` | `false` | 同步原生 HUD（实验性）：附着跟随选手时，游戏原生体力条、额外体力条、异常状态与底部道具/背包栏同步显示该选手的实时状态 |
+| 观战设置 | `[Spectator]` | `DefaultAttachDistance` | `0` | 默认附着视距：进入观战、`Tab` 切人、`F` 切回附着时的初始视距，范围 `0 ~ 80`，`0` 为第一人称视角 |
+| 观战设置 | `[Spectator]` | `FirstPersonLookAtZeroDistance` | `true` | 零视距时使用第一人称朝向：观战视距滚到 `0` 时，相机朝向实时平滑跟随被观战选手的视角朝向并屏蔽鼠标转向，拉远恢复鼠标自由视角 |
+| 观战设置 | `[Spectator]` | `FirstPersonItemOpacity` | `1` | 第一视角手持道具透明度：被跟随选手手中道具的不透明度，使用道具原始材质绘制 |
+| 观战设置 | `[Spectator]` | `SyncNativeHud` | `true` | 同步原生 HUD：附着跟随选手时，游戏原生体力条、额外体力条、异常状态与底部道具/背包栏同步显示该选手的实时状态 |
 | 观战设置 | `[Spectator]` | `HudStaminaSfx` | `true` | 观战 HUD 低体力音效：同步原生 HUD 时，被跟随选手体力耗尽会在本机播放低体力提示音 |
+| 观战设置 | `[Spectator]` | `WorldSyncEnabled` | `true` | 同步场景物品与改造：观战时显示选手丢出/放置的道具与已开行李箱等 |
+| 观战设置 | `[Spectator]` | `PlacementShowAll` | `false` | 同时显示全部选手的放置物：开启后全场显示并按选手轻微混色区分 |
+| 观战设置 | `[Spectator]` | `NumbHudMask` | `true` | 同步麻木状态屏蔽：被跟随选手处于麻木时隐藏原生体力条并显示蘑菇幻觉层 |
+| 观战设置 | `[Spectator]` | `BlindWhiteout` | `false` | 同步致盲白光效果：被跟随选手被致盲时在第一人称附着视角显示白光遮罩（自动受游戏光敏保护减弱） |
 | 全服聊天室 | `[ChatRoom]` | `EnableGlobalChat` | `true` | 连接全服公共聊天室，在主菜单或对局中均可与全服玩家实时聊天 |
 | 全服聊天室 | `[ChatRoom]` | `EnableGlobalChatSfx` | `true` | 大厅他人发言和高光播报播放提示音 |
 | 全服聊天室 | `[ChatRoom]` | `EnableGlobalHighlightDisplay` | `true` | 在全服频道显示高光播报 |
