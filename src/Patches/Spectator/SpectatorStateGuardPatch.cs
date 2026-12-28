@@ -37,6 +37,8 @@ namespace PeakCSR
                 SpectatorClock.Forget();
                 SpectatorWindZonePatch.Forget();
                 SpectatorFollowZoomPatch.Forget();
+                try { SpectatorHeldItemOverride.ClearAll(); } catch { }
+                try { SpectatorWorldView.ClearAll(); } catch { }
 
                 SpectatorService svc = SpectatorService.Instance;
                 if (svc == null) return;
@@ -106,6 +108,8 @@ namespace PeakCSR
         // 无条件把观战改过的场景状态还原, 并把观战标志清零
         public static void ForceRestore(SpectatorService svc, string why)
         {
+            try { SpectatorHeldItemOverride.ClearAll(); } catch { }
+            try { SpectatorWorldView.ClearAll(); } catch { }
             if (svc == null) return;
 
             try
