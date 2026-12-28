@@ -79,6 +79,20 @@ namespace PeakCSR
             get { return _samples.Count > 0 && _foreignInjected; }
         }
 
+        // 只有处于 PCSR 对局内(含旁观)才需要采集调用栈, 普通原版/练习外场景零开销跳过
+        public static bool NeedsAudit
+        {
+            get
+            {
+                try
+                {
+                    if (PcsrLiveRaceGate.IsRacerView()) return true;
+                    return IsInsidePcsrMatch();
+                }
+                catch { return false; }
+            }
+        }
+
         // 观测入口: 只在实际生成了道具时调用
         public static void Observe(string rawName, string foreignCaller)
         {
@@ -166,6 +180,7 @@ namespace PeakCSR
             try
             {
                 if (__result == null || __result.Count == 0) return;
+                if (!ItemSpawnAudit.NeedsAudit) return;
                 string caller = ItemSpawnAuditCaller.Resolve();
                 for (int i = 0; i < __result.Count; i++)
                 {
@@ -209,6 +224,7 @@ namespace PeakCSR
             try
             {
                 if (views == null || views.Count == 0) return;
+                if (!ItemSpawnAudit.NeedsAudit) return;
                 string caller = ItemSpawnAuditCaller.Resolve();
                 for (int i = 0; i < views.Count; i++)
                 {
@@ -232,8 +248,27 @@ namespace PeakCSR
     {
         private static System.Reflection.Assembly _gameAssembly;
         private static System.Reflection.Assembly _selfAssembly;
+        private static int _resolveFrame = int.MinValue;
+        private static string _resolveCached;
 
         public static string Resolve()
+        {
+            try
+            {
+                // Spawner.SpawnItems 与 TrySpawnItems 等重载会嵌套命中同一批道具, 同帧共享一次调用栈解析
+                int frame = Time.frameCount;
+                if (frame == _resolveFrame) return _resolveCached;
+                _resolveFrame = frame;
+                _resolveCached = ResolveUncached();
+                return _resolveCached;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string ResolveUncached()
         {
             try
             {
