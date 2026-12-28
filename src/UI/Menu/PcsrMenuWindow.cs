@@ -55,9 +55,6 @@ namespace PeakCSR
         private MatchHistoryPanel _historyPanel;
         private LeaderboardPanel _boardPanel;
 
-        // 标题栏上的语言切换按钮
-        private TMPro.TextMeshProUGUI _langBtnLabel;
-        private Button _langBtn;
         // 收件箱按钮与未读红点
         private Button _inboxBtn;
         private GameObject _inboxRedDot;
@@ -208,9 +205,9 @@ namespace PeakCSR
             {
                 _window.Subtitle.text = CsrLoc.T("win.subtitle");
             }
-            if (_langBtnLabel != null)
+            if (_replaysBtn != null)
             {
-                _langBtnLabel.text = CsrLoc.Current == CsrLanguage.ZhCn ? "中文 / EN" : "EN / 中文";
+                PeakWindowStyle.SetPillText(_replaysBtn, CsrLoc.Current == CsrLanguage.ZhCn ? "回放库" : "Replays");
             }
             if (isOpen) RefreshAll();
         }
@@ -344,6 +341,7 @@ namespace PeakCSR
 
         private void BuildTitleBar()
         {
+            // 品牌字样与副标题完全保持 CreateWindow 原生位置不动; 右侧按钮保持原生坐标
             Button close = PeakWindowStyle.CreatePill(
                 _window.TitleBar, "BtnClose", "X",
                 WindowWidth - 14f - 72f, 20f, 48f, 42f, 24f);
@@ -357,7 +355,6 @@ namespace PeakCSR
             help.onClick.AddListener(new UnityAction(OnHelpClicked));
             LocalizedTextBinder.BindPill(help, "win.btn.help");
 
-            // 我的档案: 天梯表格只显示 Top N, 自己不在榜上时也要能进档案页改昵称
             Button profile = PeakWindowStyle.CreatePill(
                 _window.TitleBar, "BtnProfile", CsrLoc.T("win.btn.profile"),
                 WindowWidth - 14f - 72f - 12f - 178f - 12f - 178f, 20f, 178f, 42f, 19f);
@@ -365,23 +362,30 @@ namespace PeakCSR
             profile.onClick.AddListener(new UnityAction(OnMyProfileClicked));
             LocalizedTextBinder.BindPill(profile, "win.btn.profile");
 
-            // 收件箱按钮: 放在语言切换按钮旁边, 带未读红点
+            // 左侧按钮组 (原中文/EN 一带): 左「收件箱」右「回放库」, 均在副标题文字左侧不重叠
             Button inbox = PeakWindowStyle.CreatePill(
                 _window.TitleBar, "BtnInbox", CsrLoc.T("win.btn.inbox"),
-                250f + 110f + 8f, 20f, 128f, 42f, 18f);
+                224f, 20f, 124f, 42f, 18f);
             UiKit.TintOnBar(inbox);
             inbox.onClick.AddListener(new UnityAction(OnInboxClicked));
             LocalizedTextBinder.BindPill(inbox, "win.btn.inbox");
             _inboxBtn = inbox;
             BuildInboxRedDot(inbox);
 
-            // 语言切换 Pill: 紧挨左侧品牌标题
-            Button lang = PeakWindowStyle.CreatePill(
-                _window.TitleBar, "BtnLang", "中文 / EN", 250f, 20f, 110f, 42f, 19f);
-            UiKit.TintOnBar(lang);
-            lang.onClick.AddListener(new UnityAction(OnLangClicked));
-            _langBtn = lang;
-            _langBtnLabel = lang.GetComponentInChildren<TMPro.TextMeshProUGUI>(true);
+            Button replays = PeakWindowStyle.CreatePill(
+                _window.TitleBar, "BtnReplays", CsrLoc.Current == CsrLanguage.ZhCn ? "回放库" : "Replays",
+                356f, 20f, 120f, 42f, 18f);
+            UiKit.TintOnBar(replays);
+            replays.onClick.AddListener(new UnityAction(OnReplaysClicked));
+            _replaysBtn = replays;
+        }
+
+        private Button _replaysBtn;
+
+        private void OnReplaysClicked()
+        {
+            if (!ClickGuard.Allow("menu.replays", 1f)) return;
+            ReplayLibraryView.ShowWindow();
         }
 
         private void BuildInboxRedDot(Button host)
@@ -449,11 +453,6 @@ namespace PeakCSR
                 ((RectTransform)_inboxRedDot.transform).sizeDelta = new Vector2(sizeW, 22f);
                 if (_inboxDotInner != null) _inboxDotInner.sizeDelta = new Vector2(sizeW, 22f);
             }
-        }
-
-        private void OnLangClicked()
-        {
-            CsrLoc.ToggleLanguage();
         }
 
         // 手册是独立窗口, 这里只负责拉起, 不占用主窗口的 UI 树
