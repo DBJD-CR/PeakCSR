@@ -98,9 +98,10 @@ type OpponentHint struct {
 }
 
 type StaminaPayload struct {
-	Main  int            `json:"s"`
-	Extra int            `json:"ex,omitempty"`
-	Aff   map[string]int `json:"st,omitempty"`
+	Main      int            `json:"s"`
+	Extra     int            `json:"ex,omitempty"`
+	Aff       map[string]int `json:"st,omitempty"`
+	Invincible bool          `json:"inv,omitempty"` // 无敌/护符牛奶金盾状态 (旧客户端忽略)
 }
 
 // AffStatsPayload 是单名选手本局累计承受的异常状态总值与昏迷/死亡次数。
@@ -115,6 +116,7 @@ type ItemSlot struct {
 	Key     string `json:"k"`
 	Uses    int    `json:"u,omitempty"`
 	Percent *int   `json:"p,omitempty"`
+	Cook    int    `json:"c,omitempty"`
 }
 
 type InvPayload struct {
@@ -364,6 +366,41 @@ func sanitizeBiome(raw string) string {
 	return s
 }
 
+func biomeAdvanceRank(key string) int {
+	switch strings.ToUpper(strings.TrimSpace(key)) {
+	case "SHORE":
+		return 0
+	case "TROPICS", "ROOTS":
+		return 1
+	case "ALPINE", "MESA":
+		return 2
+	case "CALDERA", "GLOOM":
+		return 3
+	case "THE KILN", "KILN", "THE CITADEL", "CITADEL":
+		return 4
+	case "NADIR":
+		return 5
+	case "PEAK", "SUMMIT":
+		return 6
+	}
+	return -1
+}
+
+// advanceBiome 只允许群系标识沿主山槽位单调前进, 拒绝下山高度回落造成的旧段回退。
+func advanceBiome(cur, next string) string {
+	if next == "" {
+		return cur
+	}
+	if cur == "" {
+		return next
+	}
+	cr, nr := biomeAdvanceRank(cur), biomeAdvanceRank(next)
+	if cr >= 0 && nr >= 0 && nr < cr {
+		return cur
+	}
+	return next
+}
+
 func sanitizeShortText(raw string, maxRunes int) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -401,8 +438,9 @@ func sanitizeStamina(st *StaminaPayload) *StaminaPayload {
 		return nil
 	}
 	out := &StaminaPayload{
-		Main:  clampInt(st.Main, 0, 100),
-		Extra: clampInt(st.Extra, 0, 100),
+		Main:      clampInt(st.Main, 0, 100),
+		Extra:     clampInt(st.Extra, 0, 100),
+		Invincible: st.Invincible,
 	}
 	if len(st.Aff) > 0 {
 		clean := make(map[string]int, len(st.Aff))
@@ -521,11 +559,16 @@ func sanitizeItemSlot(slot *ItemSlot) *ItemSlot {
 		v := *slot.Percent
 		pct = &v
 	}
+	cook := slot.Cook
+	if cook < 0 || cook > 12 {
+		cook = 0
+	}
 	return &ItemSlot{
 		ID:      id,
 		Key:     key,
 		Uses:    uses,
 		Percent: pct,
+		Cook:    cook,
 	}
 }
 
@@ -570,7 +613,7 @@ func cloneStamina(s *StaminaPayload) *StaminaPayload {
 	if s == nil {
 		return nil
 	}
-	cp := &StaminaPayload{Main: s.Main, Extra: s.Extra}
+	cp := &StaminaPayload{Main: s.Main, Extra: s.Extra, Invincible: s.Invincible}
 	if len(s.Aff) > 0 {
 		cp.Aff = make(map[string]int, len(s.Aff))
 		for k, v := range s.Aff {
