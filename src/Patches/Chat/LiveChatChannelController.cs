@@ -1322,13 +1322,24 @@ namespace PeakCSR
     }
 
     // 7. ReadTypedCharacters: 外部 TMP 输入框聚焦 / PCSR 弹窗打开时禁止聊天偷吃字符
+    // 排在 LiveChatCursorReadPatch 之后: 光标补丁已处理时本守卫直接放行, 避免对同一打字帧做重复焦点遍历
     [HarmonyPatch(typeof(LiveChatOverlay), "ReadTypedCharacters")]
+    [HarmonyPriority(100)]
     public static class LiveChatReadTypedCharsGuardPatch
     {
+        private static Type _cursorPatchType;
+        private static bool _cursorTypeSearched;
+
         public static bool Prefix(LiveChatOverlay __instance)
         {
             try
             {
+                if (!_cursorTypeSearched)
+                {
+                    _cursorTypeSearched = true;
+                    _cursorPatchType = typeof(LiveChatCursorReadPatch);
+                }
+                if (_cursorPatchType != null) return true;
                 return LiveChatChannelController.HandleReadTypedCharactersPrefix(__instance);
             }
             catch { return true; }
