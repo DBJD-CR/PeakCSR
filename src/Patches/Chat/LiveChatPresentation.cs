@@ -42,6 +42,8 @@ namespace PeakCSR
             public string NoticeBody;
             public string NoticeRendered;
             public string NoticeLang;
+            public string FormatCache;
+            public string FormatKey;
         }
 
         private static readonly ConditionalWeakTable<ChatEntry, EntryMeta> Metas
@@ -492,7 +494,38 @@ namespace PeakCSR
             return result;
         }
 
-        // 主格式化入口: 供 LiveChatOverlay.Format 的 Prefix 调用
+        private static readonly Dictionary<long, string> _stampCache = new Dictionary<long, string>();
+        private static string _sysNamesCacheStampRoom;
+        private static float _sysNamesCacheAt;
+        private static List<KeyValuePair<string, KeyValuePair<string, int>>> _sysNamesCache;
+
+        private static string CachedStamp(long unixMs)
+        {
+            string s;
+            if (_stampCache.TryGetValue(unixMs, out s)) return s;
+            s = FormatTimestamp(unixMs);
+            if (_stampCache.Count > 1024) _stampCache.Clear();
+            _stampCache[unixMs] = s;
+            return s;
+        }
+
+        private static List<KeyValuePair<string, KeyValuePair<string, int>>> GetCachedSystemNames()
+        {
+            RaceInfo race = PcsrLiveRaceGate.CurrentRace;
+            string roomKey = race != null ? (race.InviteCode ?? "") + "|" + race.Participants.Count : "";
+            float now = Time.unscaledTime;
+            if (_sysNamesCache != null && string.Equals(roomKey, _sysNamesCacheStampRoom, StringComparison.Ordinal)
+                && now - _sysNamesCacheAt < 1f)
+            {
+                return _sysNamesCache;
+            }
+            _sysNamesCacheStampRoom = roomKey;
+            _sysNamesCacheAt = now;
+            _sysNamesCache = CollectSystemNames();
+            return _sysNamesCache;
+        }
+
+        // 主格式化入口: 供 LiveChatOverlay.Format 的 Prefix 调用 (格式化结果按条目与内容指纹缓存)
         public static bool TryFormat(ChatEntry entry, ref string result)
         {
             if (entry == null) return true;
@@ -501,19 +534,34 @@ namespace PeakCSR
             if (meta.IsDivider)
             {
                 long dms = meta.HasUnixMs ? meta.UnixMs : ResolveUnixMs(entry);
+                string divKey = dms + "|" + CsrLoc.Current;
+                if (meta.FormatCache != null && meta.FormatKey == divKey)
+                {
+                    result = meta.FormatCache;
+                    return false;
+                }
                 DateTime ddt = DateTimeOffset.FromUnixTimeMilliseconds(dms).LocalDateTime;
                 string label = CsrLoc.T("chat.date.divider",
                     ddt.Year, ddt.Month.ToString("00", CultureInfo.InvariantCulture), ddt.Day.ToString("00", CultureInfo.InvariantCulture));
-                result = "<color=#8A93A5>" + Escape(label) + "</color>";
+                meta.FormatKey = divKey;
+                meta.FormatCache = result = "<color=#8A93A5>" + Escape(label) + "</color>";
                 return false;
             }
 
             long unixMs = ResolveUnixMs(entry);
-            string stamp = FormatTimestamp(unixMs);
+            string stamp = CachedStamp(unixMs);
 
             if (entry.Kind == ChatEntryKind.Player)
             {
                 string rawName = entry.Name ?? "";
+                string body = entry.Body ?? "";
+                string key = string.Concat(entry.SteamId, "|", rawName, "|", body, "|", meta.Elo, "|", meta.FromSpectator, "|", CsrLoc.Current, "|", HudAlias.Enabled);
+                if (meta.FormatCache != null && meta.FormatKey == key)
+                {
+                    result = meta.FormatCache;
+                    return false;
+                }
+
                 string displayName = rawName;
                 try
                 {
@@ -531,22 +579,33 @@ namespace PeakCSR
 
                 int elo = meta.Elo > 0 ? ResolveElo(entry.SteamId, displayName, meta.Elo, false) : ResolveElo(entry.SteamId, displayName, 0, true);
                 string nameHex = elo > 0 ? TierCatalog.GetTierHexColor(elo) : UnknownNameColor;
-                string body = entry.Body ?? "";
+                string formatted;
                 if (meta.FromSpectator)
                 {
                     string tag = CsrLoc.T("chat.tag.spectator");
-                    result = stamp + " <color=#" + SpectatorTagColor + ">" + Escape(tag) + "</color> "
+                    formatted = stamp + " <color=#" + SpectatorTagColor + ">" + Escape(tag) + "</color> "
                         + "<color=#" + nameHex + ">" + Escape(displayName) + "</color>  "
                         + "<color=#" + SpectatorBodyColor + ">" + body + "</color>";
-                    return false;
                 }
-                result = stamp + " <color=#" + nameHex + ">" + Escape(displayName) + "</color>  <color=#" + BodyColor + ">" + body + "</color>";
+                else
+                {
+                    formatted = stamp + " <color=#" + nameHex + ">" + Escape(displayName) + "</color>  <color=#" + BodyColor + ">" + body + "</color>";
+                }
+                meta.FormatKey = key;
+                meta.FormatCache = result = formatted;
                 return false;
             }
 
             // 系统/本地消息: 高光与公告保留自身配色, 普通系统文本里的玩家昵称再按段位色点亮
-            string sysBody = entry.Body ?? "";
             string lang = CsrLoc.Current.ToString();
+            string sysKey = string.Concat(entry.Body, "|", lang, "|", meta.HighlightEv != null ? 1 : 0, "|", meta.NoticeBody);
+            if (meta.FormatCache != null && meta.FormatKey == sysKey)
+            {
+                result = meta.FormatCache;
+                return false;
+            }
+
+            string sysBody = entry.Body ?? "";
             if (meta.HighlightEv != null)
             {
                 string formatted = LobbyHighlightService.FormatHighlightLine(meta.HighlightEv);
@@ -554,21 +613,17 @@ namespace PeakCSR
             }
             else if (meta.NoticeBody != null)
             {
-                if (meta.NoticeRendered == null || meta.NoticeLang != lang)
-                {
-                    meta.NoticeRendered = FormatNoticeText(meta.NoticeTitle, meta.NoticeBody);
-                    meta.NoticeLang = lang;
-                }
-                sysBody = meta.NoticeRendered ?? sysBody;
+                sysBody = FormatNoticeText(meta.NoticeTitle, meta.NoticeBody);
             }
             else
             {
-                List<KeyValuePair<string, KeyValuePair<string, int>>> names = CollectSystemNames();
+                List<KeyValuePair<string, KeyValuePair<string, int>>> names = GetCachedSystemNames();
                 if (names.Count > 0) sysBody = ColorizeNamesInPlainSegments(sysBody, names);
             }
             // 服务端/本地系统播报一律不加粗 (圆体字体加粗后笔画粘连看不清): 统一剥除残留的 <b> 标签
             sysBody = StripBoldTags(sysBody);
-            result = stamp + " <color=#" + SystemColor + ">" + sysBody + "</color>";
+            meta.FormatKey = sysKey;
+            meta.FormatCache = result = stamp + " <color=#" + SystemColor + ">" + sysBody + "</color>";
             return false;
         }
 
