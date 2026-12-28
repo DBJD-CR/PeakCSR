@@ -127,7 +127,7 @@ function normalizeSegmentWeightsArray(customWeights) {
   return customWeights;
 }
 
-const SLOT_BY_SIG = {
+export const SLOT_BY_SIG = {
   S: 0,
   T: 1, R: 1,
   A: 2, M: 2,
