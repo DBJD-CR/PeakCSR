@@ -23,7 +23,31 @@
 - 安装包目录：`/var/www/pcsr-releases/`（属主 `dbjd:dbjd`，权限 `0755`）
   - 刻意放在 `/var/www/pcsr/` 之外，防止 `website/deploy.sh` 的 `rsync --delete` 误删安装包。
 - 状态目录：`/var/lib/pcsr-download/`（属主 `www-data:www-data`）
+- 回放目录：`/var/lib/pcsr-download/replays/`（自动建在状态目录下，落在 `ReadWritePaths` 允许范围内）
 - systemd 服务：`/etc/systemd/system/pcsr-download.service`
+
+## 对局回放托管接口（与模组安装包共用 50GB 月度流量预算）
+
+所有接口均挂在 `/dl/replays/*` 下，因此 **Caddy 无需新增任何配置**（已有 `handle /dl/*` 反代到 `127.0.0.1:8789`），下载字节直接计入本进程现有的 50GB 账期预算与四层流量水位限速（≥75% 减半、≥85% 20%、≥95% 阻断）：
+
+| 接口 | 方法 | 说明 |
+| --- | --- | --- |
+| `/dl/replays/upload` | POST (raw bytes) | 客户端赛后上传半轨 `.pcrep`。Query: `matchKey`(房号\|种子)、`steamId`(17位)、`sha256`、`sig`。单轨上限 16MB，严格校验 `matchKey` 与包内房号/种子一致；签名 = `SHA256(steamId\|matchKey\|sha256\|PEAKCSR_CLOUD_V1_2026)` 前 16 hex；同 matchKey 的两名选手自动配成双人局 |
+| `/dl/replays/status` | GET | 查询某 `matchKey` 是否已收录、轨道数与体积，网站详情页「下载回放」按钮用 |
+| `/dl/replays/list` | GET | 全服公开回放列表，支持 `steamId`、`q`（昵称模糊搜索）、`limit` 参数 |
+| `/dl/replays/download` | GET | 下载指定 `matchKey` 回放：单人时返回 `.pcrep`，双人到齐时返回 zip 包（内嵌两份轨道 + manifest.json），限速/并发/月度预算全生效 |
+| `/dl/replays/keep` | POST | 管理员收藏保护（Header `X-Admin-Token` 需与 `PCSR_ADMIN_TOKEN` 一致；`?matchKey=...&keep=true`），收藏局不会被自动过期清理 |
+
+容量保护参数（已在 `pcsr-download.service` 配好默认值）：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PCSR_REPLAY_DIR` | `/var/lib/pcsr-download/replays` | 回放落盘目录 |
+| `PCSR_REPLAY_MAX_GB` | `6` | 回放库磁盘硬上限（约可存 4,000~6,000 场；超出按 LRU 先删非收藏局） |
+| `PCSR_REPLAY_KEEP_DAYS` | `60` | 非收藏回放默认保留天数（60 天约 3,600 场 × 1MB ≈ 3.6GB） |
+| `PCSR_ADMIN_TOKEN` | 空 | 用于 `/dl/replays/keep` 的收藏管理令牌（可选） |
+
+客户端上传失败会自动落盘到 `BepInEx/config/PeakCSR/<steamId>/replay_upload_queue/` 并在后台重试 7 天；玩家强退崩溃时的临时 checkpoint 也会在下次启动时恢复成完整度有限的本地回放。
 
 ## Caddy 片段（pcsr.dbjd.cafenya.top 内）
 
