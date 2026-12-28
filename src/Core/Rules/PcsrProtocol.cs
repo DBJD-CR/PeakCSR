@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 
 namespace PeakCSR
 {
@@ -44,6 +45,8 @@ namespace PeakCSR
         SplitQuery,
         // 选手向全房广播本局已完成分段快照 (只读显示数据)
         SplitDump,
+        // 本局开局宝石类型广播/查询 (0 黄 / 1 蓝 / 2 红 / 3 绿)
+        SeedType,
         Unknown
     }
 
@@ -104,6 +107,8 @@ namespace PeakCSR
         public string FuelPayload;
         // SPLIT_DUMP 载荷: 紧凑条目 idx:ms 列表 (逗号分隔)
         public string SplitDumpPayload;
+        // SEEDTYPE 载荷: 0..3
+        public int SeedTypeKind;
     }
 
     // __PCSR1V1| 协议编解码统一收口 (取代散落各处的字符串拼接与 Split('|') 分支链)
@@ -222,6 +227,16 @@ namespace PeakCSR
             return PacketPrefix + "SPLIT_DUMP|" + (compactPayload ?? "");
         }
 
+        public static string EncodeSeedType(int seedType)
+        {
+            return PacketPrefix + "SEEDTYPE|" + seedType.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        public static string EncodeSeedTypeQuery()
+        {
+            return PacketPrefix + "SEEDTYPE_Q";
+        }
+
         public static string EncodeNadirEnter(long elapsedMs)
         {
             if (elapsedMs < 0) elapsedMs = 0;
@@ -321,6 +336,22 @@ namespace PeakCSR
                 if (parts.Length < 3) return false;
                 packet.Kind = PcsrPacketKind.Fuel;
                 packet.FuelPayload = parts[2] ?? "";
+                return true;
+            }
+
+            if (cmd == "SEEDTYPE_Q" && parts.Length == 2)
+            {
+                packet.Kind = PcsrPacketKind.SeedType;
+                packet.SeedTypeKind = -1;
+                return true;
+            }
+            if (cmd == "SEEDTYPE" && parts.Length == 3)
+            {
+                int kind;
+                if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out kind) || kind < 0 || kind >= 4)
+                    return false;
+                packet.Kind = PcsrPacketKind.SeedType;
+                packet.SeedTypeKind = kind;
                 return true;
             }
 
