@@ -114,32 +114,39 @@ namespace PeakCSR
         //                            -> 胜负仲裁 / 登顶后回主菜单 / 战报 用它
         //   IsCurrentCsrRun        = "这是一个 PCSR 赛制下的爬图过程" (含练习)
         //                            -> 分段采集用它, 练习局也必须采到分段
+        private static int _matchGateFrame = int.MinValue;
+        private static bool _matchGateCached;
+
         public static bool IsCurrentPeakCsrMatch()
         {
+            int frame = Time.frameCount;
+            if (frame == _matchGateFrame) return _matchGateCached;
+
             MatchCoordinator mc = _instance;
-            if (mc == null) return false;
-            // 练习局永远不会被当作排位对局
-            if (PracticeRunFlag.IsActive) return false;
-            MatchSession s = mc._currentSession;
-            if (s == null) return false;
-            // 不在这里排除 Finished
-            if (s.State == CsMatchState.SearchingLobby || s.State == CsMatchState.WaitingOpponent) return false;
-            try
+            bool result = false;
+            if (mc != null && !PracticeRunFlag.IsActive)
             {
-                RaceInfo race = mc.Gateway.CurrentRace;
-                if (race == null && s.State != CsMatchState.Finished)
+                MatchSession s = mc._currentSession;
+                if (s != null && s.State != CsMatchState.SearchingLobby && s.State != CsMatchState.WaitingOpponent)
                 {
-                    // LastFinishedRace 只在"仍在对局阶段"作为兜底;
-                    // 已结算后回主菜单时不拿它冒充在局
-                    race = mc.Gateway.LastFinishedRace;
+                    try
+                    {
+                        RaceInfo race = mc.Gateway.CurrentRace;
+                        if (race == null && s.State != CsMatchState.Finished)
+                        {
+                            race = mc.Gateway.LastFinishedRace;
+                        }
+                        result = race != null && RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs);
+                    }
+                    catch
+                    {
+                    }
+                    if (!result) result = !string.IsNullOrEmpty(s.InviteCode);
                 }
-                if (race != null && RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs)) return true;
             }
-            catch
-            {
-            }
-            // 兜底: 状态机已在 PCSR 对局中且持有 PCSR 房间码
-            return !string.IsNullOrEmpty(s.InviteCode);
+            _matchGateFrame = frame;
+            _matchGateCached = result;
+            return result;
         }
 
         // 分段采集专用闸门: 练习局也要采集 (需求 1: 练习时一切照常计算)
