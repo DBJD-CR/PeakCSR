@@ -37,10 +37,11 @@ namespace PeakCSR
             if (entry == null || string.IsNullOrEmpty(entry.Body)) return;
             if (!entry.Body.StartsWith(PcsrProtocol.PacketPrefix, StringComparison.Ordinal)) return;
             if (entry.Mine) return;
-            // 道具燃料与观战分段快照仅供观战显示, 由独立订阅器处理, 绝不进入选手对战状态机/握手分支
+            // 道具燃料/观战分段快照/开局宝石同步仅供观战显示, 由独立订阅器处理, 绝不进入选手对战状态机/握手分支
             if (entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "FUEL|", System.StringComparison.Ordinal)
                 || entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "SPLIT_Q", System.StringComparison.Ordinal)
-                || entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "SPLIT_DUMP|", System.StringComparison.Ordinal)) return;
+                || entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "SPLIT_DUMP|", System.StringComparison.Ordinal)
+                || entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "SEEDTYPE", System.StringComparison.Ordinal)) return;
 
             // 包能到就证明对端装了 PCSR 且实时通道是通的
             // 这条存活证据与"本地能否解析"解耦
