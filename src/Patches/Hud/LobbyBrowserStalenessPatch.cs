@@ -24,9 +24,17 @@ namespace PeakCSR
         private static MethodInfo _browserRenderMethod;
         private static bool _resolved;
 
-        public static void ResetBrowserLoading(CustomRunModal modal)
+        private static float _nextAutoResetAt;
+
+        public static void ResetBrowserLoading(CustomRunModal modal, bool force = true)
         {
             if (modal == null || !Resolve()) return;
+            if (!force)
+            {
+                float now = UnityEngine.Time.unscaledTime;
+                if (now < _nextAutoResetAt) return;
+                _nextAutoResetAt = now + 2.5f;
+            }
             object browser = _browserField.GetValue(modal);
             if (browser == null) return;
 
@@ -117,7 +125,7 @@ namespace PeakCSR
                 if (RaceService.Instance != null && RaceService.Instance.CurrentRace != null) return;
                 if (!LobbyBrowserStaleness.IsModalBrowserVisible(__instance)) return;
                 // RefreshDisplay 内部在 false->true 时已把 _nextLobbyFetch 归零, 这里清空旧行后下一帧即发起拉取
-                LobbyBrowserStaleness.ResetBrowserLoading(__instance);
+                LobbyBrowserStaleness.ResetBrowserLoading(__instance, true);
             }
             catch { }
         }
@@ -178,8 +186,8 @@ namespace PeakCSR
                 if (RaceService.Instance != null && RaceService.Instance.CurrentRace != null) return;
                 if (!LobbyBrowserStaleness.IsModalBrowserVisible(modal)) return;
 
-                // 立即清掉失效行并归零拉取计时, 下一帧重新拉最新大厅列表(含重开后的新房码)
-                LobbyBrowserStaleness.ResetBrowserLoading(modal);
+                // 立即清掉失效行并归零拉取计时, 下一帧重新拉最新大厅列表(含重开后的新房码); 带 2.5s 冷却防连点风暴
+                LobbyBrowserStaleness.ResetBrowserLoading(modal, false);
             }
             catch { }
         }
