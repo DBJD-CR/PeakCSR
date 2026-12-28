@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using HarmonyLib;
 using RankedPeak.Live;
 using RankedPeak.Ui;
@@ -14,18 +15,24 @@ namespace PeakCSR
         public const float MinOffset = 0f;
         public const float MaxOffset = 80f;
         public const float Step = 15f;
-        public const float FallbackDefaultOffset = 9f;
+        public const float FallbackDefaultOffset = 0f;
+
+        private static readonly int VertexGhostId = Shader.PropertyToID("_VertexGhost");
 
         private static float _offset = -1f;
         private static int _hiddenSlot = -1;
         private static float _lastHiddenMaintainAt;
 
-        // 只禁用幽灵的头身与帽饰网格, 记录禁用清单以便精确恢复, 不影响手持道具/背包
+        // 除 mainRenderer 外的头/脸/帽/裤裙/绶带等部件直接禁用 Renderer;
+        // mainRenderer 保持开启并设 _VertexGhost=1, 由本体 shader 顶点裁剪只留手/脚/鞋
         private static readonly List<Renderer> _disabledBodyRenderers = new List<Renderer>();
         private static readonly List<Renderer> _bodyTargets = new List<Renderer>();
         private static readonly HashSet<string> _bodyPaths = new HashSet<string>();
+        private static string _mainRendererPath;
         private static Transform _bodyPathsSourceRoot;
         private static Transform _hiddenBodyRoot;
+        private static Renderer _hiddenMainRenderer;
+        private static readonly List<Material> _hiddenMainMaterials = new List<Material>();
 
         private static bool _fpActive;
         private static float _fpYaw;
@@ -49,20 +56,6 @@ namespace PeakCSR
                 }
                 catch { }
                 return FallbackDefaultOffset;
-            }
-        }
-
-        public static bool HideGhostAtZeroDistanceEnabled
-        {
-            get
-            {
-                try
-                {
-                    Plugin plugin = Plugin.Instance;
-                    return plugin == null || plugin.SpectatorHideGhostAtZeroDistance == null
-                        || plugin.SpectatorHideGhostAtZeroDistance.Value;
-                }
-                catch { return true; }
             }
         }
 
@@ -204,12 +197,12 @@ namespace PeakCSR
 
         public static void RestoreAllGhosts(LiveGhostManager ghosts)
         {
-            if (_hiddenSlot < 0 && _disabledBodyRenderers.Count == 0) return;
+            if (_hiddenSlot < 0 && _disabledBodyRenderers.Count == 0 && _hiddenMainMaterials.Count == 0) return;
             _hiddenSlot = -1;
             RestoreDisabledBodyRenderers();
         }
 
-        // 只藏头身和帽饰, 手持道具/背包等其余部件照常绘制; 根节点直接查管理器字典, 严禁全场景扫 Transform
+        // 近零视距隐藏头身/帽饰, 用 _VertexGhost 保留 mainRenderer 上的手部、脚部与鞋子材质; 手持道具/背包照常绘制
         private static void ApplyBodyOnlyHide(int slot)
         {
             try
@@ -232,8 +225,63 @@ namespace PeakCSR
                         _disabledBodyRenderers.Add(r);
                     }
                 }
+
+                ApplyMainRendererHide(root);
             }
             catch { }
+        }
+
+        private static void ApplyMainRendererHide(Transform root)
+        {
+            if (root == null || string.IsNullOrEmpty(_mainRendererPath)) return;
+            Transform t = root.Find(_mainRendererPath);
+            Renderer r = t != null ? t.GetComponent<Renderer>() : null;
+            if (r == null) return;
+
+            bool hasVertexGhost = false;
+            Material[] shared = r.sharedMaterials;
+            for (int i = 0; i < shared.Length; i++)
+            {
+                if (shared[i] != null && shared[i].HasProperty(VertexGhostId)) { hasVertexGhost = true; break; }
+            }
+
+            // 纯色幽灵材质不支持顶点裁剪时退回直接关闭主网格, 避免整具身体糊在镜头里
+            if (!hasVertexGhost)
+            {
+                if (r.enabled) { r.enabled = false; _disabledBodyRenderers.Add(r); }
+                return;
+            }
+
+            if (!r.enabled) r.enabled = true;
+            if (_hiddenMainRenderer != r)
+            {
+                RestoreMainRendererMaterial();
+                _hiddenMainRenderer = r;
+            }
+            if (_hiddenMainMaterials.Count == 0)
+            {
+                for (int i = 0; i < shared.Length; i++)
+                {
+                    if (shared[i] != null && shared[i].HasProperty(VertexGhostId) && !_hiddenMainMaterials.Contains(shared[i]))
+                        _hiddenMainMaterials.Add(shared[i]);
+                }
+            }
+            for (int i = 0; i < _hiddenMainMaterials.Count; i++)
+            {
+                Material m = _hiddenMainMaterials[i];
+                if (m != null) m.SetFloat(VertexGhostId, 1f);
+            }
+        }
+
+        private static void RestoreMainRendererMaterial()
+        {
+            for (int i = 0; i < _hiddenMainMaterials.Count; i++)
+            {
+                Material m = _hiddenMainMaterials[i];
+                if (m != null) m.SetFloat(VertexGhostId, 0f);
+            }
+            _hiddenMainMaterials.Clear();
+            _hiddenMainRenderer = null;
         }
 
         private static void RebuildBodyTargets(Transform root)
@@ -254,6 +302,7 @@ namespace PeakCSR
 
         private static void RestoreDisabledBodyRenderers()
         {
+            RestoreMainRendererMaterial();
             for (int i = 0; i < _disabledBodyRenderers.Count; i++)
             {
                 Renderer r = _disabledBodyRenderers[i];
@@ -272,6 +321,7 @@ namespace PeakCSR
             if (_bodyPathsSourceRoot == localRoot && _bodyPaths.Count > 0) return;
 
             _bodyPaths.Clear();
+            _mainRendererPath = null;
             Character local = Character.localCharacter;
             CustomizationRefs cr = null;
             if (local.refs != null && local.refs.customization != null) cr = local.refs.customization.refs;
@@ -279,7 +329,7 @@ namespace PeakCSR
 
             if (cr != null)
             {
-                AddBodyRendererPath(localRoot, cr.mainRenderer);
+                if (cr.mainRenderer != null) _mainRendererPath = RelativePath(localRoot, cr.mainRenderer.transform);
                 AddBodyRendererPath(localRoot, cr.mouthRenderer);
                 AddBodyRendererPath(localRoot, cr.accessoryRenderer);
                 AddBodyRendererPath(localRoot, cr.shorts);
@@ -301,8 +351,9 @@ namespace PeakCSR
             if (hb == null) hb = local.GetComponentInChildren<HideTheBody>(true);
             if (hb != null)
             {
-                AddBodyRendererPath(localRoot, hb.body);
-                AddBodyRendererPath(localRoot, hb.headRend);
+                // hb.body / hb.headRend 与 mainRenderer 是同一主网格时跳过, 交给 _VertexGhost 处理以保留手脚
+                AddBodyRendererPathExceptMain(localRoot, hb.body);
+                AddBodyRendererPathExceptMain(localRoot, hb.headRend);
                 AddBodyRendererPath(localRoot, hb.sash);
                 AddBodyRendererPath(localRoot, hb.medal);
                 if (hb.costumes != null)
@@ -334,16 +385,27 @@ namespace PeakCSR
             if (r != null) AddBodyTransformPath(root, r.transform);
         }
 
+        private static void AddBodyRendererPathExceptMain(Transform root, Renderer r)
+        {
+            if (r == null) return;
+            string path = RelativePath(root, r.transform);
+            if (!string.IsNullOrEmpty(path) && !string.Equals(path, _mainRendererPath, StringComparison.Ordinal))
+                _bodyPaths.Add(path);
+        }
+
         private static void AddBodyRendererArrayPath(Transform root, Renderer[] arr)
         {
             if (arr == null) return;
-            for (int i = 0; i < arr.Length; i++) AddBodyRendererPath(root, arr[i]);
+            for (int i = 0; i < arr.Length; i++) AddBodyRendererPathExceptMain(root, arr[i]);
         }
 
         private static void AddBodyTransformPath(Transform root, Transform t)
         {
             string path = RelativePath(root, t);
-            if (!string.IsNullOrEmpty(path)) _bodyPaths.Add(path);
+            if (string.IsNullOrEmpty(path)) return;
+            if (!string.IsNullOrEmpty(_mainRendererPath)
+                && (path == _mainRendererPath || path.StartsWith(_mainRendererPath + "/", StringComparison.Ordinal))) return;
+            _bodyPaths.Add(path);
         }
 
         private static string RelativePath(Transform root, Transform t)
@@ -359,40 +421,50 @@ namespace PeakCSR
             return cur == root ? path : null;
         }
 
+        private static FieldInfo _ghostsField;
+        private static FieldInfo _modelField;
+        private static FieldInfo _tagField;
+
+        private static IDictionary GetGhostsDict(LiveGhostManager mgr)
+        {
+            if (mgr == null) return null;
+            if (_ghostsField == null) _ghostsField = typeof(LiveGhostManager).GetField("_ghosts", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            return _ghostsField != null ? _ghostsField.GetValue(mgr) as IDictionary : null;
+        }
+
         private static Transform FindGhostRoot(LiveGhostManager mgr, int slot)
         {
             if (mgr == null || slot < 0) return null;
-            IDictionary dict = Traverse.Create(mgr).Field("_ghosts").GetValue() as IDictionary;
-            if (dict == null || !dict.Contains((byte)slot)) return null;
-            object ghost = dict[(byte)slot];
-            if (ghost == null) return null;
-            object model = Traverse.Create(ghost).Field("Model").GetValue();
-            if (model == null) return null;
-            GameObject rootGo = Traverse.Create(model).Field("Root").GetValue() as GameObject;
-            return rootGo != null ? rootGo.transform : null;
+            try
+            {
+                IDictionary dict = GetGhostsDict(mgr);
+                if (dict == null || !dict.Contains((byte)slot)) return null;
+                object ghost = dict[(byte)slot];
+                if (ghost == null) return null;
+                if (_modelField == null) _modelField = ghost.GetType().GetField("Model", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                object model = _modelField != null ? _modelField.GetValue(ghost) : null;
+                if (model == null) return null;
+                var rootProp = model.GetType().GetProperty("Root", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                GameObject rootGo = rootProp != null ? rootProp.GetValue(model, null) as GameObject
+                    : model.GetType().GetField("Root", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)?.GetValue(model) as GameObject;
+                return rootGo != null ? rootGo.transform : null;
+            }
+            catch { return null; }
         }
 
-        // 从 LiveGhostManager 内部字典找名牌并直接隐藏 (不依赖遍历场景对象)
+        // 从 LiveGhostManager 内部字典找名牌并直接隐藏 (O(1) 直取槽位, 不再每次全表遍历)
         public static void HideGhostTag(LiveGhostManager mgr, int slot)
         {
             try
             {
                 if (mgr == null) return;
-                object ghostsObj = Traverse.Create(mgr).Field("_ghosts").GetValue();
-                IDictionary dict = ghostsObj as IDictionary;
-                if (dict == null) return;
-                foreach (DictionaryEntry entry in dict)
-                {
-                    if (entry.Key is byte && (byte)entry.Key == (byte)slot)
-                    {
-                        object ghost = entry.Value;
-                        if (ghost == null) continue;
-                        object tagObj = Traverse.Create(ghost).Field("Tag").GetValue();
-                        GhostNameTag tag = tagObj as GhostNameTag;
-                        if (tag != null) tag.Hide();
-                        return;
-                    }
-                }
+                IDictionary dict = GetGhostsDict(mgr);
+                if (dict == null || !dict.Contains((byte)slot)) return;
+                object ghost = dict[(byte)slot];
+                if (ghost == null) return;
+                if (_tagField == null) _tagField = ghost.GetType().GetField("Tag", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                GhostNameTag tag = _tagField != null ? _tagField.GetValue(ghost) as GhostNameTag : null;
+                if (tag != null) tag.Hide();
             }
             catch { }
         }
@@ -490,7 +562,8 @@ namespace PeakCSR
                     _lastAttachedSlot = slot;
                 }
 
-                if (!LiveChatOverlay.TypingActive)
+                bool typing = LiveChatOverlay.TypingActive;
+                if (!typing)
                 {
                     float scroll = Input.GetAxis("Mouse ScrollWheel");
                     if (Mathf.Abs(scroll) > 0.001f) SpectatorFollowZoom.Scroll(scroll);
@@ -500,12 +573,12 @@ namespace PeakCSR
                 float distance = SpectatorFollowZoom.Offset;
                 bool isZeroDistance = distance < 0.05f;
                 bool fpFollow = isZeroDistance && SpectatorFollowZoom.FirstPersonLookEnabled;
-                bool hideGhost = distance < 1.4f && (!isZeroDistance || SpectatorFollowZoom.HideGhostAtZeroDistanceEnabled);
+                bool hideGhost = distance < 1.4f;
                 SpectatorFollowZoom.FirstPersonFollowActive = fpFollow;
 
-                if (fpFollow)
+                if (fpFollow || typing)
                 {
-                    // 屏蔽鼠标转向: 先扣掉本帧 DriveCamera 已叠加的 Mouse X/Y 增量, 再平滑对齐选手视角
+                    // 屏蔽鼠标转向: 先扣掉本帧 DriveCamera 已叠加的 Mouse X/Y 增量; fpFollow 再平滑对齐选手视角
                     float mx = Input.GetAxisRaw("Mouse X");
                     float my = Input.GetAxisRaw("Mouse Y");
                     if (Mathf.Abs(mx) > 0.0001f || Mathf.Abs(my) > 0.0001f)
@@ -513,7 +586,7 @@ namespace PeakCSR
                         _yaw(__instance) -= mx * 2.2f;
                         _pitch(__instance) = Mathf.Clamp(_pitch(__instance) + my * 2.2f, -89f, 89f);
                     }
-                    SpectatorFollowZoom.ApplyFirstPersonRotation(__instance, slot, _pitch, _yaw);
+                    if (fpFollow) SpectatorFollowZoom.ApplyFirstPersonRotation(__instance, slot, _pitch, _yaw);
                 }
                 else
                 {
