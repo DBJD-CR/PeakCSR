@@ -1066,6 +1066,18 @@ button.info-cap { min-height: 32px; cursor: pointer; transition: border-color 15
 button.info-cap:hover { border-color: var(--band-hi); color: var(--ink); background: var(--inset-hi); }
 button.info-cap.is-copied { border-color: var(--live); color: var(--live); background: var(--pill-won-bg); }
 .cap-action .icon { width: 12px; height: 12px; }
+.is-replay-tier { margin-top: 4px; }
+.replay-cap-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.replay-download-btn {
+  text-decoration: none;
+  border-color: var(--live, #2fbf6a);
+  color: var(--live, #2fbf6a);
+  background: rgba(47, 191, 106, 0.12);
+  cursor: pointer;
+}
+.replay-download-btn:hover { background: rgba(47, 191, 106, 0.22); }
+.replay-status-pill { cursor: default; opacity: 0.85; }
+a.info-cap { text-decoration: none; }
 
 /* ===== 累计异常状态与昏迷/死亡统计（战报抽屉 & 实时观战共用） ===== */
 .mcard-aff-slot:empty { display: none; }

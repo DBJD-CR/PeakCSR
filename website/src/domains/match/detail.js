@@ -318,8 +318,68 @@ function renderInfoColumn(meta, detail) {
         ${meta.inviteCode ? `<span class="info-cap cap-t3 cap-room mono" data-tip="对局房间号"><span class="cap-k">房间</span>${esc(meta.inviteCode)}</span>` : ""}
         ${meta.matchKey ? `<button type="button" class="info-cap cap-t3 cap-action copy-match-link" data-copy-url="${esc(shareUrl)}" data-tip="复制战报直达链接">${icon("link")}<span>复制链接</span></button>` : ""}
       </div>
+
+      ${meta.matchKey ? `<div class="info-cap-tier is-replay-tier" data-replay-mk="${esc(meta.matchKey)}">
+        <div class="replay-cap-row">
+          <span class="info-cap cap-t3 cap-action replay-status-pill" data-tip="正在查询服务器是否已收录本局双人幽灵回放">查询回放中…</span>
+          <button type="button" class="info-cap cap-t3 cap-action copy-replay-code-btn" data-replay-code="${esc(meta.matchKey)}" data-tip="复制回放编号，可在模组 F10 → 回放库 → 按编号下载 里一键播放">${icon("link")}<span>复制回放编号</span></button>
+        </div>
+      </div>` : ""}
     </div>
   </section>`;
+}
+
+const replayStatusCache = new Map();
+const REPLAY_STATUS_TTL_OK_MS = 30 * 1000;
+const REPLAY_STATUS_TTL_MISS_MS = 8 * 1000;
+
+async function queryReplayAvailability(matchKey) {
+  if (!matchKey) return null;
+  const cached = replayStatusCache.get(matchKey);
+  const now = Date.now();
+  if (cached && now - cached.at < (cached.data?.ok ? REPLAY_STATUS_TTL_OK_MS : REPLAY_STATUS_TTL_MISS_MS)) {
+    return cached.data;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const resp = await fetch(`/dl/replays/status?matchKey=${encodeURIComponent(matchKey)}`, {
+      signal: ctrl.signal,
+      cache: "no-store"
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    replayStatusCache.set(matchKey, { at: Date.now(), data });
+    return data;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function hydrateReplayTier(root, meta) {
+  const tier = root.querySelector(`.is-replay-tier[data-replay-mk="${CSS.escape(meta?.matchKey || "")}"]`);
+  if (!tier) return;
+  // 若上次查到的是"未收录", 不永久锁死 data-hydrated, 允许下次打开抽屉重新查询是否刚被玩家上传补齐
+  const prevState = tier.dataset.replayFound || "";
+  if (tier.dataset.hydrated === "1" && prevState !== "0") return;
+  tier.dataset.hydrated = "1";
+  const mk = tier.dataset.replayMk || meta.matchKey;
+  const pill = tier.querySelector(".replay-status-pill");
+  const st = await queryReplayAvailability(mk);
+  if (!pill) return;
+  if (st && st.ok) {
+    tier.dataset.replayFound = "1";
+    const tracks = Number(st.tracks || 1);
+    const sizeKb = Math.max(1, Math.round(Number(st.bytes || 0) / 1024));
+    const dlUrl = `/dl/replays/download?matchKey=${encodeURIComponent(mk)}`;
+    pill.outerHTML = `<a class="info-cap cap-t3 cap-action replay-download-btn" href="${esc(dlUrl)}" download data-tip="下载本局 ${tracks >= 2 ? "双人完整" : "单视角"} 幽灵回放包（约 ${sizeKb} KB）。下载后在模组 F10 → 回放库 → 导入该文件观看；也可直接点右侧复制编号在模组内一键在线观看。">${icon("download") || "⬇"}<span>下载回放${tracks >= 2 ? "" : "(单视角)"}</span></a>`;
+  } else {
+    tier.dataset.replayFound = "0";
+    pill.textContent = "回放未收录 / 整理中";
+    pill.dataset.tip = "该对局可能尚未有玩家上传完整录制，或已超过服务器保留期。你也可以打开游戏 F10 → 回放库 搜索其它公开回放。";
+  }
 }
 
 function renderAffSlotHtml(meta, detail, { loading = false, error = false } = {}) {
@@ -401,7 +461,31 @@ export function bindMatchFeed(container, metaByKey, { autoExpandKey = "" } = {})
   const cards = container.querySelectorAll(".mcard[data-match-key]");
   if (cards.length) ensureItemAtlas();
 
-  function bindDrawerActions(root) {
+  function bindDrawerActions(root, meta) {
+    const replayRoot = root || document;
+    replayRoot.querySelectorAll(".is-replay-tier[data-replay-mk]").forEach((tierEl) => {
+      const mk = tierEl.dataset.replayMk;
+      hydrateReplayTier(tierEl.parentElement, { matchKey: mk });
+    });
+
+    replayRoot.querySelectorAll(".copy-replay-code-btn").forEach((codeBtn) => {
+      if (codeBtn.dataset.bound === "1") return;
+      codeBtn.dataset.bound = "1";
+      codeBtn.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        try {
+          await copyText(codeBtn.dataset.replayCode || "");
+          const old = codeBtn.innerHTML;
+          codeBtn.innerHTML = `${icon("check")}<span>已复制编号</span>`;
+          codeBtn.classList.add("is-copied");
+          setTimeout(() => {
+            codeBtn.innerHTML = old;
+            codeBtn.classList.remove("is-copied");
+          }, 1800);
+        } catch {}
+      });
+    });
+
     const linkBtn = root.querySelector(".copy-match-link");
     if (linkBtn && linkBtn.dataset.bound !== "1") {
       linkBtn.dataset.bound = "1";
@@ -487,7 +571,7 @@ export function bindMatchFeed(container, metaByKey, { autoExpandKey = "" } = {})
       clip.innerHTML = renderDrawerHtml(meta, null, { loading: true });
       mountGradeStars(clip);
       mountItemSprites(clip);
-      bindDrawerActions(clip);
+      bindDrawerActions(clip, meta);
     }
 
     trigger.setAttribute("aria-expanded", String(nextOpen));
@@ -531,7 +615,7 @@ export function bindMatchFeed(container, metaByKey, { autoExpandKey = "" } = {})
       }
       mountGradeStars(clip);
       mountItemSprites(clip);
-      bindDrawerActions(clip);
+      bindDrawerActions(clip, meta);
       if (!error) bindSplitModeToggle(clip, meta, detail);
     };
 
