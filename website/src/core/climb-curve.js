@@ -77,6 +77,9 @@ function resolveCssColor(value, fallback = "#64748b") {
   if (!raw) return fallback;
   const match = raw.match(/^var\((--[^,)]+)(?:,\s*([^)]+))?\)$/);
   if (match) {
+    if (typeof getComputedStyle !== "function" || typeof document === "undefined") {
+      return match[2] ? match[2].trim() : fallback;
+    }
     const computed = getComputedStyle(document.documentElement).getPropertyValue(match[1]).trim();
     return computed || (match[2] ? match[2].trim() : fallback);
   }
@@ -790,6 +793,102 @@ function pickTimeTickStep(spanMs, plotW) {
   return Math.ceil(rawStep / 600_000) * 600_000;
 }
 
+// 根据参考选手构建群系垂直分区 (每段 [startT, endT])
+// drawEndT 为当前绘制右端 (实时缓冲播放头), 保证底色右边界与曲线末端严格重合
+export function buildBiomeZones(players, segments, totalMs, drawEndT = totalMs, hiddenPlayers = new Set()) {
+  if (!Array.isArray(segments) || !segments.length) return [];
+  const zoneLimitT = Math.max(1, Math.min(totalMs, drawEndT));
+  const visible = players.filter((pl) => !hiddenPlayers.has(pl.id) && pl.points.length >= 2);
+  const maxCampfireIdxOf = (pl) => {
+    let maxIdx = -1;
+    for (const sp of pl.splits) {
+      if (sp.cumMs > drawEndT || !isCampfireSplit(sp, pl, segments)) continue;
+      const segIdx = matchSplitSegmentIndex(sp.key, segments, -1);
+      if (segIdx > maxIdx) maxIdx = segIdx;
+    }
+    return maxIdx;
+  };
+  const refLimitT = Math.max(1, Math.min(totalMs, drawEndT));
+  const progressAtLimit = (pl) => sampleProgressAt(pl.points, refLimitT) ?? pl.points[pl.points.length - 1][1];
+  // 参考选手优先取已点亮营火最深者 (不受下山瞬时高度回落影响), 同层时比播放头插值高度与 splits 数
+  const refPlayer = visible.length === 1
+    ? visible[0]
+    : (visible.reduce((best, pl) => {
+      if (!best) return pl;
+      const bIdx = maxCampfireIdxOf(best);
+      const cIdx = maxCampfireIdxOf(pl);
+      if (cIdx !== bIdx) return cIdx > bIdx ? pl : best;
+      const bp = progressAtLimit(best);
+      const cp = progressAtLimit(pl);
+      if (cp !== bp) return cp > bp ? pl : best;
+      return pl.splits.length > best.splits.length ? pl : best;
+    }, null) || players[0]);
+
+  if (!refPlayer || !refPlayer.points.length) return [];
+  // 进度判据用窗口内历史峰值, 避免选手从段顶下山回落时下一槽位边界条件失效
+  let refPeakP = refPlayer.points[0][1] / 1000;
+  for (const [pt, pp] of refPlayer.points) {
+    if (pt > drawEndT) break;
+    if (pp / 1000 > refPeakP) refPeakP = pp / 1000;
+  }
+
+  // 参考选手已完成打卡的最后一个槽位序号: 点亮该段篝火即已进入下一槽位 (忽略尚未播放到打卡时刻的营火)
+  let maxCompletedIdx = -1;
+  for (let idx = 0; idx < refPlayer.splits.length; idx += 1) {
+    if (refPlayer.splits[idx].cumMs > drawEndT || !isCampfireSplit(refPlayer.splits[idx], refPlayer, segments)) continue;
+    const segIdx = matchSplitSegmentIndex(refPlayer.splits[idx].key, segments, -1);
+    if (segIdx > maxCompletedIdx) maxCompletedIdx = segIdx;
+  }
+
+  const zones = [];
+  let cursorT = 0;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    const reached = (maxCompletedIdx >= 0 && i <= maxCompletedIdx + 1)
+      || (seg.known && refPeakP >= seg.start - 0.01)
+      || refPeakP > seg.start + 0.002;
+    if (i > 0 && !reached) break;
+
+    const splitHit = refPlayer.splits.find((sp) => {
+      if (sp.cumMs > drawEndT) return false;
+      const info = biomeByKey(sp.key);
+      return info && seg.sig && info.sig.toUpperCase() === seg.sig.toUpperCase();
+    });
+
+    // 段终点优先对齐营火打卡时刻, 否则回退到曲线首次跨过段末权重的时刻
+    let endT = null;
+    if (splitHit && splitHit.cumMs > cursorT) {
+      endT = splitHit.cumMs;
+    } else if (i < segments.length - 1 && refPeakP >= seg.end - 0.001) {
+      const cross = findFirstCrossingTime(refPlayer.points, Math.round(seg.end * 1000));
+      if (cross && cross > cursorT) endT = cross;
+    }
+
+    const isLastReached = endT === null || i === segments.length - 1;
+    const clampedEnd = isLastReached
+      ? Math.max(cursorT + 1, zoneLimitT)
+      : Math.max(cursorT + 1, Math.min(zoneLimitT, endT));
+    const subText = splitHit && splitHit.segMs > 0
+      ? formatCompactDur(splitHit.segMs)
+      : `${Math.round(seg.pct)}%`;
+
+    zones.push({
+      index: i,
+      name: seg.name,
+      color: seg.known ? resolveCssColor(seg.color, "#5b80f0") : resolveCssColor("var(--seg-unknown)", "#55607d"),
+      known: seg.known,
+      startT: cursorT,
+      endT: clampedEnd,
+      subText,
+      pct: seg.pct
+    });
+
+    cursorT = clampedEnd;
+    if (isLastReached || cursorT >= zoneLimitT) break;
+  }
+  return zones;
+}
+
 // ===== 5. 挂载交互式攀登曲线组件 =====
 export function mountClimbCurve(sectionEl, initialModel, { allowYToggle = false } = {}) {
   if (!sectionEl) return { update() {}, destroy() {} };
@@ -948,87 +1047,6 @@ export function mountClimbCurve(sectionEl, initialModel, { allowYToggle = false 
       }
     }
     return out;
-  }
-
-  // 根据参考选手构建群系垂直分区 (每段 [startT, endT])
-  // drawEndT 为当前绘制右端 (实时缓冲播放头), 保证底色右边界与曲线末端严格重合
-  function buildBiomeZones(players, segments, totalMs, drawEndT = totalMs) {
-    if (!Array.isArray(segments) || !segments.length) return [];
-    const zoneLimitT = Math.max(1, Math.min(totalMs, drawEndT));
-    const visible = players.filter((pl) => !hiddenPlayers.has(pl.id) && pl.points.length >= 2);
-    const refPlayer = visible.length === 1
-      ? visible[0]
-      : (visible.reduce((best, pl) => {
-        if (!best) return pl;
-        const bp = best.points[best.points.length - 1][1];
-        const cp = pl.points[pl.points.length - 1][1];
-        if (cp !== bp) return cp > bp ? pl : best;
-        return pl.splits.length > best.splits.length ? pl : best;
-      }, null) || players[0]);
-
-    if (!refPlayer || !refPlayer.points.length) return [];
-    const refEndP = refPlayer.points[refPlayer.points.length - 1][1] / 1000;
-
-    // 参考选手已完成打卡的最后一个槽位序号: 点亮该段篝火即已进入下一槽位 (忽略尚未播放到打卡时刻的营火)
-    let maxCompletedIdx = -1;
-    for (let idx = 0; idx < refPlayer.splits.length; idx += 1) {
-      if (refPlayer.splits[idx].cumMs > drawEndT) continue;
-      const segIdx = matchSplitSegmentIndex(refPlayer.splits[idx].key, segments, -1);
-      if (segIdx > maxCompletedIdx) maxCompletedIdx = segIdx;
-    }
-
-    const zones = [];
-    let cursorT = 0;
-
-    for (let i = 0; i < segments.length; i += 1) {
-      const seg = segments[i];
-      // 当前槽位已到达: 已有点亮篝火进入本段, 或当前群系已观测到本段, 或进度跨过段起点
-      const reached = (maxCompletedIdx >= 0 && i <= maxCompletedIdx + 1)
-        || (seg.known && refEndP >= seg.start - 0.01)
-        || refEndP > seg.start + 0.002;
-      if (i > 0 && !reached) break;
-
-      const splitHit = refPlayer.splits.find((sp) => {
-        if (sp.cumMs > drawEndT) return false;
-        const info = biomeByKey(sp.key);
-        return info && seg.sig && info.sig.toUpperCase() === seg.sig.toUpperCase();
-      });
-
-      // 段终点优先对齐营火打卡时刻 (与营火标记横坐标严格一致);
-      // 无对应打卡记录时回退到曲线跨过段末权重的时刻, 避免分段线漂移
-      let endT = null;
-      if (splitHit && splitHit.cumMs > cursorT) {
-        endT = splitHit.cumMs;
-      } else if (i < segments.length - 1 && refEndP >= seg.end - 0.001) {
-        const cross = findFirstCrossingTime(refPlayer.points, Math.round(seg.end * 1000));
-        if (cross && cross > cursorT) endT = cross;
-      }
-
-      // 尚未进入下一段 (停留在本段顶部休整等待) 时, 本段底色铺到绘制右端 drawEndT, 与曲线末端严丝合缝
-      const isLastReached = endT === null || i === segments.length - 1;
-      const clampedEnd = isLastReached
-        ? Math.max(cursorT + 1, zoneLimitT)
-        : Math.max(cursorT + 1, Math.min(zoneLimitT, endT));
-      const subText = splitHit && splitHit.segMs > 0
-        ? formatCompactDur(splitHit.segMs)
-        : `${Math.round(seg.pct)}%`;
-
-      zones.push({
-        index: i,
-        name: seg.name,
-        color: seg.known ? resolveCssColor(seg.color, "#5b80f0") : resolveCssColor("var(--seg-unknown)", "#55607d"),
-        known: seg.known,
-        startT: cursorT,
-        endT: clampedEnd,
-        subText,
-        pct: seg.pct
-      });
-
-      cursorT = clampedEnd;
-      if (isLastReached || cursorT >= zoneLimitT) break;
-    }
-
-    return zones;
   }
 
   // 把曲线裁到播放头 playheadT: 保留 <= playheadT 的原始采样点, 并在播放头处插入精确插值尾点
