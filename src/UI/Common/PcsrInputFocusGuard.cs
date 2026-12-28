@@ -34,13 +34,18 @@ namespace PeakCSR
             }
         }
 
-        // 临时诊断: 核对 text 已进但文字不显示时, 确认实际渲染组件的字符串/矩形尺寸/位置是否异常
+        // 仅在渲染标签与输入文本不同步时输出诊断并去重, 避免每敲一键同步写盘卡顿
+        private string _lastDiagLoggedText;
         private void OnInputValueChanged(string val)
         {
             if (_input == null || _input.textComponent == null) return;
             TMP_Text tc = _input.textComponent;
+            if (tc.text == _input.text) return;
+            string snapshot = (_input.text ?? "") + "|" + (tc.text ?? "");
+            if (snapshot == _lastDiagLoggedText) return;
+            _lastDiagLoggedText = snapshot;
             Rect r = tc.rectTransform.rect;
-            PcsrLog.LogInfo("[PeakCSR] 输入框值变更 text=[" + (_input.text ?? "") + "] label=["
+            PcsrLog.LogWarning("[PeakCSR] 输入框标签未同步 text=[" + (_input.text ?? "") + "] label=["
                 + (tc.text ?? "") + "] labelRect=" + r.width.ToString("F1") + "x" + r.height.ToString("F1")
                 + " pos=" + tc.rectTransform.anchoredPosition.ToString()
                 + " active=" + tc.gameObject.activeInHierarchy + " alpha=" + tc.alpha.ToString("F2"));
