@@ -83,6 +83,22 @@ namespace PeakCSR
             _creatingUntil = -1f;
         }
 
+        // 同一份快照在 ApplyState Prefix / RankedRelay Prefix / ParseState Postfix 会被重复读取;
+        // 单次处理周期内缓存解析好的 JObject (仅在同引用字符串再次进来时命中)
+        private static string _lastParsedJson;
+        private static JObject _lastParsedRoot;
+
+        internal static JObject ParseCached(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            if (ReferenceEquals(_lastParsedJson, json) && _lastParsedRoot != null)
+                return _lastParsedRoot;
+            JObject root = JObject.Parse(json);
+            _lastParsedJson = json;
+            _lastParsedRoot = root;
+            return root;
+        }
+
         private static bool TryExtractCode(string json, out string code, out bool selfRemovedOrMissing)
         {
             code = "";
@@ -90,7 +106,8 @@ namespace PeakCSR
             if (string.IsNullOrEmpty(json)) return false;
             try
             {
-                JObject root = JObject.Parse(json);
+                JObject root = ParseCached(json);
+                if (root == null) return false;
                 JToken raceTok = root["race"];
                 if (raceTok == null || raceTok.Type != JTokenType.Object) return false;
                 code = Normalize(raceTok["inviteCode"]?.ToString());
@@ -228,7 +245,8 @@ namespace PeakCSR
             try
             {
                 if (__result == null || __result.Participants == null || string.IsNullOrEmpty(json)) return;
-                JObject root = JObject.Parse(json);
+                JObject root = PcsrLateStateGate.ParseCached(json);
+                if (root == null) return;
                 JArray arr = root["participants"] as JArray;
                 if (arr == null) return;
                 for (int i = 0; i < arr.Count; i++)

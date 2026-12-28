@@ -10,12 +10,12 @@ using UnityEngine.Networking;
 
 namespace PeakCSR
 {
-    // RANKED 后端分流: 只有 PCSR 魔数房的房间请求才改道 VPS (/rp), 其余直连 RANKED 官方。
+    // RANKED 后端分流: 只有 PCSR 魔数房的房间请求才改道 VPS (/rp), 其余直连 RANKED 官方
     // 路由判定优先级:
     //   1) PushRoute 同步作用域 (StartCoroutine 首次 MoveNext 同步发出请求, 作用域 100% 覆盖)
     //   2) 当前所在房是 PCSR 魔数房且请求房号就是当前房
     //   3) 已知 PCSR 房号表 (来自 VPS 大厅或 PCSR 快照)
-    // 其余一切 (榜单/评分/上传/白名单/非 PCSR 普通房操作) 原样直连官方。
+    // 其余一切 (榜单/评分/上传/白名单/非 PCSR 普通房操作) 原样直连官方
     public static class RankedRelay
     {
         public const string SourceBase = "https://followme-peak.ddns.net";
@@ -279,7 +279,9 @@ namespace PeakCSR
             try
             {
                 if (string.IsNullOrEmpty(json)) return;
-                JToken race = JObject.Parse(json)["race"];
+                JObject root = PcsrLateStateGate.ParseCached(json);
+                if (root == null) return;
+                JToken race = root["race"];
                 if (race == null) return;
                 int autoEnd = race["autoEndMs"] != null ? race["autoEndMs"].Value<int>() : 0;
                 string code = race["inviteCode"] != null ? race["inviteCode"].ToString() : "";
