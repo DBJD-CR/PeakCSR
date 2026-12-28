@@ -1,7 +1,7 @@
 import { createElementFromHtml, esc, flag, icon, reconcileKeyedList, setSlotHtml } from "../../core/dom.js";
 import { clockMs, integer, percent } from "../../core/format.js";
 import {
-  biomeByKey, formatInfo, isNadirEligibleMatch, resolveProgressSegments,
+  SLOT_BY_SIG, biomeByKey, biomeBySig, formatInfo, isNadirEligibleMatch, resolveProgressSegments,
   seedTypeHex, seedTypeItemKey, seedTypeStartName, tierInfo
 } from "../../core/game.js";
 import { estimatePlayerStakes, formatStakeDelta } from "../../core/rating.js";
@@ -201,6 +201,7 @@ function computeStaminaLayout(st) {
   const main = Math.min(100, Math.max(0, integer(st?.s)));
   const extra = Math.min(100, Math.max(0, integer(st?.ex)));
   const aff = st?.st && typeof st.st === "object" ? st.st : {};
+  const invincible = Boolean(st?.inv);
 
   let affTotal = 0;
   let petValue = 0;
@@ -208,6 +209,7 @@ function computeStaminaLayout(st) {
   const affSegs = [];
   const tipParts = [`主体力 ${main}%`];
   if (extra > 0) tipParts.push(`额外体力 +${extra}%`);
+  if (invincible) tipParts.push("无敌金盾保护中");
 
   for (const def of AFFLICTION_DEFS) {
     const v = Math.min(100, Math.max(0, integer(aff[def.key])));
@@ -231,7 +233,7 @@ function computeStaminaLayout(st) {
   const affWidths = affSegs.map((seg) => ({ key: seg.key, width: Math.max(0, seg.value * scale) }));
   const bonusWidth = Math.min(Math.max(0, 100 - petValue), extra);
 
-  return { main, extra, petValue, petDef, affSegs, affWidths, mainWidth, bonusWidth, tipParts, scale };
+  return { main, extra, petValue, petDef, affSegs, affWidths, mainWidth, bonusWidth, tipParts, scale, invincible };
 }
 
 function renderStaminaBar(player) {
@@ -255,6 +257,9 @@ function renderStaminaBar(player) {
 
   // 状态小图标与体力条视觉顺序对齐: 额外体力在最左, 主条异常段从右往左积压故反向排列, 石化居末
   const chipItems = [];
+  if (L.invincible) {
+    chipItems.push(`<span class="live-aff-chip is-invincible" data-tip="无敌金盾保护中">${icon("shield", "live-invincible-icon")}</span>`);
+  }
   if (extra > 0) {
     chipItems.push(`<span class="live-aff-chip is-extra" data-tip="额外体力 +${extra}%">${renderStatusMask(EXTRA_STAMINA_ICON)}<b class="mono" data-chip="ex">${extra}</b></span>`);
   }
@@ -272,7 +277,7 @@ function renderStaminaBar(player) {
       <span class="live-stamina-label">体力 <strong class="mono">${main}%</strong><em class="live-stamina-extra mono"${extra > 0 ? "" : " hidden"}>+${extra}%</em></span>
       <span class="live-stamina-chips">${labelRight}</span>
     </div>
-    <div class="live-stamina-track" role="meter" aria-label="${esc(player.name)} 体力 ${main}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${main}">
+    <div class="live-stamina-track${L.invincible ? " is-invincible" : ""}" role="meter" aria-label="${esc(player.name)} 体力 ${main}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${main}">
       <span class="live-stamina-main" style="width:${mainWidth}%"></span>
       ${affSegs.length ? `<span class="live-stamina-affs">${affHtml}</span>` : ""}
     </div>
@@ -390,9 +395,9 @@ function queueStaminaUpdate(slot, player) {
 
 // 仅当主条异常段结构变化时才重建体力 DOM; 额外体力/石化出现与否由常驻副条承载, 不再触发整块重建
 function staminaStructSig(layout) {
-  const { affSegs, affWidths, extra, petValue } = layout;
+  const { affSegs, affWidths, extra, petValue, invincible } = layout;
   // chip 集合 (额外体力/石化是否存在) 也属于结构签名: 一旦出现/消失必须触发重建, 否则增量只改旧 chip 数字会漏渲染石化数值
-  const chipSig = `${extra > 0 ? "ex1" : "ex0"}|${petValue > 0 ? "pet1" : "pet0"}`;
+  const chipSig = `${invincible ? "inv1" : "inv0"}|${extra > 0 ? "ex1" : "ex0"}|${petValue > 0 ? "pet1" : "pet0"}`;
   return chipSig + "|" + affSegs.map((seg, idx) => `${seg.key}:${(affWidths[idx]?.width || 0) >= 11 ? 1 : 0}`).join(",");
 }
 
@@ -578,9 +583,23 @@ function renderInventory(player) {
   </div>`;
 }
 
-// 依据双方已打卡分段/当前群系 + 客户端上传的直线轴边界构造分段进度条; 天底局自动带天底段
-function resolveLiveSegments(match) {
+// 已观测槽位签名锁存: 同槽位分支签名不随下山高度回落或 biome 抖动而回退/改写 (仅允许空槽首次填充)
+const liveSlotSigLocks = new Map();
+
+export function resolveLiveSegments(match) {
   const players = Array.isArray(match?.players) ? match.players : [];
+  const matchKey = String(match?.id || match?.roomCode || "");
+  let locked = matchKey ? liveSlotSigLocks.get(matchKey) : null;
+  if (!locked && matchKey) {
+    if (liveSlotSigLocks.size >= 500) {
+      const oldest = liveSlotSigLocks.keys().next().value;
+      liveSlotSigLocks.delete(oldest);
+    }
+    locked = {};
+    liveSlotSigLocks.set(matchKey, locked);
+  }
+  const lockedMap = locked || {};
+
   const collectReached = (player) => {
     const out = [];
     for (const sp of Array.isArray(player?.splits) ? player.splits : []) {
@@ -589,13 +608,31 @@ function resolveLiveSegments(match) {
     if (player?.biome && player.biome !== "NADIR") out.push({ key: player.biome });
     return out;
   };
+  const observedItems = [...collectReached(players[0]), ...collectReached(players[1])];
+  for (const item of observedItems) {
+    const info = biomeByKey(item.key);
+    if (!info) continue;
+    const sig = info.sig.toUpperCase();
+    const slot = SLOT_BY_SIG[sig];
+    if (slot === undefined) continue;
+    // 空槽首次观测即锁定; 已有锁与同槽位不同分支时保留先到真值, 不被后续误报覆盖
+    if (!lockedMap[slot]) lockedMap[slot] = sig;
+  }
+  const collectWithLocks = (player) => {
+    const out = collectReached(player);
+    for (const [slot, sig] of Object.entries(lockedMap)) {
+      const info = biomeBySig(sig);
+      if (info && Number(slot) < 5) out.push({ key: info.en });
+    }
+    return out;
+  };
   const meta = { format: match?.format, ascent: match?.ascent, route: match?.route, segmentWeights: match?.segmentWeights || null };
   const anyNadir = players.some((p) => Boolean(p?.nadir)) || Number(match?.ascent) >= 8;
   // 进行中严守盲打只标已到达群系; 结算后解除限制, 让 G->W / V->K 成对补齐与分组名回填生效
   const observedOnly = match?.state !== "finished";
   const detail = {
-    mySplits: collectReached(players[0]),
-    oppSplits: collectReached(players[1])
+    mySplits: collectWithLocks(players[0]),
+    oppSplits: collectWithLocks(players[1])
   };
   let segments = resolveProgressSegments(meta, detail, { observedOnly, includeNadir: anyNadir });
 
