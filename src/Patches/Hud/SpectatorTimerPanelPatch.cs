@@ -62,6 +62,9 @@ namespace PeakCSR
         private static float _queryWindowStart = -1f;
         private static int _queryCountInWindow;
         private static float _nextDumpReplyAt;
+        private static int _seedType = SeedTypePredictor.Unknown;
+        private static string _seedTypeRoom = "";
+        private static float _nextSeedTypeBroadcastAt;
 
         public static void EnsureHooked()
         {
@@ -85,6 +88,9 @@ namespace PeakCSR
             _nextQueryAt = -1f;
             _queryWindowStart = -1f;
             _queryCountInWindow = 0;
+            _seedType = SeedTypePredictor.Unknown;
+            _seedTypeRoom = "";
+            _nextSeedTypeBroadcastAt = 0f;
         }
 
         private static PlayerTrack TrackFor(string steamId, string roomCode)
@@ -109,6 +115,11 @@ namespace PeakCSR
 
         private static bool IsNadirRace(RaceInfo race)
         {
+            if (ReplayPlaybackService.Active && ReplayPlaybackService.Instance != null && ReplayPlaybackService.Instance.Meta != null)
+            {
+                ReplayMeta m = ReplayPlaybackService.Instance.Meta;
+                return m.Route <= 0 && m.Ascent >= SprintRoutePool.NadirRequiredAscent;
+            }
             if (race == null || race.Route > 0) return false;
             bool nadir = race.Ascent >= SprintRoutePool.NadirRequiredAscent;
             try { if (Ascents.shouldRequireNadir) nadir = true; } catch { }
@@ -126,26 +137,40 @@ namespace PeakCSR
                 if (!RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs)) return;
                 string code = race.InviteCode ?? "";
 
-                // 选手侧: 收到观战端分段补全请求时, 回传本机已完成的非终段篝火分段
-                if (entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "SPLIT_Q", StringComparison.Ordinal))
+                // 选手侧: 收到观战端分段/宝石补全请求时, 回传本机快照
+                if (entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "SPLIT_Q", StringComparison.Ordinal)
+                    || entry.Body.StartsWith(PcsrProtocol.PacketPrefix + "SEEDTYPE_Q", StringComparison.Ordinal))
                 {
                     if (!entry.Mine && !PcsrLiveRaceGate.IsWatchingOthers()) ReplySplitDump();
                     return;
                 }
 
                 if (!PcsrProtocol.TryDecode(entry.Body, out PcsrPacket p)) return;
+                if (p.Kind == PcsrPacketKind.SeedType && p.SeedTypeKind >= 0)
+                {
+                    if (!string.Equals(_seedTypeRoom, code, StringComparison.Ordinal))
+                    {
+                        _seedTypeRoom = code;
+                        _seedType = SeedTypePredictor.Unknown;
+                    }
+                    _seedType = p.SeedTypeKind;
+                    return;
+                }
+
                 PlayerTrack tr = TrackFor(entry.SteamId, code);
 
                 if (p.Kind == PcsrPacketKind.Split && p.HasSplit)
                 {
                     string key = PcsrProtocol.SanitizeSegmentKey(p.SplitKey);
-                    if (!string.Equals(key, "NADIR", StringComparison.Ordinal))
+                    if (!string.Equals(key, "NADIR", StringComparison.Ordinal)
+                        && !IsNonNadirFinalBoundary(GetWatchSegments(race), p.SplitIndex))
                     {
                         PutBoundary(tr, p.SplitIndex, p.SplitMs);
                     }
                 }
                 else if (p.Kind == PcsrPacketKind.SplitDump && p.SplitDumpPayload != null)
                 {
+                    List<WatchSegment> dumpSegs = GetWatchSegments(race);
                     string[] items = p.SplitDumpPayload.Split(',');
                     for (int i = 0; i < items.Length; i++)
                     {
@@ -156,7 +181,7 @@ namespace PeakCSR
                         if (int.TryParse(s.Substring(0, colon), NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx)
                             && long.TryParse(s.Substring(colon + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out long ms))
                         {
-                            if (idx >= 0 && ms > 0) PutBoundary(tr, idx, ms);
+                            if (idx >= 0 && ms > 0 && !IsNonNadirFinalBoundary(dumpSegs, idx)) PutBoundary(tr, idx, ms);
                         }
                     }
                 }
@@ -221,6 +246,18 @@ namespace PeakCSR
             MatchSession session = mc != null ? mc.CurrentSession : null;
             if (session != null && session.NadirEntryMs > 0) nadirMs = session.NadirEntryMs;
             if (nadirMs > 0) conn.SendChat(PcsrProtocol.EncodeNadirEnter(nadirMs));
+
+            ReplySeedType(conn);
+        }
+
+        private static void ReplySeedType(RaceLiveConnection conn)
+        {
+            if (conn == null || !conn.IsConnected) return;
+            int kind;
+            if (SeedTypeDriver.TryGetRacerSeedType(out kind))
+            {
+                conn.SendChat(PcsrProtocol.EncodeSeedType(kind));
+            }
         }
 
         private static string BuildCompactEntries(List<SplitEntry> entries, List<WatchSegment> segs)
@@ -276,8 +313,32 @@ namespace PeakCSR
             return fallback;
         }
 
+        // 回放专用: 把两条轨道的分段数据直接写入观战分段台账, 供左上角观战计时卡读取
+        public static void LoadReplaySplits(string sid, Dictionary<int, long> boundaries, long nadirEnterMs, bool inNadir, long peakMs)
+        {
+            if (string.IsNullOrEmpty(sid) || boundaries == null) return;
+            PlayerTrack tr;
+            if (!Tracks.TryGetValue(sid, out tr) || tr == null)
+            {
+                tr = new PlayerTrack();
+                Tracks[sid] = tr;
+            }
+            // 增量同步边界键: 只移除本次未包含的旧键, 不清空重填 (减少字典桶重分配与字符串比较开销)
+            List<int> staleKeys = null;
+            foreach (int k in tr.ByBoundary.Keys)
+                if (!boundaries.ContainsKey(k)) { if (staleKeys == null) staleKeys = new List<int>(); staleKeys.Add(k); }
+            if (staleKeys != null) for (int i = 0; i < staleKeys.Count; i++) tr.ByBoundary.Remove(staleKeys[i]);
+            foreach (KeyValuePair<int, long> kv in boundaries)
+                tr.ByBoundary[kv.Key] = kv.Value;
+            tr.NadirEnterMs = nadirEnterMs;
+            tr.InNadir = inNadir;
+            tr.PeakMs = peakMs;
+            tr.RoomCode = "REPLAY";
+        }
+
         private static void TickSplitQuery(RaceInfo race)
         {
+            if (ReplayPlaybackService.Active) return;
             if (!PcsrLiveRaceGate.IsWatchingOthers()) return;
             if (Time.unscaledTime < _nextQueryAt) return;
             if (_queryWindowStart < 0f || Time.unscaledTime - _queryWindowStart > 30f)
@@ -295,6 +356,7 @@ namespace PeakCSR
         // 主线程低频轮询: 合并 Live 流进度点位置、本机会话台账与服务端完赛状态
         public static void Tick()
         {
+            if (ReplayPlaybackService.Active) return;
             EnsureHooked();
             if (Time.unscaledTime < _nextPollAt) return;
             _nextPollAt = Time.unscaledTime + 0.2f;
@@ -331,7 +393,41 @@ namespace PeakCSR
                 ObserveProgressPoint(tr, pointIdx, p.Progress, liveMs, segs);
             }
 
+            // 选手端周期性补播宝石类型, 覆盖预测完成前已进场/迟到进场的观战端
+            if (!PcsrLiveRaceGate.IsWatchingOthers() && Time.unscaledTime >= _nextSeedTypeBroadcastAt)
+            {
+                _nextSeedTypeBroadcastAt = Time.unscaledTime + 15f;
+                int kind;
+                if (SeedTypeDriver.TryGetRacerSeedType(out kind))
+                {
+                    RaceLiveConnection conn = RaceLiveConnection.Instance;
+                    if (conn != null && conn.IsConnected) conn.SendChat(PcsrProtocol.EncodeSeedType(kind));
+                }
+            }
+
             TickSplitQuery(race);
+        }
+
+        // 观战卡片开局宝石: 协议同步优先, 本机会话/本地静默预测兜底
+        public static int ResolveSeedType(RaceInfo race)
+        {
+            string code = race != null ? (race.InviteCode ?? "") : "";
+            if (_seedType >= 0 && string.Equals(_seedTypeRoom, code, StringComparison.Ordinal)) return _seedType;
+
+            try
+            {
+                MatchCoordinator mc = MatchCoordinator.Instance;
+                MatchSession session = mc != null ? mc.CurrentSession : null;
+                if (session != null && session.SeedType >= 0
+                    && (session.Seed == 0 || race == null || session.Seed == race.Seed))
+                {
+                    return session.SeedType;
+                }
+            }
+            catch { }
+
+            if (SeedTypeDriver.SpectatorLocalSeedType >= 0) return SeedTypeDriver.SpectatorLocalSeedType;
+            return SeedTypePredictor.Unknown;
         }
 
         private static void MergeLocalSessionSplits(RaceParticipant p, PlayerTrack tr, List<WatchSegment> segs)
@@ -370,6 +466,17 @@ namespace PeakCSR
             catch { }
         }
 
+        // 非天底终段边界与 SplitTracker 口径一致: 进度点只代表"到达 PEAK 点/开启终段", 只有完赛信号能写终段
+        private static bool IsNonNadirFinalBoundary(List<WatchSegment> segs, int boundaryIdx)
+        {
+            if (segs == null || boundaryIdx < 0) return false;
+            for (int i = 0; i < segs.Count; i++)
+            {
+                if (segs[i].IsFinal && !segs[i].IsNadir && boundaryIdx >= segs[i].LastPointIdx) return true;
+            }
+            return false;
+        }
+
         // Flags >> 4 是 maxProgressPointReached (已进入的进度点索引), 到达 N 代表完成第 N-1 段
         private static void ObserveProgressPoint(PlayerTrack tr, int pointIdx, float progress01, long timeMs, List<WatchSegment> segs)
         {
@@ -383,11 +490,11 @@ namespace PeakCSR
             int prev = tr.LastPointReached;
             if (pointIdx <= prev) { tr.LastPointReached = Math.Max(prev, pointIdx); return; }
 
-            // 只记录单步前进 (真实顺序点篝火边沿); 一次跨多段一律不补时刻
+            // 只记录单步前进 (真实顺序点篝火边沿); 一次跨多段一律不补时刻; 终段槽位不走进度点投影
             if (pointIdx == prev + 1 && pointIdx >= 1)
             {
                 int completedIdx = pointIdx - 1;
-                if (!tr.ByBoundary.ContainsKey(completedIdx))
+                if (!IsNonNadirFinalBoundary(segs, completedIdx) && !tr.ByBoundary.ContainsKey(completedIdx))
                 {
                     tr.ByBoundary[completedIdx] = timeMs;
                 }
@@ -425,6 +532,7 @@ namespace PeakCSR
 
         public static bool HasLiveClock(RaceParticipant p)
         {
+            if (ReplayPlaybackService.Active) return p != null && (p.LiveTimeMs.HasValue || p.State == "finished");
             if (p == null) return false;
             RaceService rs = RaceService.Instance;
             if (PcsrLiveRaceGate.IsSelf(p) && rs != null && !rs.IsSpectator)
@@ -439,6 +547,8 @@ namespace PeakCSR
         {
             if (p == null) return 0;
             if (p.State == "finished" && p.TotalMs.HasValue && p.TotalMs.Value > 0) return p.TotalMs.Value;
+            if (ReplayPlaybackService.Active)
+                return p.LiveTimeMs.GetValueOrDefault(ReplayPlaybackService.Instance != null ? ReplayPlaybackService.Instance.ElapsedMs : 0L);
             RaceService rs = RaceService.Instance;
             if (PcsrLiveRaceGate.IsSelf(p) && rs != null && !rs.IsSpectator)
             {
@@ -558,16 +668,18 @@ namespace PeakCSR
                 return null;
             }
 
-            long? t = GetBoundaryMs(sid, seg.LastPointIdx);
-            if (t.HasValue) return t;
+            // 非天底终段累计只认真实完赛信号 (PEAK 协议包 / 本机 SelfPeakMs / 服务端 finished 的 TotalMs),
+            // 绝不采信 ByBoundary 里可能由 PEAK 进度点投影写入的值 (与战报 ObserveCompletion 同源)
             if (seg.IsFinal)
             {
                 long? pk = GetPeakMs(sid);
-                if (pk.HasValue) return pk;
+                if (pk.HasValue && pk.Value > 0) return pk;
                 if (runner != null && runner.State == "finished" && runner.TotalMs.HasValue && runner.TotalMs.Value > 0)
                     return runner.TotalMs.Value;
+                return null;
             }
-            return null;
+
+            return GetBoundaryMs(sid, seg.LastPointIdx);
         }
 
         public static bool IsSegmentEntered(string sid, WatchSegment seg, RaceParticipant runner)
@@ -728,6 +840,12 @@ namespace PeakCSR
         public static RaceParticipant ResolveTarget(SpectatorService spec, RaceInfo race)
         {
             if (race == null || race.Runners == null) return null;
+            var runnersList = new List<RaceParticipant>(race.Runners);
+            if (ReplayPlaybackService.Active && ReplayPlaybackService.Instance != null)
+            {
+                int focus = Mathf.Clamp(ReplayPlaybackService.Instance.FocusIndex, 0, Math.Max(0, runnersList.Count - 1));
+                if (focus < runnersList.Count && runnersList[focus] != null) return runnersList[focus];
+            }
             string followId = spec != null && spec.Active ? spec.FollowSteamId : null;
             var runners = new List<RaceParticipant>(race.Runners);
             if (!string.IsNullOrEmpty(followId))
@@ -774,6 +892,7 @@ namespace PeakCSR
 
         public static bool ShouldShowOwn(RaceParticipant target, bool hasLiveTarget)
         {
+            if (ReplayPlaybackService.Active) return false; // 回放恒显示观战对比模式, 不切换本地躯壳计时
             RaceTimer rt = RaceTimer.Instance;
             if (rt == null || target == null || !hasLiveTarget)
             {
@@ -902,15 +1021,52 @@ namespace PeakCSR
     [HarmonyPriority(450)]
     public static class SpectatorTimerContentPatch
     {
-        private const float PanelWidth = 456f;
-        private const float ContentW = 432f;
         private const float RowH = 25f;
         private const int MaxExtraRows = 16;
-        private const float ColSegW = 104f;
-        private const float ColNetX = 110f, ColNetW = 82f;
-        private const float ColSegDeltaX = 196f, ColSegDeltaW = 68f;
-        private const float ColCumX = 268f, ColCumW = 82f;
-        private const float ColCumDeltaX = 354f, ColCumDeltaW = 68f;
+        private const float RowLeft = 6f;
+        private static float PanelWidth = 336f;
+        private static float ContentW = 312f;
+        private static float RowWidth = 324f;
+        private static float ColSegX = 10f, ColSegW = 40f;
+        private static float ColNetX = 50f, ColNetW = 70f;
+        private static float ColSegDeltaX = 128f, ColSegDeltaW = 48f;
+        private static float ColCumX = 184f, ColCumW = 73f;
+        private static float ColCumDeltaX = 265f, ColCumDeltaW = 49f;
+
+        private static void ApplyLayoutMetrics()
+        {
+            if (CsrLoc.Current == CsrLanguage.ZhCn)
+            {
+                PanelWidth = 336f; ContentW = 312f; RowWidth = 324f;
+                ColSegX = 10f; ColSegW = 40f;
+                ColNetX = 50f; ColNetW = 70f;
+                ColSegDeltaX = 128f; ColSegDeltaW = 48f;
+                ColCumX = 184f; ColCumW = 73f;
+                ColCumDeltaX = 265f; ColCumDeltaW = 49f;
+            }
+            else
+            {
+                PanelWidth = 372f; ContentW = 348f; RowWidth = 360f;
+                ColSegX = 10f; ColSegW = 74f;
+                ColNetX = 90f; ColNetW = 70f;
+                ColSegDeltaX = 168f; ColSegDeltaW = 48f;
+                ColCumX = 224f; ColCumW = 73f;
+                ColCumDeltaX = 305f; ColCumDeltaW = 49f;
+            }
+        }
+
+        private static readonly Color RowStripeBg = new Color(1f, 1f, 1f, 0.055f);
+        private static readonly Color RowActiveBg = new Color(0.45f, 0.72f, 1f, 0.14f);
+        private static readonly Color HeaderBandBg = new Color(1f, 1f, 1f, 0.07f);
+
+        // 与战报卡片一致的亮色版宝石色 (深底 HUD 上使用)
+        private static readonly Color[] GemColors =
+        {
+            new Color(1f, 0.80f, 0.28f),
+            new Color(0.42f, 0.72f, 1f),
+            new Color(1f, 0.46f, 0.42f),
+            new Color(0.42f, 0.90f, 0.52f)
+        };
 
         private static AccessTools.FieldRef<NativeTimerPanel, RaceTimer> _timer;
         private static AccessTools.FieldRef<NativeTimerPanel, TextMeshProUGUI> _titleLabel;
@@ -933,6 +1089,48 @@ namespace PeakCSR
             public TextMeshProUGUI Cmp;
             public TextMeshProUGUI Cum;
             public TextMeshProUGUI CumDelta;
+            public Image Bg;
+        }
+
+        // TMP text setter 不判等, 每次赋值都会重排网格与触发 Canvas 重建; 这里统一值变才写
+        private static void SetText(TextMeshProUGUI label, string value)
+        {
+            if (label != null && label.text != value) label.text = value;
+        }
+
+        private static void SetColor(TextMeshProUGUI label, Color value)
+        {
+            if (label != null && label.color != value) label.color = value;
+        }
+
+        private static void SetFontSize(TextMeshProUGUI label, float value)
+        {
+            if (label != null && !Mathf.Approximately(label.fontSize, value)) label.fontSize = value;
+        }
+
+        private static void SetActive(GameObject go, bool active)
+        {
+            if (go != null && go.activeSelf != active) go.SetActive(active);
+        }
+
+        // 等价 NativeUiFactory.Place, 但仅在尺寸或位置变化时写 RectTransform
+        private static void PlaceCached(RectTransform rt, float x, float y, float w, float h)
+        {
+            if (rt == null) return;
+            if (rt.anchorMin != Vector2.up) rt.anchorMin = Vector2.up;
+            if (rt.anchorMax != Vector2.up) rt.anchorMax = Vector2.up;
+            if (rt.pivot != Vector2.up) rt.pivot = Vector2.up;
+            Vector2 pos = new Vector2(x, -y);
+            if ((rt.anchoredPosition - pos).sqrMagnitude > 0.0001f) rt.anchoredPosition = pos;
+            Vector2 size = new Vector2(w, h);
+            if ((rt.sizeDelta - size).sqrMagnitude > 0.0001f) rt.sizeDelta = size;
+        }
+
+        private static readonly string HexMuted = "9EA8B8";
+
+        private static string HexOf(Color c)
+        {
+            return ColorUtility.ToHtmlStringRGB(c);
         }
 
         private sealed class PanelCache
@@ -941,6 +1139,7 @@ namespace PeakCSR
             public GameObject HeaderGo;
             public TextMeshProUGUI Header;
             public readonly List<TextMeshProUGUI> HeaderCols = new List<TextMeshProUGUI>();
+            public Image HeaderBand;
         }
 
         private static readonly Dictionary<int, PanelCache> Caches = new Dictionary<int, PanelCache>();
@@ -992,6 +1191,10 @@ namespace PeakCSR
                 TextMeshProUGUI net = t.GetField("Delta")?.GetValue(o) as TextMeshProUGUI;
                 TextMeshProUGUI cum = t.GetField("Time")?.GetValue(o) as TextMeshProUGUI;
                 if (root == null) continue;
+                Image bg = root.GetComponent<Image>();
+                if (bg == null) bg = root.gameObject.AddComponent<Image>();
+                bg.raycastTarget = false;
+                bg.color = Color.clear;
                 cache.Rows.Add(new RowRefs
                 {
                     RootGo = root.gameObject,
@@ -1000,7 +1203,8 @@ namespace PeakCSR
                     Net = net,
                     Cmp = CreateCol(root, "SegDeltaCol_" + i, templateLabel, TextAlignmentOptions.MidlineRight),
                     Cum = cum,
-                    CumDelta = CreateCol(root, "CumDeltaCol_" + i, templateLabel, TextAlignmentOptions.MidlineRight)
+                    CumDelta = CreateCol(root, "CumDeltaCol_" + i, templateLabel, TextAlignmentOptions.MidlineRight),
+                    Bg = bg
                 });
             }
 
@@ -1008,20 +1212,23 @@ namespace PeakCSR
             while (cache.Rows.Count < MaxExtraRows)
             {
                 int idx = cache.Rows.Count;
-                Image bg = PeakWindowStyle.CreateSurface(panel, "PCSR_SplitExtra" + idx, Color.clear, 6);
+                Image bg = PeakWindowStyle.CreateSurface(panel, "PCSR_SplitExtra" + idx, Color.clear, 4);
+                bg.raycastTarget = false;
                 RectTransform root = bg.rectTransform;
-                NativeUiFactory.Place(root, 8f, 0f, ContentW + 8f, RowH);
+                NativeUiFactory.Place(root, RowLeft, 0f, RowWidth, RowH);
                 TextMeshProUGUI name = CreateCol(root, "Name", templateLabel, TextAlignmentOptions.MidlineLeft);
                 TextMeshProUGUI net = CreateCol(root, "Net", templateLabel, TextAlignmentOptions.MidlineRight);
                 TextMeshProUGUI cmp = CreateCol(root, "Cmp", templateLabel, TextAlignmentOptions.MidlineRight);
                 TextMeshProUGUI cum = CreateCol(root, "Cum", templateLabel, TextAlignmentOptions.MidlineRight);
                 TextMeshProUGUI cumDelta = CreateCol(root, "CumDelta", templateLabel, TextAlignmentOptions.MidlineRight);
                 root.gameObject.SetActive(false);
-                cache.Rows.Add(new RowRefs { RootGo = root.gameObject, Root = root, Name = name, Net = net, Cmp = cmp, Cum = cum, CumDelta = cumDelta });
+                cache.Rows.Add(new RowRefs { RootGo = root.gameObject, Root = root, Name = name, Net = net, Cmp = cmp, Cum = cum, CumDelta = cumDelta, Bg = bg });
             }
 
-            GameObject hdrGo = new GameObject("PCSR_SplitHeader", typeof(RectTransform));
-            hdrGo.transform.SetParent(panel, false);
+            Image headerBand = PeakWindowStyle.CreateSurface(panel, "PCSR_SplitHeaderBand", HeaderBandBg, 4);
+            headerBand.raycastTarget = false;
+            cache.HeaderBand = headerBand;
+            GameObject hdrGo = headerBand.gameObject;
             cache.HeaderGo = hdrGo;
             cache.Header = CreateCol((RectTransform)hdrGo.transform, "SegCol", templateLabel, TextAlignmentOptions.MidlineLeft);
             cache.HeaderCols.Add(CreateCol((RectTransform)hdrGo.transform, "NetCol", templateLabel, TextAlignmentOptions.MidlineRight));
@@ -1045,8 +1252,13 @@ namespace PeakCSR
         {
             try
             {
-                if (!SpectatorTimerHelper.ShouldOverride(__instance)) return;
                 EnsureRefs();
+                if (!SpectatorTimerHelper.ShouldOverride(__instance))
+                {
+                    RestoreVanillaPanelState(__instance);
+                    return;
+                }
+                ApplyLayoutMetrics();
 
                 RaceService rs = RaceService.Instance;
                 RaceInfo race = rs != null ? rs.CurrentRace : null;
@@ -1073,13 +1285,25 @@ namespace PeakCSR
                 Color behind = new Color(0.94f, 0.42f, 0.38f);
 
                 PanelCache cache = GetCache(__instance, _panel(__instance), title != null ? title : meta);
+                _overriddenPanels.Add(__instance.GetInstanceID());
+
+                string mutedHex = HexMuted;
+                string accentHex = HexOf(accent);
+                string goldHex = HexOf(gold);
 
                 if (title != null)
                 {
-                    title.textWrappingMode = TextWrappingModes.NoWrap;
-                    title.fontSize = 17f;
-                    title.text = "PEAK RANKED  <color=#" + ColorUtility.ToHtmlStringRGB(muted) + ">" + (race != null ? race.InviteCode : "") + "</color>\n<color=#" + ColorUtility.ToHtmlStringRGB(accent) + ">PeakCSR</color> <size=85%>" + Plugin.PluginVersion + "</size>";
-                    NativeUiFactory.Place((RectTransform)title.transform, 12f, 12f, ContentW, 46f);
+                    if (title.textWrappingMode != TextWrappingModes.NoWrap) title.textWrappingMode = TextWrappingModes.NoWrap;
+                    SetFontSize(title, 17f);
+                    string invite = race != null ? race.InviteCode : "";
+                    string titleKey = invite + "|" + accentHex;
+                    if (!string.Equals(_lastTitleKey, titleKey, StringComparison.Ordinal))
+                    {
+                        _lastTitleKey = titleKey;
+                        _lastTitleText = "PEAK RANKED  <color=#" + mutedHex + ">" + invite + "</color>\n<color=#" + accentHex + ">PeakCSR</color> <size=85%>" + Plugin.PluginVersion + "</size>";
+                    }
+                    SetText(title, _lastTitleText);
+                    PlaceCached((RectTransform)title.transform, 12f, 12f, ContentW, 46f);
                 }
 
                 RaceParticipant target = SpectatorTimerHelper.ResolveTarget(SpectatorService.Instance, race);
@@ -1092,66 +1316,88 @@ namespace PeakCSR
                 int routeIdx = race != null ? race.Route : timer.CurrentRouteIndex;
                 PcsrPlaystyle playstyle = SpectatorTimerHelper.ResolvePlaystyle(race);
 
-                string seedText = seedVal >= 0 ? seedVal.ToString(CultureInfo.InvariantCulture) : "-";
-                string mapLabel = RouteSignatureLabel(race, levelIdx, routeIdx);
-                string psTag = playstyle == PcsrPlaystyle.PureBody
-                    ? (" · <color=#FFCC40>" + CsrLoc.T("playstyle.purebody") + "</color>")
-                    : (" · <color=#9AA4B2>" + CsrLoc.T("profile.pb.mode.standard") + "</color>");
-                string line1 = Loc.T("hud.meta.seed", seedText) + " · " + MatchNaming.GetAscentShortName(ascentVal) + " · " + mapLabel + psTag;
+                int gemType = SpectatorSplitLedger.ResolveSeedType(race);
+                string metaKey = string.Concat(seedVal, "|", levelIdx, "|", routeIdx, "|", ascentVal, "|", (int)playstyle, "|", gemType, "|", (target != null ? target.SteamId : null), "|", (int)timer.State, "|", (showOwn ? 1 : 0), "|", (CsrLoc.Current == CsrLanguage.ZhCn ? 1 : 0));
+                string metaText;
+                if (!string.Equals(_lastMetaKey, metaKey, StringComparison.Ordinal))
+                {
+                    _lastMetaKey = metaKey;
+                    string seedText = seedVal >= 0 ? seedVal.ToString(CultureInfo.InvariantCulture) : "-";
+                    string mapLabel = RouteSignatureLabel(race, levelIdx, routeIdx);
+                    string psTag = playstyle == PcsrPlaystyle.PureBody
+                        ? (" · <color=#FFCC40>" + CsrLoc.T("playstyle.purebody") + "</color>")
+                        : (" · <color=#9AA4B2>" + CsrLoc.T("profile.pb.mode.standard") + "</color>");
+                    string gemTag = "";
+                    if (gemType >= 0 && gemType < GemColors.Length)
+                    {
+                        gemTag = " · <color=#" + HexOf(GemColors[gemType]) + ">"
+                            + ReportReasonText.DescribeGemDistribution(gemType) + "</color>";
+                    }
+                    string line1 = Loc.T("hud.meta.seed", seedText) + " · " + MatchNaming.GetAscentShortName(ascentVal) + " · " + mapLabel + psTag + gemTag;
 
-                string line2;
-                if (target == null)
-                {
-                    line2 = "<color=#" + ColorUtility.ToHtmlStringRGB(muted) + ">" + Loc.T("hud.watching", "-") + "</color>";
-                }
-                else if (showOwn)
-                {
-                    string tip = Loc.T("hud.clock.switchLive", SafeKeyText(), SpectatorTimerHelper.AliasName(target));
-                    line2 = "<color=#" + ColorUtility.ToHtmlStringRGB(gold) + ">" + Loc.T("hud.clock.own") + "</color>   <color=#" + ColorUtility.ToHtmlStringRGB(muted) + ">" + tip + "</color>";
+                    string line2;
+                    if (target == null)
+                    {
+                        line2 = "<color=#" + mutedHex + ">" + Loc.T("hud.watching", "-") + "</color>";
+                    }
+                    else if (showOwn)
+                    {
+                        string tip = Loc.T("hud.clock.switchLive", SafeKeyText(), SpectatorTimerHelper.AliasName(target));
+                        line2 = "<color=#" + goldHex + ">" + Loc.T("hud.clock.own") + "</color>   <color=#" + mutedHex + ">" + tip + "</color>";
+                    }
+                    else
+                    {
+                        line2 = "<color=#" + accentHex + ">" + Loc.T("hud.watching", SpectatorTimerHelper.AliasName(target)) + "</color>";
+                        if (timer.State == TimerState.Running)
+                        {
+                            line2 += "   <color=#" + mutedHex + ">" + Loc.T("hud.clock.switchOwn", SafeKeyText()) + "</color>";
+                        }
+                    }
+                    metaText = _lastMetaText = line1 + "\n" + line2;
                 }
                 else
                 {
-                    line2 = "<color=#" + ColorUtility.ToHtmlStringRGB(accent) + ">" + Loc.T("hud.watching", SpectatorTimerHelper.AliasName(target)) + "</color>";
-                    if (timer.State == TimerState.Running)
-                    {
-                        line2 += "   <color=#" + ColorUtility.ToHtmlStringRGB(muted) + ">" + Loc.T("hud.clock.switchOwn", SafeKeyText()) + "</color>";
-                    }
+                    metaText = _lastMetaText;
                 }
                 if (meta != null)
                 {
-                    meta.fontSize = 13f;
-                    meta.textWrappingMode = TextWrappingModes.NoWrap;
-                    meta.text = line1 + "\n" + line2;
-                    NativeUiFactory.Place((RectTransform)meta.transform, 12f, 62f, ContentW, 44f);
+                    SetFontSize(meta, 13f);
+                    if (meta.textWrappingMode != TextWrappingModes.NoWrap) meta.textWrappingMode = TextWrappingModes.NoWrap;
+                    SetText(meta, metaText);
+                    PlaceCached((RectTransform)meta.transform, 12f, 62f, ContentW, 44f);
                 }
 
                 float y = 110f;
                 if (cache.HeaderGo != null)
                 {
-                    cache.HeaderGo.SetActive(true);
-                    NativeUiFactory.Place((RectTransform)cache.HeaderGo.transform, 14f, y, ContentW, 20f);
-                    PlaceCol(cache.Header, 4f, ColSegW);
-                    PlaceCol(cache.HeaderCols[0], ColNetX, ColNetW);
-                    PlaceCol(cache.HeaderCols[1], ColSegDeltaX, ColSegDeltaW);
-                    PlaceCol(cache.HeaderCols[2], ColCumX, ColCumW);
-                    PlaceCol(cache.HeaderCols[4], ColCumDeltaX, ColCumDeltaW);
-                    if (cache.Header != null) { cache.Header.fontSize = 11.5f; cache.Header.color = muted; cache.Header.text = CsrLoc.T("spectator.timer.col_seg"); }
-                    string[] hdrTexts =
+                    SetActive(cache.HeaderGo, true);
+                    PlaceCached((RectTransform)cache.HeaderGo.transform, RowLeft, y, RowWidth, RowH);
+                    if (cache.HeaderBand != null) cache.HeaderBand.color = HeaderBandBg;
+                    PlaceCol(cache.Header, ColSegX, ColSegW);
+                    if (cache.HeaderCols.Count >= 4)
                     {
-                        CsrLoc.T("spectator.timer.col_net"),
-                        CsrLoc.T("spectator.timer.col_seg_delta"),
-                        CsrLoc.T("spectator.timer.col_cum"),
-                        CsrLoc.T("spectator.timer.col_cum_delta")
-                    };
-                    for (int i = 0; i < hdrTexts.Length && i < cache.HeaderCols.Count; i++)
-                    {
-                        TextMeshProUGUI hc = cache.HeaderCols[i];
-                        if (hc == null) continue;
-                        hc.fontSize = 11.5f;
-                        hc.color = muted;
-                        hc.text = hdrTexts[i];
+                        PlaceCol(cache.HeaderCols[0], ColNetX, ColNetW);
+                        PlaceCol(cache.HeaderCols[1], ColSegDeltaX, ColSegDeltaW);
+                        PlaceCol(cache.HeaderCols[2], ColCumX, ColCumW);
+                        PlaceCol(cache.HeaderCols[3], ColCumDeltaX, ColCumDeltaW);
                     }
-                    y += 21f;
+                    if (_headerLang != CsrLoc.Current)
+                    {
+                        _headerLang = CsrLoc.Current;
+                        SetText(cache.Header, CsrLoc.T("spectator.timer.col_seg"));
+                        SetText(cache.HeaderCols.Count > 0 ? cache.HeaderCols[0] : null, CsrLoc.T("spectator.timer.col_net"));
+                        SetText(cache.HeaderCols.Count > 1 ? cache.HeaderCols[1] : null, CsrLoc.T("spectator.timer.col_seg_delta"));
+                        SetText(cache.HeaderCols.Count > 2 ? cache.HeaderCols[2] : null, CsrLoc.T("spectator.timer.col_cum"));
+                        SetText(cache.HeaderCols.Count > 3 ? cache.HeaderCols[3] : null, CsrLoc.T("spectator.timer.col_cum_delta"));
+                    }
+                    for (int i = -1; i < cache.HeaderCols.Count; i++)
+                    {
+                        TextMeshProUGUI hc = i < 0 ? cache.Header : cache.HeaderCols[i];
+                        if (hc == null) continue;
+                        SetFontSize(hc, 11.5f);
+                        SetColor(hc, muted);
+                    }
+                    y += RowH + 2f;
                 }
 
                 if (showOwn)
@@ -1159,8 +1405,8 @@ namespace PeakCSR
                     y = DrawOwnSplits(cache.Rows, timer, y, accent, muted, textPrimary);
                     if (timeLabel != null)
                     {
-                        timeLabel.text = "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(timer.CurrentElapsedMs);
-                        timeLabel.color = textPrimary;
+                        SetText(timeLabel, "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(timer.CurrentElapsedMs));
+                        SetColor(timeLabel, textPrimary);
                     }
                 }
                 else
@@ -1169,16 +1415,22 @@ namespace PeakCSR
                     if (timeLabel != null)
                     {
                         long ms = SpectatorSplitLedger.ClockMsOf(target);
-                        timeLabel.text = "<size=36%><color=#" + ColorUtility.ToHtmlStringRGB(accent) + ">" + Loc.T("hud.clock.live") + "</color></size> <mspace=0.58em>"
-                            + (hasLiveTarget && ms > 0 ? SpectatorTimerHelper.FormatTime(ms) : "--:--.---");
-                        timeLabel.color = accent;
+                        string suffix = hasLiveTarget && ms > 0 ? SpectatorTimerHelper.FormatTime(ms) : "--:--.---";
+                        string key = suffix + "|" + accentHex;
+                        if (!string.Equals(_lastClockSuffix, key, StringComparison.Ordinal))
+                        {
+                            _lastClockSuffix = key;
+                            _lastClockText = "<size=36%><color=#" + accentHex + ">" + Loc.T("hud.clock.live") + "</color></size> <mspace=0.58em>" + suffix;
+                        }
+                        SetText(timeLabel, _lastClockText);
+                        SetColor(timeLabel, accent);
                     }
                 }
 
                 if (timeLabel != null)
                 {
-                    timeLabel.fontSize = 40f;
-                    NativeUiFactory.Place((RectTransform)timeLabel.transform, 12f, y, ContentW, 56f);
+                    SetFontSize(timeLabel, 40f);
+                    PlaceCached((RectTransform)timeLabel.transform, 12f, y, ContentW, 56f);
                     y += 56f;
                 }
 
@@ -1187,7 +1439,8 @@ namespace PeakCSR
                 y += 40f;
 
                 RectTransform panel = _panel(__instance);
-                if (panel != null) panel.sizeDelta = new Vector2(PanelWidth, y + 14f);
+                if (panel != null && (panel.sizeDelta - new Vector2(PanelWidth, y + 14f)).sqrMagnitude > 0.01f)
+                    panel.sizeDelta = new Vector2(PanelWidth, y + 14f);
             }
             catch (Exception ex)
             {
@@ -1198,16 +1451,100 @@ namespace PeakCSR
             }
         }
 
+        private static string _lastTitleKey;
+        private static string _lastTitleText;
+        private static string _lastMetaKey;
+        private static string _lastMetaText;
+        private static string _lastClockSuffix;
+        private static string _lastClockText;
+        private static CsrLanguage _headerLang = (CsrLanguage)(-1);
+        private static readonly HashSet<int> _overriddenPanels = new HashSet<int>();
+
+        // 退出观战回到比赛时, 把观战卡自建列/表头/底色/字号全部还原, 防止污染原版 RANKED 计时卡
+        private static void RestoreVanillaPanelState(NativeTimerPanel inst)
+        {
+            if (inst == null) return;
+            int id = inst.GetInstanceID();
+            if (!_overriddenPanels.Contains(id)) return;
+            _overriddenPanels.Remove(id);
+
+            try
+            {
+                PanelCache cache;
+                if (Caches.TryGetValue(id, out cache) && cache != null)
+                {
+                    SetActive(cache.HeaderGo, false);
+                    if (cache.HeaderBand != null) cache.HeaderBand.color = Color.clear;
+                    for (int i = 0; i < cache.Rows.Count; i++)
+                    {
+                        RowRefs r = cache.Rows[i];
+                        if (r == null || r.RootGo == null) continue;
+                        // 额外扩出来的 8..15 行原版从不使用, 直接隐藏
+                        if (i >= 8)
+                        {
+                            SetActive(r.RootGo, false);
+                            continue;
+                        }
+                        if (r.Cmp != null) { r.Cmp.text = ""; r.Cmp.gameObject.SetActive(false); }
+                        if (r.CumDelta != null) { r.CumDelta.text = ""; r.CumDelta.gameObject.SetActive(false); }
+                        if (r.Bg != null) r.Bg.color = Color.clear;
+                        if (r.Name != null)
+                        {
+                            r.Name.fontSize = 16f;
+                            r.Name.textWrappingMode = TextWrappingModes.NoWrap;
+                            r.Name.overflowMode = TextOverflowModes.Overflow;
+                        }
+                        if (r.Net != null)
+                        {
+                            r.Net.fontSize = 15f;
+                            r.Net.textWrappingMode = TextWrappingModes.NoWrap;
+                            r.Net.overflowMode = TextOverflowModes.Overflow;
+                        }
+                        if (r.Cum != null)
+                        {
+                            r.Cum.fontSize = 16f;
+                            r.Cum.textWrappingMode = TextWrappingModes.NoWrap;
+                            r.Cum.overflowMode = TextOverflowModes.Overflow;
+                        }
+                        // 让原版 RefreshContent 下一帧把原版列位置刷回标准 316 宽坐标
+                    }
+                    // 原版 RefreshSplits 只重摆 Root 不改子列局部坐标, 这里只恢复子列相对偏移与宽度, 不动已排好的行 y
+                    float contentWidth = 316f;
+                    for (int i = 0; i < cache.Rows.Count && i < 8; i++)
+                    {
+                        RowRefs r = cache.Rows[i];
+                        if (r == null) continue;
+                        if (r.Root != null) r.Root.sizeDelta = new Vector2(contentWidth + 8f, 26f);
+                        if (r.Name != null) NativeUiFactory.Place((RectTransform)r.Name.transform, 6f, 0f, contentWidth * 0.52f, 26f);
+                        if (r.Net != null) NativeUiFactory.Place((RectTransform)r.Net.transform, contentWidth * 0.45f, 0f, contentWidth * 0.22f, 26f);
+                        if (r.Cum != null) NativeUiFactory.Place((RectTransform)r.Cum.transform, contentWidth * 0.66f, 0f, contentWidth * 0.34f, 26f);
+                    }
+                }
+
+                TextMeshProUGUI title = _titleLabel(inst);
+                if (title != null) SetFontSize(title, 19f);
+                TextMeshProUGUI meta = _metaLabel(inst);
+                if (meta != null) SetFontSize(meta, 14f);
+                TextMeshProUGUI time = _timeLabel(inst);
+                if (time != null) SetFontSize(time, 44f);
+                TextMeshProUGUI cmp = _comparisonLabel(inst);
+                if (cmp != null) SetFontSize(cmp, 15f);
+                TextMeshProUGUI sob = _sobLabel(inst);
+                if (sob != null) SetFontSize(sob, 15f);
+            }
+            catch { }
+        }
+
         private static void PlaceCol(TextMeshProUGUI t, float x, float w)
         {
-            if (t != null) NativeUiFactory.Place((RectTransform)t.transform, x, 0f, w, RowH);
+            if (t != null) PlaceCached((RectTransform)t.transform, x, 0f, w, RowH);
         }
 
         private static void HideRows(List<RowRefs> rows)
         {
             for (int i = 0; i < rows.Count; i++)
             {
-                if (rows[i] != null && rows[i].RootGo != null) rows[i].RootGo.SetActive(false);
+                if (rows[i] != null) SetActive(rows[i].RootGo, false);
             }
         }
 
@@ -1229,15 +1566,15 @@ namespace PeakCSR
         {
             if (label == null) return;
             PlaceCol(label, x, w);
-            label.fontSize = 12.5f;
+            SetFontSize(label, 12.5f);
             if (!hasVal)
             {
-                label.text = "--";
-                label.color = muted;
+                SetText(label, "--");
+                SetColor(label, muted);
                 return;
             }
-            label.text = "<mspace=0.58em>" + SpectatorTimerHelper.FormatDelta(deltaMs);
-            label.color = deltaMs < 0 ? ahead : (deltaMs > 0 ? behind : muted);
+            SetText(label, "<mspace=0.58em>" + SpectatorTimerHelper.FormatDelta(deltaMs));
+            SetColor(label, deltaMs < 0 ? ahead : (deltaMs > 0 ? behind : muted));
         }
 
         private static float DrawWatchedSplits(List<RowRefs> rows, RaceParticipant runner, float y,
@@ -1306,20 +1643,26 @@ namespace PeakCSR
             {
                 RowRefs r = rows[i];
                 if (r == null || r.RootGo == null) continue;
-                r.RootGo.SetActive(true);
-                NativeUiFactory.Place(r.Root, 8f, y, ContentW + 8f, RowH);
+                SetActive(r.RootGo, true);
+                PlaceCached(r.Root, RowLeft, y, RowWidth, RowH);
                 y += RowH;
 
                 SpectatorSplitLedger.WatchSegment seg = segs[i];
                 bool isNadir = seg.IsNadir;
                 long tMs = cum[i];
+                bool isCurrentRow = i == currentSegIdx && SpectatorSplitLedger.GetPeakMs(sid) == null;
+                if (r.Bg != null)
+                {
+                    Color bgc = isCurrentRow ? RowActiveBg : (i % 2 == 1 ? RowStripeBg : Color.clear);
+                    if (r.Bg.color != bgc) r.Bg.color = bgc;
+                }
 
                 if (r.Name != null)
                 {
-                    PlaceCol(r.Name, 4f, ColSegW);
-                    r.Name.fontSize = 13f;
-                    r.Name.text = SpectatorTimerHelper.LabelForKey(seg.Key);
-                    r.Name.color = isNadir ? accent : textPrimary;
+                    PlaceCol(r.Name, ColSegX, ColSegW);
+                    SetFontSize(r.Name, 13f);
+                    SetText(r.Name, SpectatorTimerHelper.LabelForKey(seg.Key));
+                    SetColor(r.Name, isNadir ? accent : textPrimary);
                 }
 
                 // 单段净用时: 第 1 段起点即开赛; 其余必须紧邻前段累计已知, 否则一律 -- (绝不拿累计顶替)
@@ -1368,9 +1711,9 @@ namespace PeakCSR
                 if (r.Net != null)
                 {
                     PlaceCol(r.Net, ColNetX, ColNetW);
-                    r.Net.fontSize = 12.5f;
-                    r.Net.text = hasNet ? "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(netMs) : "--";
-                    r.Net.color = hasNet ? textPrimary : muted;
+                    SetFontSize(r.Net, 12.5f);
+                    SetText(r.Net, hasNet ? "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(netMs) : "--");
+                    SetColor(r.Net, hasNet ? textPrimary : muted);
                 }
 
                 BuildDeltaCell(r.Cmp, ColSegDeltaX, ColSegDeltaW, hasNet && oppHasNet, netMs - oppNetMs, ahead, behind, muted);
@@ -1378,15 +1721,15 @@ namespace PeakCSR
                 if (r.Cum != null)
                 {
                     PlaceCol(r.Cum, ColCumX, ColCumW);
-                    r.Cum.fontSize = 12.5f;
+                    SetFontSize(r.Cum, 12.5f);
                     bool isLiveNadir = isNadir && SpectatorSplitLedger.GetPeakMs(sid) == null && entered[i];
-                    r.Cum.text = tMs > 0 ? "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(tMs) : "--";
-                    r.Cum.color = tMs <= 0 ? muted : (isLiveNadir ? accent : textPrimary);
+                    SetText(r.Cum, tMs > 0 ? "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(tMs) : "--");
+                    SetColor(r.Cum, tMs <= 0 ? muted : (isLiveNadir ? accent : textPrimary));
                 }
 
                 BuildDeltaCell(r.CumDelta, ColCumDeltaX, ColCumDeltaW, tMs > 0 && oCum > 0, tMs - oCum, ahead, behind, muted);
             }
-            return y + 6f;
+            return y + 5f;
         }
 
         private static void DrawWatchedFooter(RaceInfo race, RaceParticipant runner, float y,
@@ -1394,28 +1737,30 @@ namespace PeakCSR
         {
             if (comparison != null)
             {
-                comparison.gameObject.SetActive(true);
+                SetActive(comparison.gameObject, true);
                 int total = 0;
-                int ahead = 0;
+                int aheadCount = 0;
                 if (race != null && race.Runners != null && runner != null)
                 {
                     foreach (RaceParticipant r in race.Runners)
                     {
                         if (r == null || r.IsSpectator || r.Removed) continue;
                         total++;
-                        if (r.SteamId != runner.SteamId && r.Progress > runner.Progress) ahead++;
+                        if (r.SteamId != runner.SteamId && r.Progress > runner.Progress) aheadCount++;
                     }
                 }
-                comparison.text = Loc.T("hud.watching.place") + "<pos=62%>" + $"{(total > 0 ? ahead + 1 : 1)} / {Math.Max(total, 1)}";
-                NativeUiFactory.Place((RectTransform)comparison.transform, 12f, y, ContentW, 20f);
+                SetText(comparison, Loc.T("hud.watching.place") + "<pos=48%>" + (total > 0 ? aheadCount + 1 : 1) + " / " + Math.Max(total, 1));
+                SetFontSize(comparison, 13f);
+                PlaceCached((RectTransform)comparison.transform, 12f, y, ContentW, 20f);
             }
             if (sob != null)
             {
-                sob.gameObject.SetActive(true);
-                sob.text = Loc.T("hud.watching.progress") + "<pos=62%>" + RaceProgressPercentFormat.Format(runner != null ? runner.Progress : 0f);
-                NativeUiFactory.Place((RectTransform)sob.transform, 12f, y + 20f, ContentW, 20f);
+                SetActive(sob.gameObject, true);
+                SetText(sob, Loc.T("hud.watching.progress") + "<pos=48%>" + RaceProgressPercentFormat.Format(runner != null ? runner.Progress : 0f));
+                SetFontSize(sob, 13f);
+                PlaceCached((RectTransform)sob.transform, 12f, y + 20f, ContentW, 20f);
             }
-            if (status != null) status.gameObject.SetActive(false);
+            if (status != null) SetActive(status.gameObject, false);
         }
 
         private static float DrawOwnSplits(List<RowRefs> rows, RaceTimer timer, float y,
@@ -1430,33 +1775,34 @@ namespace PeakCSR
             {
                 RowRefs r = rows[i];
                 if (r == null || r.RootGo == null) continue;
-                r.RootGo.SetActive(true);
-                NativeUiFactory.Place(r.Root, 8f, y, ContentW + 8f, RowH);
+                SetActive(r.RootGo, true);
+                PlaceCached(r.Root, RowLeft, y, RowWidth, RowH);
+                if (r.Bg != null) r.Bg.color = i % 2 == 1 ? RowStripeBg : Color.clear;
                 y += RowH;
-                PlaceCol(r.Name, 4f, ColSegW);
+                PlaceCol(r.Name, ColSegX, ColSegW);
                 PlaceCol(r.Net, ColNetX, ColNetW);
                 PlaceCol(r.Cmp, ColSegDeltaX, ColSegDeltaW);
                 PlaceCol(r.Cum, ColCumX, ColCumW);
                 if (r.CumDelta != null)
                 {
                     PlaceCol(r.CumDelta, ColCumDeltaX, ColCumDeltaW);
-                    r.CumDelta.text = "";
+                    SetText(r.CumDelta, "");
                 }
 
                 if (running && i == list.Count)
                 {
-                    if (r.Name != null) { r.Name.fontSize = 13.5f; r.Name.text = "…"; r.Name.color = accent; }
-                    if (r.Net != null) r.Net.text = "";
-                    if (r.Cmp != null) r.Cmp.text = "";
-                    if (r.Cum != null) r.Cum.text = "";
+                    if (r.Name != null) { SetFontSize(r.Name, 13.5f); SetText(r.Name, "…"); SetColor(r.Name, accent); }
+                    if (r.Net != null) SetText(r.Net, "");
+                    if (r.Cmp != null) SetText(r.Cmp, "");
+                    if (r.Cum != null) SetText(r.Cum, "");
                     continue;
                 }
 
                 long prev = i > 0 ? list[i - 1].ElapsedMs : 0;
-                if (r.Name != null) { r.Name.fontSize = 13.5f; r.Name.text = list[i].SegmentName; r.Name.color = textPrimary; }
-                if (r.Net != null) { r.Net.fontSize = 12.5f; r.Net.text = "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(list[i].ElapsedMs - prev); r.Net.color = textPrimary; }
-                if (r.Cmp != null) { r.Cmp.fontSize = 12.5f; r.Cmp.text = "--"; r.Cmp.color = muted; }
-                if (r.Cum != null) { r.Cum.fontSize = 13.5f; r.Cum.text = "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(list[i].ElapsedMs); r.Cum.color = textPrimary; }
+                if (r.Name != null) { SetFontSize(r.Name, 13.5f); SetText(r.Name, list[i].SegmentName); SetColor(r.Name, textPrimary); }
+                if (r.Net != null) { SetFontSize(r.Net, 12.5f); SetText(r.Net, "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(list[i].ElapsedMs - prev)); SetColor(r.Net, textPrimary); }
+                if (r.Cmp != null) { SetFontSize(r.Cmp, 12.5f); SetText(r.Cmp, "--"); SetColor(r.Cmp, muted); }
+                if (r.Cum != null) { SetFontSize(r.Cum, 13.5f); SetText(r.Cum, "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(list[i].ElapsedMs)); SetColor(r.Cum, textPrimary); }
             }
             return y + 4f;
         }
@@ -1466,17 +1812,19 @@ namespace PeakCSR
         {
             if (comparison != null)
             {
-                comparison.gameObject.SetActive(true);
-                comparison.text = Loc.T("hud.compare") + "<pos=62%>-";
-                NativeUiFactory.Place((RectTransform)comparison.transform, 12f, y, ContentW, 20f);
+                SetActive(comparison.gameObject, true);
+                SetText(comparison, Loc.T("hud.compare") + "<pos=48%>-");
+                SetFontSize(comparison, 13f);
+                PlaceCached((RectTransform)comparison.transform, 12f, y, ContentW, 20f);
             }
             if (sob != null)
             {
-                sob.gameObject.SetActive(true);
-                sob.text = Loc.T("hud.sob") + "<pos=62%>-";
-                NativeUiFactory.Place((RectTransform)sob.transform, 12f, y + 20f, ContentW, 20f);
+                SetActive(sob.gameObject, true);
+                SetText(sob, Loc.T("hud.sob") + "<pos=48%>-");
+                SetFontSize(sob, 13f);
+                PlaceCached((RectTransform)sob.transform, 12f, y + 20f, ContentW, 20f);
             }
-            if (status != null) status.gameObject.SetActive(false);
+            if (status != null) SetActive(status.gameObject, false);
         }
 
         private static string SafeKeyText()
@@ -1531,32 +1879,43 @@ namespace PeakCSR
             }
         }
 
+        private static string _racerPlaystyleLastRaw;
+        private static string _racerPlaystyleLastOut;
+
         public static void AppendPlaystyleForRacer(NativeTimerPanel inst)
         {
             try
             {
-                if (!PcsrLiveRaceGate.IsPcsrRoom()) return;
+                if (ReplayPlaybackService.Active || !PcsrLiveRaceGate.IsPcsrRoom()) return;
                 if (SpectatorTimerHelper.ShouldOverride(inst)) return;
 
                 EnsureRefs();
                 TextMeshProUGUI meta = _metaLabel(inst);
-                if (meta == null || string.IsNullOrEmpty(meta.text)) return;
+                if (meta == null) return;
+                string raw = meta.text;
+                if (string.IsNullOrEmpty(raw)) return;
 
-                RaceInfo race = PcsrLiveRaceGate.CurrentRace;
-                int ascent = race != null ? race.Ascent : RaceTimer.Instance != null ? RaceTimer.Instance.CurrentAscentLevel : 0;
-                string cleanAscent = MatchNaming.GetAscentShortName(ascent);
-                string text = meta.text
-                    .Replace(Loc.T("hud.meta.ascent", RunConfigService.GetAscentShortName(ascent)), cleanAscent)
-                    .Replace(Loc.T("hud.meta.ascent", ascent), cleanAscent);
+                string cachedOut = _racerPlaystyleLastOut;
+                if (!string.Equals(raw, _racerPlaystyleLastRaw, StringComparison.Ordinal) || cachedOut == null)
+                {
+                    RaceInfo race = PcsrLiveRaceGate.CurrentRace;
+                    int ascent = race != null ? race.Ascent : RaceTimer.Instance != null ? RaceTimer.Instance.CurrentAscentLevel : 0;
+                    string cleanAscent = MatchNaming.GetAscentShortName(ascent);
+                    string text = raw
+                        .Replace(Loc.T("hud.meta.ascent", RunConfigService.GetAscentShortName(ascent)), cleanAscent)
+                        .Replace(Loc.T("hud.meta.ascent", ascent), cleanAscent);
 
-                PcsrPlaystyle ps = SpectatorTimerHelper.ResolvePlaystyle(race);
-                string tag = ps == PcsrPlaystyle.PureBody
-                    ? (" · <color=#FFCC40>" + CsrLoc.T("playstyle.purebody") + "</color>")
-                    : (" · <color=#9AA4B2>" + CsrLoc.T("profile.pb.mode.standard") + "</color>");
+                    PcsrPlaystyle ps = SpectatorTimerHelper.ResolvePlaystyle(race);
+                    string tag = ps == PcsrPlaystyle.PureBody
+                        ? (" · <color=#FFCC40>" + CsrLoc.T("playstyle.purebody") + "</color>")
+                        : (" · <color=#9AA4B2>" + CsrLoc.T("profile.pb.mode.standard") + "</color>");
 
-                int nl = text.IndexOf('\n');
-                text = nl >= 0 ? text.Substring(0, nl) + tag + text.Substring(nl) : text + tag;
-                if (!string.Equals(meta.text, text, StringComparison.Ordinal)) meta.text = text;
+                    int nl = text.IndexOf('\n');
+                    cachedOut = nl >= 0 ? text.Substring(0, nl) + tag + text.Substring(nl) : text + tag;
+                    _racerPlaystyleLastRaw = raw;
+                    _racerPlaystyleLastOut = cachedOut;
+                }
+                SetText(meta, cachedOut);
             }
             catch { }
         }
