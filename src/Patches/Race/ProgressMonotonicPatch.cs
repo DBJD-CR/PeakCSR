@@ -101,6 +101,9 @@ namespace PeakCSR
             _prepared = null;
         }
 
+        private static int _correctedFrame = int.MinValue;
+        private static float _correctedValue;
+
         public static void Postfix(ref float __result)
         {
             try
@@ -109,12 +112,21 @@ namespace PeakCSR
                 if (!MatchCoordinator.IsCurrentPeakCsrMatch()) return;
                 if (__result < 0f) return;
 
+                int frame = UnityEngine.Time.frameCount;
+                if (frame == _correctedFrame)
+                {
+                    __result = _correctedValue;
+                    return;
+                }
+
                 bool finished = HasSelfClimbedToPeak();
                 float geometric = ComputeGeometricProgress();
                 float value = geometric >= 0f ? geometric : __result;
                 TrackFallback(geometric < 0f);
 
                 __result = ProgressMonotonicState.Correct(value, finished);
+                _correctedValue = __result;
+                _correctedFrame = frame;
             }
             catch (Exception ex)
             {
