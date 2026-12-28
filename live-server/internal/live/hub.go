@@ -468,7 +468,7 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 	}
 	self.progress = p.Progress
 	if p.Biome != "" {
-		self.biome = p.Biome
+		self.biome = advanceBiome(self.biome, p.Biome)
 	}
 	self.nadir = self.nadir || p.Nadir
 	if p.NadirEntryMs > 0 && self.nadirEntryMs == 0 {
@@ -529,7 +529,7 @@ func (h *Hub) IngestPush(p *PushPayload) (string, bool) {
 				prevOppDown = opp.down
 				opp.progress = p.OppHint.Progress
 				if p.OppHint.Biome != "" {
-					opp.biome = p.OppHint.Biome
+					opp.biome = advanceBiome(opp.biome, p.OppHint.Biome)
 				}
 				opp.nadir = opp.nadir || p.OppHint.Nadir
 				if p.OppHint.NadirEntryMs > 0 && opp.nadirEntryMs == 0 {
