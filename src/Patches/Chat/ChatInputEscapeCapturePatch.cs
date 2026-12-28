@@ -45,23 +45,29 @@ namespace PeakCSR
         }
     }
 
-    // 打字态或刚 ESC 关闭聊天后的保护窗内, 冻结 RANKED 观战控制循环 (ESC 不再打开排名卡, Tab/F 不穿透, 鼠标不转视角)
+    // 打字态保持 SpectatorService.Update 继续驱动相机附着, 只清理 pause 标志;
+    // Tab / F / OpenRace 穿透与鼠标转向分别在下方按键补丁和跟随补丁里单独拦截
     [HarmonyPatch(typeof(SpectatorService), "Update")]
     [HarmonyPriority(Priority.First)]
     public static class SpectatorChatTypingCapturePatch
     {
-        public static bool Prefix()
+        public static void Prefix()
         {
             try
             {
-                if (!ChatInputEscapeCapture.IsActive) return true;
-                ChatInputEscapeCapture.ClearPauseFlag();
-                return false;
+                if (ChatInputEscapeCapture.IsActive) ChatInputEscapeCapture.ClearPauseFlag();
             }
-            catch
-            {
-                return true;
-            }
+            catch { }
+        }
+    }
+
+    // 打字态或保护窗内禁止 F 切换附着穿透 (Tab 切人守卫见 LiveChatChannelController)
+    [HarmonyPatch(typeof(SpectatorService), "ToggleAttach")]
+    public static class SpectatorToggleAttachTypingGuardPatch
+    {
+        public static bool Prefix()
+        {
+            return !ChatInputEscapeCapture.IsActive;
         }
     }
 
