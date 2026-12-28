@@ -21,6 +21,7 @@ namespace PeakCSR
         {
             public ushort Id;
             public int Percent = -1; // -1 = 该物品无 UseRemainingPercentage 进度条
+            public int Cooked;       // DataEntryKey.CookedAmount (0..12)
         }
 
         private sealed class PeerSnapshot
@@ -28,6 +29,7 @@ namespace PeakCSR
             public int SelectedSlot = -1; // 0..2 腰带, 3 背包, 250 临时槽, -1 空手未选槽
             public readonly SlotFuel[] Belt = new SlotFuel[3];
             public SlotFuel Hand = new SlotFuel();
+            public SlotFuel Pack = new SlotFuel();
             public float LastReceivedRealtime;
         }
 
@@ -83,21 +85,23 @@ namespace PeakCSR
             catch { selectedSlot = -1; }
 
             string[] parts = new string[4];
+            int[] cooks = new int[5];
             for (int i = 0; i < 3; i++)
             {
                 ushort id = 0xFFFF;
-                int pct = -1;
+                int pct = -1, cook = 0;
                 try
                 {
                     ItemSlot slot = local.player.itemSlots != null && i < local.player.itemSlots.Length ? local.player.itemSlots[i] : null;
-                    ReadSlotFuel(slot, out id, out pct);
+                    ReadSlotFuel(slot, out id, out pct, out cook);
                 }
                 catch { }
                 parts[i] = id.ToString(CultureInfo.InvariantCulture) + ":" + pct.ToString(CultureInfo.InvariantCulture);
+                cooks[i] = cook;
             }
 
             ushort handId = 0xFFFF;
-            int handPct = -1;
+            int handPct = -1, handCook = 0;
             try
             {
                 Item current = local.data.currentItem;
@@ -105,21 +109,54 @@ namespace PeakCSR
                 {
                     handId = current.itemID;
                     ReadInstancePercent(current.data, out handPct);
+                    handCook = ReadInstanceCooked(current.data);
                 }
             }
             catch { }
             parts[3] = handId.ToString(CultureInfo.InvariantCulture) + ":" + handPct.ToString(CultureInfo.InvariantCulture);
-            payload = selectedSlot.ToString(CultureInfo.InvariantCulture) + "|" + string.Join(",", parts);
+            cooks[3] = handCook;
+
+            ushort packId = 0xFFFF;
+            int packPct = -1, packCook = 0;
+            try
+            {
+                if (local.player.backpackSlot != null)
+                    ReadSlotFuel(local.player.backpackSlot, out packId, out packPct, out packCook);
+            }
+            catch { }
+            cooks[4] = packCook;
+
+            // 烹饪次数放在第 3 段: 旧客户端只读前两段并忽略多余段, 保证新旧混用时燃料条解析不受影响
+            string cookCsv = string.Join(",", new string[]
+            {
+                cooks[0].ToString(CultureInfo.InvariantCulture),
+                cooks[1].ToString(CultureInfo.InvariantCulture),
+                cooks[2].ToString(CultureInfo.InvariantCulture),
+                cooks[3].ToString(CultureInfo.InvariantCulture),
+                cooks[4].ToString(CultureInfo.InvariantCulture)
+            });
+            payload = selectedSlot.ToString(CultureInfo.InvariantCulture) + "|" + string.Join(",", parts) + "|" + cookCsv;
         }
 
-        private static void ReadSlotFuel(ItemSlot slot, out ushort id, out int pct)
+        private static void ReadSlotFuel(ItemSlot slot, out ushort id, out int pct, out int cook)
         {
             id = 0xFFFF;
             pct = -1;
+            cook = 0;
             if (slot == null || slot.prefab == null) return;
             id = slot.prefab.itemID;
             ItemInstanceData data = slot.data != null ? slot.data : slot.prefab.data;
             ReadInstancePercent(data, out pct);
+            cook = ReadInstanceCooked(data);
+        }
+
+        private static int ReadInstanceCooked(ItemInstanceData data)
+        {
+            if (data == null) return 0;
+            IntItemData val;
+            if (data.TryGetDataEntry<IntItemData>(DataEntryKey.CookedAmount, out val) && val != null)
+                return Mathf.Clamp(val.Value, 0, 12);
+            return 0;
         }
 
         private static void ReadInstancePercent(ItemInstanceData data, out int pct)
@@ -161,6 +198,20 @@ namespace PeakCSR
                 PeerSnapshot snap = new PeerSnapshot { SelectedSlot = sel, LastReceivedRealtime = Time.unscaledTime };
                 for (int i = 0; i < 3; i++) snap.Belt[i] = ParseSlotFuel(items[i]);
                 snap.Hand = ParseSlotFuel(items[3]);
+
+                // 第 3 段依次为 腰带0/1/2、手持、背包 的烹饪次数
+                if (top.Length >= 3)
+                {
+                    string[] cookParts = top[2].Split(',');
+                    if (cookParts.Length >= 5)
+                    {
+                        ApplyCookValue(snap.Belt[0], cookParts[0]);
+                        ApplyCookValue(snap.Belt[1], cookParts[1]);
+                        ApplyCookValue(snap.Belt[2], cookParts[2]);
+                        ApplyCookValue(snap.Hand, cookParts[3]);
+                        ApplyCookValue(snap.Pack, cookParts[4]);
+                    }
+                }
                 PeerStates[entry.SteamId] = snap;
             }
             catch { }
@@ -185,11 +236,20 @@ namespace PeakCSR
             return f;
         }
 
-        public static bool TryGetBySteamId(string steamId, out int selectedSlot, out SlotFuel[] belt, out SlotFuel hand)
+        private static void ApplyCookValue(SlotFuel target, string text)
+        {
+            if (target == null || string.IsNullOrEmpty(text)) return;
+            int cook;
+            if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out cook))
+                target.Cooked = Mathf.Clamp(cook, 0, 12);
+        }
+
+        public static bool TryGetBySteamId(string steamId, out int selectedSlot, out SlotFuel[] belt, out SlotFuel hand, out SlotFuel pack)
         {
             selectedSlot = -1;
             belt = null;
             hand = null;
+            pack = null;
             if (string.IsNullOrEmpty(steamId)) return false;
 
             PeerSnapshot snap;
@@ -199,6 +259,7 @@ namespace PeakCSR
             selectedSlot = snap.SelectedSlot;
             belt = snap.Belt;
             hand = snap.Hand;
+            pack = snap.Pack;
             return true;
         }
 
