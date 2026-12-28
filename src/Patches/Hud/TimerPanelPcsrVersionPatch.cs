@@ -11,6 +11,8 @@ namespace PeakCSR
     public static class TimerPanelPcsrVersionPatch
     {
         private static AccessTools.FieldRef<NativeTimerPanel, TextMeshProUGUI> _metaLabel;
+        private static string _lastRaw;
+        private static string _lastOut;
 
         public static void Postfix(NativeTimerPanel __instance)
         {
@@ -27,13 +29,20 @@ namespace PeakCSR
                 // 已追加过就不再重复
                 if (raw.IndexOf(" · PeakCSR ", StringComparison.Ordinal) >= 0) return;
 
-                string rateToken = "PEAK RANKED " + RankedPeak.Plugin.DisplayVersion;
-                int idx = raw.IndexOf(rateToken, StringComparison.Ordinal);
-                if (idx < 0) return;
+                string outText = _lastOut;
+                if (!string.Equals(raw, _lastRaw, StringComparison.Ordinal) || outText == null)
+                {
+                    string rateToken = "PEAK RANKED " + RankedPeak.Plugin.DisplayVersion;
+                    int idx = raw.IndexOf(rateToken, StringComparison.Ordinal);
+                    if (idx < 0) return;
 
-                string insert = " · PeakCSR " + Plugin.PluginVersion;
-                int at = idx + rateToken.Length;
-                label.text = raw.Substring(0, at) + insert + raw.Substring(at);
+                    string insert = " · PeakCSR " + Plugin.PluginVersion;
+                    int at = idx + rateToken.Length;
+                    outText = raw.Substring(0, at) + insert + raw.Substring(at);
+                    _lastRaw = raw;
+                    _lastOut = outText;
+                }
+                if (label.text != outText) label.text = outText;
             }
             catch (Exception ex)
             {
