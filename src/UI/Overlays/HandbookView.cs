@@ -509,7 +509,7 @@ namespace PeakCSR
                         new string[] { "0 (FP)", "9", "15" },
                         delegate
                         {
-                            float v = plugin.SpectatorDefaultAttachDistance != null ? plugin.SpectatorDefaultAttachDistance.Value : 9f;
+                            float v = plugin.SpectatorDefaultAttachDistance != null ? plugin.SpectatorDefaultAttachDistance.Value : 0f;
                             if (v < 4.5f) return 0;
                             if (v < 12f) return 1;
                             return 2;
@@ -522,21 +522,53 @@ namespace PeakCSR
                             }
                         }, 88f);
 
-                    g.Toggle(CsrLoc.T("handbook.set.spec.ghost.title"), CsrLoc.T("handbook.set.spec.ghost.desc"),
-                        delegate { return plugin.SpectatorHideGhostAtZeroDistance == null || plugin.SpectatorHideGhostAtZeroDistance.Value; },
-                        delegate (bool v) { if (plugin.SpectatorHideGhostAtZeroDistance != null) plugin.SpectatorHideGhostAtZeroDistance.Value = v; });
-
                     g.Toggle(CsrLoc.T("handbook.set.spec.fp.title"), CsrLoc.T("handbook.set.spec.fp.desc"),
-                        delegate { return plugin.SpectatorFirstPersonLook != null && plugin.SpectatorFirstPersonLook.Value; },
+                        delegate { return plugin.SpectatorFirstPersonLook == null || plugin.SpectatorFirstPersonLook.Value; },
                         delegate (bool v) { if (plugin.SpectatorFirstPersonLook != null) plugin.SpectatorFirstPersonLook.Value = v; });
 
+                    g.Choice(CsrLoc.T("handbook.set.spec.itemop.title"), CsrLoc.T("handbook.set.spec.itemop.desc"),
+                        new string[] { "20%", "40%", "60%", "80%", "100%" },
+                        delegate
+                        {
+                            float v = plugin.SpectatorFirstPersonItemOpacity != null ? plugin.SpectatorFirstPersonItemOpacity.Value : 1f;
+                            if (v < 0.3f) return 0;
+                            if (v < 0.5f) return 1;
+                            if (v < 0.7f) return 2;
+                            if (v < 0.9f) return 3;
+                            return 4;
+                        },
+                        delegate (int i)
+                        {
+                            if (plugin.SpectatorFirstPersonItemOpacity != null)
+                            {
+                                float[] steps = { 0.2f, 0.4f, 0.6f, 0.8f, 1f };
+                                if (i >= 0 && i < steps.Length) plugin.SpectatorFirstPersonItemOpacity.Value = steps[i];
+                            }
+                        }, 64f);
+
                     g.Toggle(CsrLoc.T("handbook.set.spec.hud.title"), CsrLoc.T("handbook.set.spec.hud.desc"),
-                        delegate { return plugin.SpectatorSyncNativeHud != null && plugin.SpectatorSyncNativeHud.Value; },
+                        delegate { return plugin.SpectatorSyncNativeHud == null || plugin.SpectatorSyncNativeHud.Value; },
                         delegate (bool v) { if (plugin.SpectatorSyncNativeHud != null) plugin.SpectatorSyncNativeHud.Value = v; });
 
                     g.Toggle(CsrLoc.T("handbook.set.spec.hudsfx.title"), CsrLoc.T("handbook.set.spec.hudsfx.desc"),
                         delegate { return plugin.SpectatorHudStaminaSfx != null && plugin.SpectatorHudStaminaSfx.Value; },
                         delegate (bool v) { if (plugin.SpectatorHudStaminaSfx != null) plugin.SpectatorHudStaminaSfx.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.spec.world.title"), CsrLoc.T("handbook.set.spec.world.desc"),
+                        delegate { return plugin.SpectatorWorldSyncEnabled == null || plugin.SpectatorWorldSyncEnabled.Value; },
+                        delegate (bool v) { if (plugin.SpectatorWorldSyncEnabled != null) plugin.SpectatorWorldSyncEnabled.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.spec.showall.title"), CsrLoc.T("handbook.set.spec.showall.desc"),
+                        delegate { return plugin.SpectatorPlacementShowAll != null && plugin.SpectatorPlacementShowAll.Value; },
+                        delegate (bool v) { if (plugin.SpectatorPlacementShowAll != null) plugin.SpectatorPlacementShowAll.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.spec.numb.title"), CsrLoc.T("handbook.set.spec.numb.desc"),
+                        delegate { return plugin.SpectatorNumbHudMask == null || plugin.SpectatorNumbHudMask.Value; },
+                        delegate (bool v) { if (plugin.SpectatorNumbHudMask != null) plugin.SpectatorNumbHudMask.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.spec.blind.title"), CsrLoc.T("handbook.set.spec.blind.desc"),
+                        delegate { return plugin.SpectatorBlindWhiteout != null && plugin.SpectatorBlindWhiteout.Value; },
+                        delegate (bool v) { if (plugin.SpectatorBlindWhiteout != null) plugin.SpectatorBlindWhiteout.Value = v; });
                 }));
 
             // 全服聊天室与播报设置
