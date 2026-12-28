@@ -34,6 +34,9 @@ namespace PeakCSR
         // 供倒计时覆盖层读取的最近一次排位预测宝石类型 (-1 = 尚未预测)
         public static int LastSeedType { get; private set; } = SeedTypePredictor.Unknown;
 
+        // 观战态本地静默预测兜底结果 (-1 = 尚未预测出)
+        public static int SpectatorLocalSeedType { get; private set; } = SeedTypePredictor.Unknown;
+
         private void Update()
         {
             bool practiceHandled = TryPractice();
@@ -140,9 +143,11 @@ namespace PeakCSR
                 || race.Status == "countdown"
                 || race.Status == "running";
             if (!window) return;
-            if (!PcsrLiveRaceGate.IsRacerView()) { ResetState(); return; }
 
-            string key = (race.InviteCode ?? "") + "|" + race.Seed + "|" + race.LevelIndex;
+            bool racerView = PcsrLiveRaceGate.IsRacerView();
+            if (!racerView && !PcsrLiveRaceGate.IsWatchingOthers()) { ResetState(); return; }
+
+            string key = (race.InviteCode ?? "") + "|" + race.Seed + "|" + race.LevelIndex + (racerView ? "|r" : "|s");
             if (!string.Equals(key, _sessionKey, System.StringComparison.Ordinal))
             {
                 _sessionKey = key;
@@ -152,6 +157,7 @@ namespace PeakCSR
                 _sessionStart = Time.unscaledTime;
                 _nextTry = 0f;
                 LastSeedType = SeedTypePredictor.Unknown;
+                SpectatorLocalSeedType = SeedTypePredictor.Unknown;
             }
             if (_announced || _gaveUp) return;
 
@@ -178,6 +184,14 @@ namespace PeakCSR
             }
 
             _announced = true;
+            if (!racerView)
+            {
+                // 观战端只把本地预测结果作为协议同步的兜底, 不刷聊天框、不写选手会话
+                SpectatorLocalSeedType = seedType;
+                PcsrLog.LogInfo("[PeakCSR] 观战端本地兜底宝石预测: " + seedType);
+                return;
+            }
+
             LastSeedType = seedType;
             try
             {
@@ -188,6 +202,7 @@ namespace PeakCSR
                 if (gw != null)
                 {
                     gw.PushSystemChat(CsrLoc.T("chat.seedtype", summary, SeedTypePredictor.Name(seedType)));
+                    gw.SendChat(PcsrProtocol.EncodeSeedType(seedType));
                 }
             }
             catch (System.Exception ex)
@@ -199,6 +214,29 @@ namespace PeakCSR
             }
         }
 
+        // 选手侧回复观战端宝石查询; 优先用已预测的会话值, 否则读本地最近一次预测
+        public static bool TryGetRacerSeedType(out int seedType)
+        {
+            seedType = SeedTypePredictor.Unknown;
+            try
+            {
+                MatchCoordinator mc = MatchCoordinator.Instance;
+                MatchSession session = mc != null ? mc.CurrentSession : null;
+                if (session != null && session.SeedType >= 0)
+                {
+                    seedType = session.SeedType;
+                    return true;
+                }
+                if (LastSeedType >= 0)
+                {
+                    seedType = LastSeedType;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private void ResetState()
         {
             _sessionKey = "";
@@ -208,6 +246,7 @@ namespace PeakCSR
             _sessionStart = 0f;
             _nextTry = 0f;
             LastSeedType = SeedTypePredictor.Unknown;
+            SpectatorLocalSeedType = SeedTypePredictor.Unknown;
         }
 
         private void ResetPractice()
