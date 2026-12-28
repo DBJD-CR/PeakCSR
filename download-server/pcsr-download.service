@@ -20,6 +20,9 @@ Environment=PCSR_DL_PER_IP_CONCURRENCY=2
 Environment=PCSR_DL_GLOBAL_CONCURRENCY=32
 Environment=PCSR_DL_PER_CONN_MBPS=4
 Environment=PCSR_DL_GLOBAL_MBPS=24
+Environment=PCSR_REPLAY_DIR=/var/lib/pcsr-download/replays
+Environment=PCSR_REPLAY_MAX_GB=6
+Environment=PCSR_REPLAY_KEEP_DAYS=60
 
 NoNewPrivileges=true
 PrivateTmp=true

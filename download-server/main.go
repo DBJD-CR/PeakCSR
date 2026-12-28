@@ -25,6 +25,10 @@ var filenamePattern = regexp.MustCompile(`^DBJD-CR-PeakCSR-(\d+\.\d+\.\d+)\.zip$
 type config struct {
 	Addr                string
 	Dir                 string
+	ReplayDir           string
+	ReplayMaxGB         int
+	ReplayKeepDays      int
+	AdminToken          string
 	StatePath           string
 	TrafficSharedPath   string
 	FallbackTemplate    string
@@ -86,6 +90,10 @@ func loadConfig() config {
 		TrafficSharedPath:   trafficSharedPath,
 		Addr:                envOr("PCSR_DL_ADDR", "127.0.0.1:8789"),
 		Dir:                 envOr("PCSR_DL_DIR", "/var/www/pcsr-releases"),
+		ReplayDir:           envOr("PCSR_REPLAY_DIR", "/var/lib/pcsr-download/replays"),
+		ReplayMaxGB:         envInt("PCSR_REPLAY_MAX_GB", 6),
+		ReplayKeepDays:      envInt("PCSR_REPLAY_KEEP_DAYS", 60),
+		AdminToken:          strings.TrimSpace(os.Getenv("PCSR_ADMIN_TOKEN")),
 		StatePath:           envOr("PCSR_DL_STATE", "/var/lib/pcsr-download/state.json"),
 		FallbackTemplate:    envOr("PCSR_DL_FALLBACK_TEMPLATE", "https://github.com/DBJD-CR/PeakCSR/releases/download/v{version}/{file}"),
 		MonthlyBudgetBytes:  int64(budgetGB) * 1024 * 1024 * 1024,
@@ -230,6 +238,7 @@ type server struct {
 	globalRate *limiter
 	reqRate    *rateLimiter
 	traffic    *trafficGuardReader
+	replays    *replayStore
 
 	mu          sync.Mutex
 	perIPActive map[string]int
@@ -245,7 +254,8 @@ func newServer(cfg config) *server {
 		globalRate:  newLimiter(cfg.GlobalBytesPerSec, 0.5),
 		perIPActive: make(map[string]int),
 		month:       currentMonth(time.Now()),
-		traffic: &trafficGuardReader{path: cfg.TrafficSharedPath},
+		traffic:     &trafficGuardReader{path: cfg.TrafficSharedPath},
+		replays:     newReplayStore(cfg.ReplayDir, cfg.ReplayMaxGB, cfg.ReplayKeepDays),
 		reqRate: &rateLimiter{
 			windows: make(map[string]*requestWindow),
 			perMin:  cfg.RatePerMinute,
@@ -574,6 +584,28 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/dl/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+	// 回放接口 (挂在 /dl/replays/* 下, 复用 Caddy 已有 /dl/* 反代, 下载流量并入 50GB 月度账本)
+	if s.replays != nil {
+		mux.HandleFunc("/dl/replays/upload", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			s.replays.handleUpload(w, r, s)
+		})
+		mux.HandleFunc("/dl/replays/list", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			s.replays.handleList(w, r)
+		})
+		mux.HandleFunc("/dl/replays/status", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			s.replays.handleStatus(w, r)
+		})
+		mux.HandleFunc("/dl/replays/download", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			s.replays.handleDownload(w, r, s)
+		})
+		mux.HandleFunc("/dl/replays/keep", func(w http.ResponseWriter, r *http.Request) {
+			s.replays.handleSetKeep(w, r, s.cfg.AdminToken)
+		})
+	}
 	mux.HandleFunc("/dl/", s.handleDownload)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
