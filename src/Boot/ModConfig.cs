@@ -34,6 +34,9 @@ namespace PeakCSR
         // 排查开关复位标记: 旧版本调中转时留下的 VerboseHttpLog=true 会一直刷日志
         private const string VerboseLogResetKey = "VerboseHttpLogResetToQuiet";
 
+        // 观战出厂默认值切到零视距+第一人称朝向的一次性迁移标记
+        private const string SpectatorDefaultsMigratedKey = "SpectatorDefaultsMigratedToZeroDistanceV1";
+
         public readonly ConfigEntry<KeyCode> ToggleMenuKey;
         public readonly ConfigEntry<bool> PreferChineseUi;
         public readonly ConfigEntry<string> CloudApiUrl;
@@ -84,16 +87,24 @@ namespace PeakCSR
         public readonly ConfigEntry<bool> EnableShareHighlights;
 
         // ===== 观战体验 =====
-        // 进入观战/切人/切回附着时的默认视距 (默认 9, 可设 0 第一人称或 1~80)
+        // 进入观战/切人/切回附着时的默认视距 (默认 0 第一人称, 可设 0~80)
         public readonly ConfigEntry<float> SpectatorDefaultAttachDistance;
-        // 第一视角 (零视距) 时是否隐藏被跟随选手幽灵的头部、身体与帽饰 (默认开启; 手持道具/背包等其余部分照常画出)
-        public readonly ConfigEntry<bool> SpectatorHideGhostAtZeroDistance;
-        // 视距滚到 0 时是否采用被观战选手的视角朝向 (默认关闭, 实时生效)
+        // 视距滚到 0 时是否采用被观战选手的视角朝向 (默认开启, 实时生效)
         public readonly ConfigEntry<bool> SpectatorFirstPersonLook;
-        // 观战态原生 HUD (状态条/额外体力/道具栏) 是否同步被观战选手 (实验性, 默认关闭)
+        // 观战被跟随选手手持道具的不透明度 (五档 0.2/0.4/0.6/0.8/1.0, 默认 1.0 不透明)
+        public readonly ConfigEntry<float> SpectatorFirstPersonItemOpacity;
+        // 观战态原生 HUD (状态条/额外体力/道具栏) 是否同步被观战选手 (默认开启)
         public readonly ConfigEntry<bool> SpectatorSyncNativeHud;
         // 同步原生 HUD 时是否播放被观战选手的低体力提示音 (默认开启)
         public readonly ConfigEntry<bool> SpectatorHudStaminaSfx;
+        // 世界实体与场景道具同步 (地面散落物/绳索/锁链/大炮/反重力球/复制光束/箱子开盖)
+        public readonly ConfigEntry<bool> SpectatorWorldSyncEnabled;
+        // 玩家放置物显示范围: false=只看当前跟随选手 (默认), true=全场显示并分色区分
+        public readonly ConfigEntry<bool> SpectatorPlacementShowAll;
+        // 麻木状态下隐藏体力条并显示幻觉蘑菇层
+        public readonly ConfigEntry<bool> SpectatorNumbHudMask;
+        // 致盲白光效果投影 (默认关闭, 避免部分玩家不适; 自动受光敏模式减弱)
+        public readonly ConfigEntry<bool> SpectatorBlindWhiteout;
 
         public ModConfig(ConfigFile file)
         {
@@ -187,18 +198,47 @@ namespace PeakCSR
             EnableShareHighlights = file.Bind("ChatRoom", "EnableShareHighlights", true,
                 "true = 允许将我打出的高光对局结果上报到全服播报");
 
-            SpectatorDefaultAttachDistance = file.Bind("Spectator", "DefaultAttachDistance", 9f,
+            SpectatorDefaultAttachDistance = file.Bind("Spectator", "DefaultAttachDistance", 0f,
                 new ConfigDescription(
-                    "进入观战/切换选手/切回附着时的默认视距 (0 = 第一人称视角, 9 = 默认跟随距离, 可设 0~80)",
+                    "进入观战/切换选手/切回附着时的默认视距 (0 = 第一人称视角, 9 = 标准跟随距离, 可设 0~80)",
                     new AcceptableValueRange<float>(0f, 80f)));
-            SpectatorHideGhostAtZeroDistance = file.Bind("Spectator", "HideGhostAtZeroDistance", true,
-                "true = 第一视角 (零视距) 时只隐藏被跟随选手幽灵的头部和身体防止挡视线; false = 不隐藏, 完整画出该选手");
-            SpectatorFirstPersonLook = file.Bind("Spectator", "FirstPersonLookAtZeroDistance", false,
+            SpectatorFirstPersonLook = file.Bind("Spectator", "FirstPersonLookAtZeroDistance", true,
                 "true = 观战视距滚到 0 (第一人称档位) 时相机朝向实时跟随被观战选手的视角朝向; false = 仍由鼠标自由控制朝向");
-            SpectatorSyncNativeHud = file.Bind("Spectator", "SyncNativeHud", false,
-                "实验性: true = 观战时游戏原生体力条/额外体力条/状态图标/道具栏同步显示当前跟随选手的实时状态");
+            SpectatorFirstPersonItemOpacity = file.Bind("Spectator", "FirstPersonItemOpacity", 1f,
+                new ConfigDescription(
+                    "观战时被跟随选手手持道具的不透明度 (0.2 / 0.4 / 0.6 / 0.8 / 1.0, 默认 1 完全不透明)",
+                    new AcceptableValueRange<float>(0.2f, 1f)));
+            SpectatorSyncNativeHud = file.Bind("Spectator", "SyncNativeHud", true,
+                "true = 观战时游戏原生体力条/额外体力条/状态图标/道具栏同步显示当前跟随选手的实时状态");
+            try
+            {
+                ConfigEntry<bool> specMigrated = file.Bind("Spectator", SpectatorDefaultsMigratedKey, false,
+                    "内部迁移标记, 请勿手动修改");
+                if (!specMigrated.Value)
+                {
+                    if (Mathf.Abs(SpectatorDefaultAttachDistance.Value - 9f) < 0.01f)
+                        SpectatorDefaultAttachDistance.Value = 0f;
+                    if (!SpectatorFirstPersonLook.Value)
+                        SpectatorFirstPersonLook.Value = true;
+                    if (!SpectatorSyncNativeHud.Value)
+                        SpectatorSyncNativeHud.Value = true;
+                    specMigrated.Value = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 观战默认参数迁移失败: " + ex.Message);
+            }
             SpectatorHudStaminaSfx = file.Bind("Spectator", "HudStaminaSfx", true,
                 "true = 同步原生 HUD 时播放被观战选手的低体力提示音 (增强沉浸感)");
+            SpectatorWorldSyncEnabled = file.Bind("Spectator", "WorldSyncEnabled", true,
+                "true = 观战时同步显示选手放置/投掷的物品与场景改造 (地面散落物/绳索/锁链/魔豆藤/大炮/反重力球/箱子开盖/复制枪特效)");
+            SpectatorPlacementShowAll = file.Bind("Spectator", "PlacementShowAll", false,
+                "false = 世界里只显示当前跟随选手的放置物与已开箱子 (默认, 干净防重叠); true = 同时显示两名选手的放置物并轻微分色区分");
+            SpectatorNumbHudMask = file.Bind("Spectator", "NumbHudMask", true,
+                "true = 被跟随选手处于麻木 (Numb) 状态时, 投影隐藏左下体力条并显示幻觉蘑菇特效");
+            SpectatorBlindWhiteout = file.Bind("Spectator", "BlindWhiteout", false,
+                "true = 被跟随选手被致盲时, 第一人称观战视角显示白光致盲效果 (默认关闭, 自动受光敏保护减弱)");
         }
     }
 }
