@@ -10,29 +10,46 @@ using UnityEngine.UI;
 
 namespace PeakCSR
 {
-    // 观战态原生 HUD 投影 (实验性):
+    // 观战态原生 HUD 投影:
     // 投影激活期间完全接管原生状态条/道具栏刷新 (拦截原生 UpdateItems / StaminaBar.Update / ChangeBar),
     // 杜绝本地躯壳每帧覆写与 DOTween 缩放打架造成的抽搐; 退出投影时干净恢复本地角色状态
     internal static class SpectatorNativeHud
     {
         private const int PetrifyStatusIndex = 13;
+        private const byte FlagInfiniteStamina = 1;
         private const byte FlagInvincible = 2;
         private const byte FlagNoHunger = 4;
 
         private static readonly Dictionary<InventoryItemUI, Vector2> BaseSizes = new Dictionary<InventoryItemUI, Vector2>();
-        private static FieldInfo _extraBarSequencingField;
+        private static AccessTools.FieldRef<StaminaBar, bool> _extraBarSequencingRef;
+        private static AccessTools.FieldRef<StaminaBar, float> _cachedExtraStamRef;
         private static bool _extraFieldSearched;
 
+        // 槽位字符串与补间缓存: 避免每帧对无补间对象做全量 tween 扫描与重复 ToString
+        private static readonly Dictionary<InventoryItemUI, string> _lastSlotName = new Dictionary<InventoryItemUI, string>();
+        private static readonly Dictionary<InventoryItemUI, ushort> _lastSlotItemId = new Dictionary<InventoryItemUI, ushort>();
+        private static readonly Dictionary<InventoryItemUI, int> _lastSlotCook = new Dictionary<InventoryItemUI, int>();
+        private static readonly Dictionary<InventoryItemUI, int> _lastBackpackCounts = new Dictionary<InventoryItemUI, int>();
+        private static readonly HashSet<InventoryItemUI> _fillTweensKilled = new HashSet<InventoryItemUI>();
+        private static readonly HashSet<InventoryItemUI> _rectTweensKilled = new HashSet<InventoryItemUI>();
+        private static bool _barTweensKilled;
+
         private static bool _projectionActive;
+        private static string _activeSteamId;
+        private static float _extraInnerSmooth = -1f;
+        private static float _extraOutlineSmooth = -1f;
         private static bool _wasLowStamina;
         private static bool _internalSfxCall;
+        private static float _rainbowAlpha;
+        private static bool _rainbowManaged;
+        private static bool _sugarRushManaged;
 
         public static bool SyncEnabled
         {
             get
             {
                 Plugin plugin = Plugin.Instance;
-                return plugin != null && plugin.SpectatorSyncNativeHud != null && plugin.SpectatorSyncNativeHud.Value;
+                return plugin == null || plugin.SpectatorSyncNativeHud == null || plugin.SpectatorSyncNativeHud.Value;
             }
         }
 
@@ -52,6 +69,19 @@ namespace PeakCSR
             if (!SyncEnabled) return false;
             try
             {
+                if (ReplayPlaybackService.Active)
+                {
+                    ReplayPlaybackService rp = ReplayPlaybackService.Instance;
+                    if (rp == null || !rp.Attached) return false;
+                    var tracks = rp.Tracks;
+                    if (tracks == null || tracks.Count == 0) return false;
+                    int idx = Mathf.Clamp(rp.FocusIndex, 0, tracks.Count - 1);
+                    steamId = tracks[idx].SteamId;
+                    if (_replayHudState == null) _replayHudState = new LiveState();
+                    if (!tracks[idx].TrySampleInto(rp.ElapsedMs, _replayHudState)) return false;
+                    state = _replayHudState;
+                    return true;
+                }
                 if (!PcsrLiveRaceGate.IsWatchingOthers()) return false;
                 SpectatorService spec = SpectatorService.Instance;
                 if (spec == null || !spec.Active || !spec.Attached) return false;
@@ -147,6 +177,7 @@ namespace PeakCSR
                     bar.staminaBarOutlineOverflowBar.gameObject.SetActive(overflow);
             }
 
+            bool petrifyActive = false;
             if (bar.afflictions != null)
             {
                 for (int i = 0; i < bar.afflictions.Length; i++)
@@ -159,12 +190,28 @@ namespace PeakCSR
                     float targetW = active ? Mathf.Max(bar.minAfflictionWidth, val * fullW) : 0f;
                     aff.size = targetW;
                     float curW = aff.width;
-                    float nextW = targetW <= 0f ? 0f : (Mathf.Abs(curW - targetW) < 0.5f ? targetW : Mathf.Lerp(curW, targetW, lerpT));
+                    float nextW = !active ? 0f
+                        : (Mathf.Abs(curW - targetW) < 0.5f || curW <= 0.01f ? targetW : Mathf.Lerp(curW, targetW, lerpT));
                     aff.width = nextW;
+                    if (active && (aff.isPetrify || (int)aff.afflictionType == PetrifyStatusIndex)) petrifyActive = true;
                 }
             }
+            if (bar.petrifyAffliction != null && petrify > 0.01f)
+            {
+                bar.petrifyAffliction.gameObject.SetActive(true);
+                petrifyActive = true;
+            }
 
-            ApplyExtraBar(bar, extra, petrify, fullW, lerpT);
+            ApplyExtraBar(bar, extra, petrify, petrifyActive, fullW, lerpT);
+            _barTweensKilled = true;
+
+            if (bar.extraBar != null && bar.extraBar.sizeDelta != _lastExtraBarSize)
+            {
+                _lastExtraBarSize = bar.extraBar.sizeDelta;
+            }
+
+            bool infiniteStam = (s.Flags & FlagInfiniteStamina) != 0;
+            ApplyInfiniteStaminaFx(bar, infiniteStam);
 
             if (bar.shield != null)
             {
@@ -196,45 +243,185 @@ namespace PeakCSR
             }
         }
 
-        private static void ApplyExtraBar(StaminaBar bar, float extra, float petrify, float fullW, float lerpT)
+        private static Vector2 _lastExtraBarSize;
+
+        // 与本体 StartSugarRush / AddRainbow 一致: 彩虹条覆盖层 + sugarRush 屏幕后处理
+        private static void ApplyInfiniteStaminaFx(StaminaBar bar, bool infiniteStam)
+        {
+            float dt = Mathf.Max(0.0001f, Time.unscaledDeltaTime);
+            bool photo = false;
+            try { photo = GUIManager.instance != null && GUIManager.instance.photosensitivity; } catch { }
+
+            if (!_rainbowManaged && bar.rainbowStamina != null)
+            {
+                _rainbowManaged = true;
+                try { DOTween.Kill(bar.rainbowStamina, false); } catch { }
+                _rainbowAlpha = bar.rainbowStamina.enabled ? bar.rainbowStamina.color.a : 0f;
+            }
+
+            float targetAlpha = infiniteStam ? 1f : 0f;
+            _rainbowAlpha = Mathf.Abs(_rainbowAlpha - targetAlpha) < 0.01f ? targetAlpha : Mathf.MoveTowards(_rainbowAlpha, targetAlpha, dt * 2.5f);
+            if (bar.rainbowStamina != null)
+            {
+                if (bar.rainbowStamina.enabled != (_rainbowAlpha > 0.005f))
+                    bar.rainbowStamina.enabled = _rainbowAlpha > 0.005f;
+                Color c = photo ? new Color(0.5f, 0.5f, 0.5f, _rainbowAlpha) : new Color(1f, 1f, 1f, _rainbowAlpha);
+                bar.rainbowStamina.color = c;
+            }
+
+            if (infiniteStam || _sugarRushManaged)
+            {
+                try
+                {
+                    object vol = ReadSugarRushVolume();
+                    if (vol != null)
+                    {
+                        if (!_sugarRushManaged)
+                        {
+                            _sugarRushManaged = true;
+                            DOTween.Kill(vol, false);
+                        }
+                        float targetW = infiniteStam ? (photo ? 0.25f : 1f) : 0f;
+                        float curW = ReadVolumeWeight(vol);
+                        float nextW = Mathf.MoveTowards(curW, targetW, dt * 2f);
+                        WriteVolumeWeight(vol, nextW);
+                        if (!infiniteStam && nextW <= 0.001f) _sugarRushManaged = false;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static System.Reflection.FieldInfo _sugarRushVolFi;
+        private static System.Reflection.PropertyInfo _volumeWeightPi;
+        private static bool _sugarRushMemberSearched;
+
+        private static object ReadSugarRushVolume()
+        {
+            if (!_sugarRushMemberSearched)
+            {
+                _sugarRushMemberSearched = true;
+                try
+                {
+                    _sugarRushVolFi = AccessTools.Field(typeof(GUIManager), "sugarRushVolume");
+                    Type vt = _sugarRushVolFi != null ? _sugarRushVolFi.FieldType : null;
+                    _volumeWeightPi = vt != null ? vt.GetProperty("weight") : null;
+                }
+                catch { }
+            }
+            GUIManager gui = GUIManager.instance;
+            return (gui != null && _sugarRushVolFi != null) ? _sugarRushVolFi.GetValue(gui) : null;
+        }
+
+        private static float ReadVolumeWeight(object vol)
+        {
+            if (vol == null || _volumeWeightPi == null) return 0f;
+            object v = _volumeWeightPi.GetValue(vol, null);
+            return v is float ? (float)v : 0f;
+        }
+
+        private static void WriteVolumeWeight(object vol, float value)
+        {
+            if (vol != null && _volumeWeightPi != null) _volumeWeightPi.SetValue(vol, value, null);
+        }
+
+        private static void ClearInfiniteStaminaFx(StaminaBar bar)
+        {
+            _rainbowManaged = false;
+            _rainbowAlpha = 0f;
+            if (bar != null && bar.rainbowStamina != null)
+            {
+                try { DOTween.Kill(bar.rainbowStamina, false); } catch { }
+                bar.rainbowStamina.color = new Color(1f, 1f, 1f, 0f);
+                bar.rainbowStamina.enabled = false;
+            }
+            if (_sugarRushManaged)
+            {
+                _sugarRushManaged = false;
+                try
+                {
+                    object vol = ReadSugarRushVolume();
+                    if (vol != null)
+                    {
+                        DOTween.Kill(vol, false);
+                        WriteVolumeWeight(vol, 0f);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void ApplyExtraBar(StaminaBar bar, float extra, float petrify, bool petrifyActive, float fullW, float lerpT)
         {
             if (bar.extraBar == null) return;
-            KillExtraTweens(bar);
+            if (!_barTweensKilled)
+            {
+                _barTweensKilled = true;
+                KillExtraTweens(bar);
+            }
             SetSequencingFalse(bar);
 
             if (bar.extraBarStamina == null || bar.extraBarOutline == null) return;
-            bool needExtra = extra > 0.001f || petrify > 0.01f;
+            bool hasExtra = extra > 0.001f;
+            bool hasPetrify = petrify > 0.01f;
+            bool needExtra = hasExtra || hasPetrify;
             GameObject go = bar.extraBar.gameObject;
 
             if (!needExtra)
             {
                 if (go.activeSelf) go.SetActive(false);
+                _extraInnerSmooth = -1f;
+                _extraOutlineSmooth = -1f;
                 return;
             }
 
-            if (!go.activeSelf) go.SetActive(true);
+            if (!go.activeSelf)
+            {
+                go.SetActive(true);
+                _extraInnerSmooth = -1f;
+                _extraOutlineSmooth = -1f;
+            }
 
+            // 对齐本体 StaminaBar.Update: extraBar 底板宽度固定 45f;
+            // 只要石化条激活, extraBarOutline 白框就按满管宽 fullW + 12 包住并排右侧的石化段
             float desiredExtraW = Mathf.Max(0f, extra * fullW);
-            float innerW = bar.extraBarStamina.sizeDelta.x;
-            float targetH = 45f;
-            float nextH = Mathf.Lerp(bar.extraBar.sizeDelta.y, targetH, lerpT);
-            Vector2 outerSize = new Vector2(Mathf.Max(targetH, innerW), nextH);
-            if (Mathf.Abs(nextH - targetH) < 0.5f) outerSize = new Vector2(Mathf.Max(targetH, innerW), targetH);
-            bar.extraBar.sizeDelta = outerSize;
+            if (_extraInnerSmooth < 0f) _extraInnerSmooth = desiredExtraW;
+            _extraInnerSmooth = Mathf.Abs(_extraInnerSmooth - desiredExtraW) < 0.5f
+                ? desiredExtraW : Mathf.Lerp(_extraInnerSmooth, desiredExtraW, lerpT);
+            float nextW = _extraInnerSmooth;
 
-            float nextW = Mathf.Abs(innerW - desiredExtraW) < 0.5f ? desiredExtraW : Mathf.Lerp(innerW, desiredExtraW, lerpT);
             bar.extraBarStamina.sizeDelta = new Vector2(Mathf.Max(6f, nextW), bar.extraBarStamina.sizeDelta.y);
-            bool innerActive = desiredExtraW > 6.1f;
+            bool innerActive = bar.extraBarStamina.sizeDelta.x > 6.1f;
             if (bar.extraBarStamina.gameObject.activeSelf != innerActive) bar.extraBarStamina.gameObject.SetActive(innerActive);
             if (bar.extraStaminaIcon != null)
             {
                 if (bar.extraStaminaIcon.gameObject.activeSelf != innerActive) bar.extraStaminaIcon.gameObject.SetActive(innerActive);
             }
 
-            float outlineTarget = Mathf.Max(20f, (petrify > 0.01f && extra <= 0.01f ? fullW : desiredExtraW) + 12f);
-            float outlineW = Mathf.Abs(bar.extraBarOutline.sizeDelta.x - outlineTarget) < 0.5f
-                ? outlineTarget : Mathf.Lerp(bar.extraBarOutline.sizeDelta.x, outlineTarget, lerpT);
+            float outlineTarget = petrifyActive ? Mathf.Max(20f, fullW + 12f) : Mathf.Max(20f, desiredExtraW + 12f);
+            if (_extraOutlineSmooth < 0f) _extraOutlineSmooth = outlineTarget;
+            // 石化激活拉宽外框时立即跟上, 避免石化段露在框外; 无石化时按本体逻辑平滑收窄
+            _extraOutlineSmooth = petrifyActive || outlineTarget >= _extraOutlineSmooth
+                ? outlineTarget
+                : (Mathf.Abs(_extraOutlineSmooth - outlineTarget) < 0.5f ? outlineTarget : Mathf.Lerp(_extraOutlineSmooth, outlineTarget, lerpT));
+            float outlineW = Mathf.Max(20f, _extraOutlineSmooth);
             bar.extraBarOutline.sizeDelta = new Vector2(outlineW, bar.extraBarOutline.sizeDelta.y);
+
+            float targetH = 45f;
+            float curH = bar.extraBar.sizeDelta.y;
+            float nextH = Mathf.Abs(curH - targetH) < 0.5f ? targetH : Mathf.Lerp(curH, targetH, lerpT);
+            bar.extraBar.sizeDelta = new Vector2(targetH, nextH);
+            SetCachedExtraStam(bar, nextW);
+        }
+
+        private static void SetCachedExtraStam(StaminaBar bar, float value)
+        {
+            try
+            {
+                EnsureExtraFields();
+                if (_cachedExtraStamRef != null) _cachedExtraStamRef(bar) = value;
+            }
+            catch { }
         }
 
         private static void KillExtraTweens(StaminaBar bar)
@@ -251,14 +438,18 @@ namespace PeakCSR
         {
             try
             {
-                if (!_extraFieldSearched)
-                {
-                    _extraFieldSearched = true;
-                    _extraBarSequencingField = typeof(StaminaBar).GetField("sequencingExtraBar", BindingFlags.Instance | BindingFlags.NonPublic);
-                }
-                if (_extraBarSequencingField != null) _extraBarSequencingField.SetValue(bar, false);
+                EnsureExtraFields();
+                if (_extraBarSequencingRef != null && _extraBarSequencingRef(bar)) _extraBarSequencingRef(bar) = false;
             }
             catch { }
+        }
+
+        private static void EnsureExtraFields()
+        {
+            if (_extraFieldSearched) return;
+            _extraFieldSearched = true;
+            try { _extraBarSequencingRef = AccessTools.FieldRefAccess<StaminaBar, bool>("sequencingExtraBar"); } catch { }
+            try { _cachedExtraStamRef = AccessTools.FieldRefAccess<StaminaBar, float>("cachedExtraStam"); } catch { }
         }
 
         public static void ApplyInventory(GUIManager gui, LiveState s, string steamId)
@@ -268,21 +459,45 @@ namespace PeakCSR
             int selectedSlot = ResolveSelectedBeltIndex(s);
             int fuelSel;
             SpectatorFuelSync.SlotFuel[] fuels;
-            SpectatorFuelSync.SlotFuel handFuel;
-            bool hasFuel = SpectatorFuelSync.TryGetBySteamId(steamId, out fuelSel, out fuels, out handFuel);
-            if (hasFuel) selectedSlot = fuelSel;
+            SpectatorFuelSync.SlotFuel handFuel, packFuel;
+            bool hasFuel;
+            int[] rpPct = null, rpCook = null;
+            ushort[] rpIds = null;
+            if (ReplayPlaybackService.Active)
+            {
+                hasFuel = false;
+                IReadOnlyList<ReplayTrack> tracks = ReplayPlaybackService.Instance.Tracks;
+                int idx = tracks.Count > 0 ? Mathf.Clamp(ReplayPlaybackService.Instance.FocusIndex, 0, tracks.Count - 1) : 0;
+                ReplayTrack curTrack = tracks.Count > 0 ? tracks[idx] : null;
+                if (ReplayRecorderDriver.TryGetFuelAt(curTrack, ReplayPlaybackService.Instance.ElapsedMs, out fuelSel, out rpPct, out rpCook, out rpIds))
+                {
+                    hasFuel = true;
+                    selectedSlot = fuelSel;
+                }
+            }
+            else
+            {
+                hasFuel = SpectatorFuelSync.TryGetBySteamId(steamId, out fuelSel, out fuels, out handFuel, out packFuel);
+                if (hasFuel) selectedSlot = fuelSel;
+            }
+            fuels = null; handFuel = null; packFuel = null;
 
             for (int i = 0; i < gui.items.Length; i++)
             {
                 InventoryItemUI ui = gui.items[i];
                 if (ui == null) continue;
                 ushort id = s.Belt != null && i < s.Belt.Length ? s.Belt[i] : (ushort)0xFFFF;
-                int pct = -1;
-                if (hasFuel && fuels != null && i < fuels.Length && fuels[i] != null && fuels[i].Id == id)
+                int pct = -1, cook = 0;
+                if (hasFuel && rpPct != null)
+                {
+                    if (i < rpIds.Length && rpIds[i] == id) { pct = rpPct[i]; cook = rpCook[i]; }
+                }
+                else if (hasFuel && fuels != null && i < fuels.Length && fuels[i] != null && fuels[i].Id == id)
                 {
                     pct = fuels[i].Percent;
+                    cook = fuels[i].Cooked;
                 }
-                ApplySlotVisual(ui, id, selectedSlot == i, false, 0, pct, null);
+                ApplySlotVisual(ui, id, selectedSlot == i, false, 0, pct, null, cook);
             }
 
             if (gui.backpack != null)
@@ -294,8 +509,11 @@ namespace PeakCSR
                 }
                 bool bpSelected = selectedSlot == 3;
                 ushort id = bpPrefab != null ? bpPrefab.itemID : (ushort)0xFFFF;
+                int bpCook = 0;
+                if (hasFuel && rpCook != null) { if (4 < rpIds.Length && rpIds[4] == id) bpCook = rpCook[4]; }
+                else if (hasFuel && packFuel != null && packFuel.Id == id) bpCook = packFuel.Cooked;
                 // 背包槽背屏上同时会亮 icon 与数字: 不用 id 变化缓存, 每帧强制刷新
-                ApplySlotVisual(gui.backpack, id, bpSelected, true, s.BackpackSlots, -1, bpPrefab);
+                ApplySlotVisual(gui.backpack, id, bpSelected, true, s.BackpackSlots, -1, bpPrefab, bpCook);
             }
 
             if (gui.temporaryItem != null && gui.temporaryItem.gameObject.activeSelf)
@@ -304,6 +522,9 @@ namespace PeakCSR
                 gui.temporaryItem.Clear();
             }
         }
+
+        private static LiveState _replayHudState;
+
 
         private static int ResolveSelectedBeltIndex(LiveState s)
         {
@@ -316,7 +537,7 @@ namespace PeakCSR
         }
 
         private static void ApplySlotVisual(InventoryItemUI ui, ushort itemId, bool selected,
-            bool isBackpack, int backpackCount, int fuelPct, Item resolvedPrefab)
+            bool isBackpack, int backpackCount, int fuelPct, Item resolvedPrefab, int cookCount)
         {
             Vector2 baseSize;
             if (!BaseSizes.TryGetValue(ui, out baseSize) || baseSize.sqrMagnitude < 1f)
@@ -340,7 +561,8 @@ namespace PeakCSR
                     if (tex == null) tex = prefab.UIData.icon;
                 }
                 if (tex != null && ui.icon.texture != tex) ui.icon.texture = tex;
-                if (ui.icon.color != Color.white) ui.icon.color = Color.white;
+                Color iconColor = (!isBackpack && hasItem && cookCount > 0) ? ItemCooking.GetCookColor(cookCount) : Color.white;
+                if (ui.icon.color != iconColor) ui.icon.color = iconColor;
                 bool wantIcon = hasItem && tex != null;
                 if (ui.icon.enabled != wantIcon) ui.icon.enabled = wantIcon;
             }
@@ -352,8 +574,14 @@ namespace PeakCSR
                     ui.backpackFilledSlotsObject.SetActive(wantCount);
                 if (wantCount && ui.backpackFilledSlotsAmountText != null)
                 {
-                    string txt = backpackCount.ToString();
-                    if (ui.backpackFilledSlotsAmountText.text != txt) ui.backpackFilledSlotsAmountText.text = txt;
+                    int prevCount;
+                    _lastBackpackCounts.TryGetValue(ui, out prevCount);
+                    if (prevCount != backpackCount || ui.backpackFilledSlotsAmountText.text == null
+                        || ui.backpackFilledSlotsAmountText.text.Length == 0)
+                    {
+                        ui.backpackFilledSlotsAmountText.text = backpackCount.ToString();
+                        _lastBackpackCounts[ui] = backpackCount;
+                    }
                 }
             }
 
@@ -362,7 +590,10 @@ namespace PeakCSR
                 bool showFuel = !isBackpack && hasItem && fuelPct >= 0;
                 if (ui.fuelBar.activeSelf != showFuel) ui.fuelBar.SetActive(showFuel);
                 if (showFuel && ui.fuelBarFill != null)
-                    ui.fuelBarFill.fillAmount = Mathf.Clamp01(fuelPct / 100f);
+                {
+                    float fill = Mathf.Clamp01(fuelPct / 100f);
+                    if (!Mathf.Approximately(ui.fuelBarFill.fillAmount, fill)) ui.fuelBarFill.fillAmount = fill;
+                }
             }
 
             bool wantFill = selected && hasItem;
@@ -371,25 +602,47 @@ namespace PeakCSR
                 if (ui.fill.enabled != wantFill) ui.fill.enabled = wantFill;
                 if (wantFill)
                 {
-                    DOTween.Kill(ui.fill.transform, false);
+                    if (_fillTweensKilled.Add(ui)) DOTween.Kill(ui.fill.transform, false);
                     if (ui.fill.transform.localScale != Vector3.one) ui.fill.transform.localScale = Vector3.one;
                 }
+                else _fillTweensKilled.Remove(ui);
             }
 
             if (ui.nameText != null)
             {
-                string wantName = hasItem && prefab != null ? prefab.GetItemName(null) : "";
+                // 名称受 itemId 与烹饪次数共同决定, 任一变化才重算本地化文本
+                string prevName = null;
+                ushort prevId;
+                int prevCook;
+                bool hit = _lastSlotItemId.TryGetValue(ui, out prevId) && prevId == itemId
+                    && _lastSlotCook.TryGetValue(ui, out prevCook) && prevCook == cookCount
+                    && _lastSlotName.TryGetValue(ui, out prevName);
+                string wantName = !hasItem || prefab == null ? "" : (hit ? prevName : BuildItemDisplayName(prefab, cookCount));
                 if (ui.nameText.text != wantName) ui.nameText.text = wantName;
                 if (ui.nameText.enabled != wantFill) ui.nameText.enabled = wantFill;
+                _lastSlotItemId[ui] = itemId;
+                _lastSlotCook[ui] = cookCount;
+                _lastSlotName[ui] = wantName;
             }
 
             if (ui.rectTransform != null)
             {
-                DOTween.Kill(ui.rectTransform, false);
+                if (_rectTweensKilled.Add(ui)) DOTween.Kill(ui.rectTransform, false);
                 Vector2 targetSize = selected && hasItem ? baseSize * 1.15f : baseSize;
                 if ((ui.rectTransform.sizeDelta - targetSize).sqrMagnitude > 0.04f)
                     ui.rectTransform.sizeDelta = targetSize;
             }
+        }
+
+        private static string BuildItemDisplayName(Item prefab, int cookCount)
+        {
+            if (prefab == null) return "";
+            string raw = prefab.GetName();
+            if (cookCount <= 0) return raw;
+            string key = cookCount == 1 ? "cook.suffix.1"
+                : (cookCount == 2 ? "cook.suffix.2"
+                : (cookCount == 3 ? "cook.suffix.3" : "cook.suffix.4"));
+            return CsrLoc.T(key, raw);
         }
 
         // 退出投影时把道具栏与状态条干净还原给本地 observedCharacter, 避免本地 SetItem 早退分支留下假图标/选中框
@@ -431,12 +684,27 @@ namespace PeakCSR
 
             try
             {
+                _barTweensKilled = false;
+                _fillTweensKilled.Clear();
+                _rectTweensKilled.Clear();
+                _lastBackpackCounts.Clear();
+                _lastSlotName.Clear();
+                _lastSlotItemId.Clear();
+                _lastSlotCook.Clear();
                 StaminaBar bar = gui.bar;
+                ClearInfiniteStaminaFx(bar);
                 if (bar != null)
                 {
                     KillExtraTweens(bar);
                     SetSequencingFalse(bar);
                     if (bar.extraBar != null) bar.extraBar.gameObject.SetActive(false);
+                    if (bar.extraBarOutline != null)
+                        bar.extraBarOutline.sizeDelta = new Vector2(20f, bar.extraBarOutline.sizeDelta.y);
+                    if (bar.extraBarStamina != null)
+                        bar.extraBarStamina.sizeDelta = new Vector2(0f, bar.extraBarStamina.sizeDelta.y);
+                    SetCachedExtraStam(bar, 0f);
+                    _extraInnerSmooth = -1f;
+                    _extraOutlineSmooth = -1f;
                     _wasLowStamina = false;
                     bar.ChangeBar();
                 }
@@ -481,9 +749,19 @@ namespace PeakCSR
                 if (_projectionActive)
                 {
                     _projectionActive = false;
+                    _activeSteamId = null;
                     RestoreNativeHud(gui != null ? gui : GUIManager.instance);
                 }
                 return;
+            }
+            if (_activeSteamId != steamId)
+            {
+                // 切人首帧重置额外体力平滑锚点与补间标记, 直接按新选手当前数值绘制
+                _activeSteamId = steamId;
+                _extraInnerSmooth = -1f;
+                _extraOutlineSmooth = -1f;
+                _wasLowStamina = false;
+                _barTweensKilled = false;
             }
             _projectionActive = true;
             if (gui == null) return;
