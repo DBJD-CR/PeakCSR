@@ -100,6 +100,7 @@ func main() {
 	})
 	hub.SetTrafficGuard(trafficGuard)
 	handler.SetTrafficGuard(trafficGuard)
+	rankedHub.SetTrafficGuard(trafficGuard)
 	trafficStatus := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
