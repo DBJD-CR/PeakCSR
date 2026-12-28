@@ -41,10 +41,14 @@ namespace PeakCSR
         public BepInEx.Configuration.ConfigEntry<bool> EnableShareHighlights;
         // 观战体验设置
         public BepInEx.Configuration.ConfigEntry<float> SpectatorDefaultAttachDistance;
-        public BepInEx.Configuration.ConfigEntry<bool> SpectatorHideGhostAtZeroDistance;
         public BepInEx.Configuration.ConfigEntry<bool> SpectatorFirstPersonLook;
+        public BepInEx.Configuration.ConfigEntry<float> SpectatorFirstPersonItemOpacity;
         public BepInEx.Configuration.ConfigEntry<bool> SpectatorSyncNativeHud;
         public BepInEx.Configuration.ConfigEntry<bool> SpectatorHudStaminaSfx;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorWorldSyncEnabled;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorPlacementShowAll;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorNumbHudMask;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorBlindWhiteout;
 
 #if PCSR_DEV
         // 日志窗口: 启动游戏时自动拉一个独立终端实时 tail BepInEx/LogOutput.log
@@ -79,10 +83,14 @@ namespace PeakCSR
             EnableGlobalHighlightDisplay = _config.EnableGlobalHighlightDisplay;
             EnableShareHighlights = _config.EnableShareHighlights;
             SpectatorDefaultAttachDistance = _config.SpectatorDefaultAttachDistance;
-            SpectatorHideGhostAtZeroDistance = _config.SpectatorHideGhostAtZeroDistance;
             SpectatorFirstPersonLook = _config.SpectatorFirstPersonLook;
+            SpectatorFirstPersonItemOpacity = _config.SpectatorFirstPersonItemOpacity;
             SpectatorSyncNativeHud = _config.SpectatorSyncNativeHud;
             SpectatorHudStaminaSfx = _config.SpectatorHudStaminaSfx;
+            SpectatorWorldSyncEnabled = _config.SpectatorWorldSyncEnabled;
+            SpectatorPlacementShowAll = _config.SpectatorPlacementShowAll;
+            SpectatorNumbHudMask = _config.SpectatorNumbHudMask;
+            SpectatorBlindWhiteout = _config.SpectatorBlindWhiteout;
 #if PCSR_DEV
             LogWindowAutoOpen = _config.LogWindowAutoOpen;
             LogWindowFilterPeakCsr = _config.LogWindowFilterPeakCsr;
@@ -194,6 +202,9 @@ namespace PeakCSR
             VersionNoticeBridge.Ensure(go);
             // 观战分段真实边沿记录器 (避免中途进观战把旧篝火全部填成加入时刻)
             go.AddComponent<SpectatorSplitLedgerDriver>();
+            go.AddComponent<SpectatorWorldDriver>();
+            // 双人回放本机录制器 (10Hz 轨迹 + 30s checkpoint + 完赛/退出自动封装上传队列)
+            go.AddComponent<ReplayRecorderDriver>();
             // 房间归属路由宿主: Join/Spectate 未知房号探测 + 原版大厅双源合并协程宿主
             go.AddComponent<RankedRoomRouteHost>();
             LiveChatChannelController.TryApplyOutsideRaceConfigOnce();
@@ -298,6 +309,8 @@ namespace PeakCSR
             SpectatorStateGuard.Tick();
             // 观战 HUD 道具燃料采样上报
             SpectatorFuelSync.TickSender();
+            // 回放半轨上传队列常驻补传驱动 (不依赖打开回放窗口或录制器状态)
+            ReplayUploadQueue.Tick();
 
 #if PCSR_DEV
             // Ctrl + 主键 组合触发, 避免与游戏内普通按键冲突
@@ -408,6 +421,12 @@ namespace PeakCSR
         {
             if (string.IsNullOrEmpty(raw)) return "";
             return raw.Replace("<", "‹").Replace(">", "›");
+        }
+
+        private void Start()
+        {
+            // 启动时恢复上次异常退出遗留的回放 checkpoint
+            try { ReplayLocalLibrary.RecoverStaleCheckpoints(); } catch { }
         }
 
         private void OnDestroy()
