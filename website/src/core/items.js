@@ -120,10 +120,13 @@ export function resolveItemMeta(slot) {
   const hasPercent = slot.p !== undefined && slot.p !== null && Number.isFinite(Number(slot.p));
   const percent = hasPercent ? Math.max(0, Math.min(100, Math.round(Number(slot.p)))) : null;
 
+  const cook = Math.max(0, Math.min(12, Math.round(Number(slot.c) || 0)));
+
   return {
     id,
     key,
     zh,
+    cook,
     short,
     cat,
     uses: Number(slot.u) || 0,
@@ -237,13 +240,16 @@ export function renderItemSlotHtml(slot, { selected = false, mini = false } = {}
   }
 
   const remainText = hasUses ? `剩余 ${meta.uses} 次` : hasPercent ? `剩余 ${meta.percent}%` : "";
-  const tipSub = [remainText, selected ? "当前手持" : ""].filter(Boolean).join(" · ");
-  const ariaLabel = [meta.zh, remainText, selected ? "当前手持" : ""].filter(Boolean).join("，");
-  const tipAttrs = `data-tip="${esc(meta.zh)}"${tipSub ? ` data-tip-sub="${esc(tipSub)}"` : ""}`;
+  const cookSuffix = meta.cook === 1 ? "烧熟了" : meta.cook === 2 ? "烧透了" : meta.cook === 3 ? "烧糊了" : meta.cook > 3 ? "烧焦了" : "";
+  const title = cookSuffix ? `${meta.zh}${cookSuffix}` : meta.zh;
+  const tipSub = [cookSuffix, remainText, selected ? "当前手持" : ""].filter(Boolean).join(" · ");
+  const ariaLabel = [title, remainText, selected ? "当前手持" : ""].filter(Boolean).join("，");
+  const tipAttrs = `data-tip="${esc(title)}"${tipSub ? ` data-tip-sub="${esc(tipSub)}"` : ""}`;
 
   if (meta.sprite) {
     const style = buildSlotSpriteStyle(meta.sprite);
-    return `<span class="live-slot-cell">${barHtml}<span class="${cls} has-sprite" role="img" aria-label="${esc(ariaLabel)}" ${tipAttrs}><i class="live-slot-sprite" style="${style}" aria-hidden="true"></i></span></span>`;
+    const cookCls = cookSuffix ? ` cook-${Math.min(meta.cook, 4)}` : "";
+    return `<span class="live-slot-cell">${barHtml}<span class="${cls} has-sprite" role="img" aria-label="${esc(ariaLabel)}" ${tipAttrs}><i class="live-slot-sprite${cookCls}" style="${style}" aria-hidden="true"></i></span></span>`;
   }
 
   return `<span class="live-slot-cell">${barHtml}<span class="${cls}" role="img" aria-label="${esc(ariaLabel)}" ${tipAttrs}><span class="live-slot-text">${esc(meta.short)}</span></span></span>`;
