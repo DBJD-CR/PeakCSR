@@ -21,6 +21,13 @@ namespace PeakCSR
         private const int MaxSegmentPlanRetries = 6;
         private const float SegmentPlanRetrySeconds = 5f;
 
+        private List<BiomeSegment> _cachedSegments;
+        private int _cachedSegKeyRoute = int.MinValue;
+        private int _cachedSegKeyStart = int.MinValue;
+        private int _cachedSegKeyEnd = int.MinValue;
+        private int _cachedSegKeySeed = int.MinValue;
+        private int _cachedSegKeyLevel = int.MinValue;
+
         // 天底入口分段(主山最后一段)只记一次
         private bool _nadirEntrySplitRecorded;
         // 本机交付信物进入天底的精确累计毫秒 (-1 表示未进入)
@@ -52,6 +59,17 @@ namespace PeakCSR
             _segmentPlanRetryAt = -1f;
             _nadirEntrySplitRecorded = false;
             NadirEntryMs = -1L;
+            InvalidateSegmentCache();
+        }
+
+        private void InvalidateSegmentCache()
+        {
+            _cachedSegments = null;
+            _cachedSegKeyRoute = int.MinValue;
+            _cachedSegKeyStart = int.MinValue;
+            _cachedSegKeyEnd = int.MinValue;
+            _cachedSegKeySeed = int.MinValue;
+            _cachedSegKeyLevel = int.MinValue;
         }
 
         // 每帧安全: 未构建成功且不在退避期时才真正尝试
@@ -260,14 +278,38 @@ namespace PeakCSR
             _routeSpanLevel = -999;
             // 段边界快照同样属于上一张图, 必须一起丢掉
             _segmentPlan = null;
+            InvalidateSegmentCache();
             _session.Splits.SetRoute(-1, -1);
         }
 
-        // 构建本局路线的赛段模型 (段名与端点全部取自真实进度点/篝火)
+        // 构建本局路线的赛段模型 (段名与端点全部取自真实进度点/篝火, 带维度缓存)
         public List<BiomeSegment> BuildRouteSegments()
         {
             EnsureRouteSpanRegistered();
-            return BuildRouteSegmentsCore();
+            int route = _session.Splits.RouteEndIndex >= 0 ? _session.Route : 0;
+            int start = _session.Splits.RouteStartIndex;
+            int end = _session.Splits.RouteEndIndex;
+            if (_cachedSegments != null
+                && _cachedSegKeyRoute == route
+                && _cachedSegKeyStart == start
+                && _cachedSegKeyEnd == end
+                && _cachedSegKeySeed == _session.Seed
+                && _cachedSegKeyLevel == _session.LevelIndex)
+            {
+                return _cachedSegments;
+            }
+
+            List<BiomeSegment> built = BuildRouteSegmentsCore();
+            if (built != null && built.Count > 0)
+            {
+                _cachedSegments = built;
+                _cachedSegKeyRoute = route;
+                _cachedSegKeyStart = start;
+                _cachedSegKeyEnd = end;
+                _cachedSegKeySeed = _session.Seed;
+                _cachedSegKeyLevel = _session.LevelIndex;
+            }
+            return built;
         }
 
         // 只构建, 不触发区间登记
