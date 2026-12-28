@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-12-26",
+  "updatedAt": "2026-12-27",
   "packageName": "DBJD-CR-PeakCSR",
   "repoUrl": "https://github.com/DBJD-CR/PeakCSR",
   "releasesPageUrl": "https://github.com/DBJD-CR/PeakCSR/releases",
@@ -13,6 +13,17 @@
     "note": "0.7 系列正在密集打磨中。自 0.6 最后一个版本（v0.6.30）以来的全量更新内容，将在 0.7 系列开发稳定后统一整理成分类日志发布于此。当前最新可联机安装包已可直接下载。"
   },
   "releases": [
+    {
+      "version": "0.7.25",
+      "date": "2026-12-27",
+      "size": 1412978,
+      "sha256": "896fd7905ba41d64bb97176ea5faeb8ff6bb39f327bbea257aba7662e990d905",
+      "mirror": true,
+      "githubAsset": "https://github.com/DBJD-CR/PeakCSR/releases/download/v0.7.25/DBJD-CR-PeakCSR-0.7.25.zip",
+      "releaseUrl": "https://github.com/DBJD-CR/PeakCSR/releases/tag/v0.7.25",
+      "summary": "标准 Thunderstore zip 安装包，可通过模组管理器「Import local mod」直接导入，无需解压。",
+      "entries": []
+    },
     {
       "version": "0.7.24",
       "date": "2026-12-26",
