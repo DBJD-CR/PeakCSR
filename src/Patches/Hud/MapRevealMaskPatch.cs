@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using HarmonyLib;
 using RankedPeak.Services;
 using RankedPeak.Timer;
@@ -122,20 +123,29 @@ namespace PeakCSR
 
         // 相邻同义占位合并
         // 计时卡里地图场景名与路线群系可能同时命中同一段文本, 合并后只剩一处, 不再并排堆叠
+        private static readonly System.Text.RegularExpressions.Regex[] CollapseRegexes = BuildCollapseRegexes();
+
+        private static System.Text.RegularExpressions.Regex[] BuildCollapseRegexes()
+        {
+            string[] tokens = { MapRevealGate.HiddenText, MapRevealGate.SeedText, MapRevealGate.RouteText };
+            var list = new List<System.Text.RegularExpressions.Regex>();
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (string.IsNullOrEmpty(tokens[i])) continue;
+                list.Add(new System.Text.RegularExpressions.Regex(
+                    "(" + System.Text.RegularExpressions.Regex.Escape(tokens[i]) + ")(?:[ \\t\\u00B7\\|/,]*\\1)+",
+                    System.Text.RegularExpressions.RegexOptions.Compiled));
+            }
+            return list.ToArray();
+        }
+
         private static string CollapseAdjacentPlaceholders(string text)
         {
             if (string.IsNullOrEmpty(text)) return text;
-            string[] tokens = { MapRevealGate.HiddenText, MapRevealGate.SeedText, MapRevealGate.RouteText };
             string result = text;
-            for (int i = 0; i < tokens.Length; i++)
+            for (int i = 0; i < CollapseRegexes.Length; i++)
             {
-                string t = tokens[i];
-                if (string.IsNullOrEmpty(t)) continue;
-                // 两个占位之间只允许空白/分隔符, 中间有实义字符时不动
-                result = System.Text.RegularExpressions.Regex.Replace(
-                    result,
-                    "(" + System.Text.RegularExpressions.Regex.Escape(t) + ")(?:[ \\t\\u00B7\\|/,]*\\1)+",
-                    "$1");
+                result = CollapseRegexes[i].Replace(result, "$1");
             }
             return result;
         }
