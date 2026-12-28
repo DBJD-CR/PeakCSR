@@ -1,17 +1,18 @@
 using System;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
 using RankedPeak.Ui;
 using TMPro;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace PeakCSR
 {
     // 让 RANKED 原生聊天打字框 (StringBuilder _composing) 支持光标位置编辑:
     // 左右方向键(可长按)、Home/End、Backspace/Delete 在光标处生效, 中文组合态显示在光标处
     [HarmonyPatch(typeof(LiveChatOverlay), "ReadTypedCharacters")]
+    [HarmonyPriority(500)]
     public static class LiveChatCursorReadPatch
     {
         private sealed class CursorState
@@ -19,19 +20,21 @@ namespace PeakCSR
             public int Index = -1;
             public float LeftRepeatAt;
             public float RightRepeatAt;
+            public string LastCaretPrefix;
+            public string LastMeasuredKey = "";
         }
 
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiveChatOverlay, CursorState> States
             = new System.Runtime.CompilerServices.ConditionalWeakTable<LiveChatOverlay, CursorState>();
 
-        private static FieldInfo _fComposing;
-        private static FieldInfo _fWriting;
-        private static FieldInfo _fWritingSinceFrame;
+        private static AccessTools.FieldRef<LiveChatOverlay, StringBuilder> _rComposing;
+        private static AccessTools.FieldRef<LiveChatOverlay, bool> _rWriting;
+        private static AccessTools.FieldRef<LiveChatOverlay, int> _rWritingSinceFrame;
+        private static AccessTools.FieldRef<LiveChatOverlay, string> _rLastComposition;
+        private static AccessTools.FieldRef<LiveChatOverlay, TextMeshProUGUI> _rInputLabel;
+        private static AccessTools.FieldRef<LiveChatOverlay, Image> _rInputFill;
         private static FieldInfo _fCancelRequested;
         private static FieldInfo _fSwallowPauseUntil;
-        private static FieldInfo _fLastComposition;
-        private static FieldInfo _fInputLabel;
-        private static FieldInfo _fInputFill;
         private static MethodInfo _mSubmit;
         private static MethodInfo _mStopWriting;
         private static bool _ready;
@@ -40,18 +43,19 @@ namespace PeakCSR
         {
             if (_ready) return;
             Type t = typeof(LiveChatOverlay);
+            try { _rComposing = AccessTools.FieldRefAccess<LiveChatOverlay, StringBuilder>("_composing"); } catch { }
+            try { _rWriting = AccessTools.FieldRefAccess<LiveChatOverlay, bool>("_writing"); } catch { }
+            try { _rWritingSinceFrame = AccessTools.FieldRefAccess<LiveChatOverlay, int>("_writingSinceFrame"); } catch { }
+            try { _rLastComposition = AccessTools.FieldRefAccess<LiveChatOverlay, string>("_lastComposition"); } catch { }
+            try { _rInputLabel = AccessTools.FieldRefAccess<LiveChatOverlay, TextMeshProUGUI>("_inputLabel"); } catch { }
+            try { _rInputFill = AccessTools.FieldRefAccess<LiveChatOverlay, Image>("_inputFill"); } catch { }
+
             const BindingFlags bf = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Static;
-            _fComposing = t.GetField("_composing", bf);
-            _fWriting = t.GetField("_writing", bf);
-            _fWritingSinceFrame = t.GetField("_writingSinceFrame", bf);
-            _fCancelRequested = t.GetField("_cancelRequested", bf | BindingFlags.Static);
+            _fCancelRequested = t.GetField("_cancelRequested", bf);
             _fSwallowPauseUntil = t.GetField("_swallowPauseUntilFrame", bf | BindingFlags.Static);
-            _fLastComposition = t.GetField("_lastComposition", bf);
-            _fInputLabel = t.GetField("_inputLabel", bf);
-            _fInputFill = t.GetField("_inputFill", bf);
             _mSubmit = t.GetMethod("Submit", bf);
             _mStopWriting = t.GetMethod("StopWriting", bf);
-            _ready = _fComposing != null && _fWriting != null && _mSubmit != null && _mStopWriting != null;
+            _ready = _rComposing != null && _rWriting != null && _mSubmit != null && _mStopWriting != null;
         }
 
         public static void ResetCursor(LiveChatOverlay inst)
@@ -68,16 +72,16 @@ namespace PeakCSR
                 if (__instance == null || LiveChatOverlay.PreviewMode) return true;
                 EnsureReflection();
                 if (!_ready) return true;
-                if (!(bool)_fWriting.GetValue(__instance)) return true;
+                if (!_rWriting(__instance)) return true;
 
                 // 外部 TMP 输入框聚焦或 PCSR 弹窗打开时走原有守卫退出打字态
                 if (!LiveChatChannelController.HandleReadTypedCharactersPrefix(__instance))
                     return false;
 
-                int sinceFrame = (int)_fWritingSinceFrame.GetValue(__instance);
+                int sinceFrame = _rWritingSinceFrame(__instance);
                 CursorState cs = States.GetOrCreateValue(__instance);
 
-                StringBuilder sb = (StringBuilder)_fComposing.GetValue(__instance);
+                StringBuilder sb = _rComposing(__instance);
                 if (sb == null) return false;
 
                 if (_fCancelRequested != null && (bool)_fCancelRequested.GetValue(null))
@@ -100,19 +104,27 @@ namespace PeakCSR
                 bool compChanged = false;
                 string comp = "";
                 try { comp = Input.compositionString ?? ""; } catch { }
-                string prevComp = _fLastComposition != null ? (string)_fLastComposition.GetValue(__instance) : "";
+                string prevComp = _rLastComposition != null ? _rLastComposition(__instance) : "";
                 compChanged = !string.Equals(comp, prevComp, StringComparison.Ordinal);
-                if (_fLastComposition != null) _fLastComposition.SetValue(__instance, comp);
+                if (_rLastComposition != null) _rLastComposition(__instance) = comp;
 
-                // 方向键: 长按支持连发 (首次 0.35s 后每 0.06s 一次)
+                // 方向键: 长按支持连发 (首次 0.35s 后每 0.06s 一次); IME 组合期间左右键让给候选选词不移动文本光标
                 float now = Time.realtimeSinceStartup;
-                if (IsRepeatKeyDown(KeyCode.LeftArrow, ref cs.LeftRepeatAt, now))
+                if (!compChanged && string.IsNullOrEmpty(comp))
                 {
-                    cs.Index = Mathf.Max(0, cs.Index - 1);
+                    if (IsRepeatKeyDown(KeyCode.LeftArrow, ref cs.LeftRepeatAt, now))
+                    {
+                        cs.Index = Mathf.Max(0, cs.Index - 1);
+                    }
+                    if (IsRepeatKeyDown(KeyCode.RightArrow, ref cs.RightRepeatAt, now))
+                    {
+                        cs.Index = Mathf.Min(sb.Length, cs.Index + 1);
+                    }
                 }
-                if (IsRepeatKeyDown(KeyCode.RightArrow, ref cs.RightRepeatAt, now))
+                else
                 {
-                    cs.Index = Mathf.Min(sb.Length, cs.Index + 1);
+                    cs.LeftRepeatAt = 0f;
+                    cs.RightRepeatAt = 0f;
                 }
 
                 if (Input.GetKeyDown(KeyCode.Home)) cs.Index = 0;
@@ -127,7 +139,6 @@ namespace PeakCSR
                 string typed = Input.inputString ?? "";
                 if (typed.Length > 0 && cs.Index == sb.Length)
                 {
-                    // 快捷路径: 光标本来就在末尾时与原版一致追加
                     for (int i = 0; i < typed.Length; i++)
                     {
                         char c = typed[i];
@@ -147,7 +158,7 @@ namespace PeakCSR
                         }
                         else if (c >= ' ' && c != '\u007f' && sb.Length < 200)
                         {
-                            sb.Insert(cs.Index, c);
+                            sb.Append(c);
                             cs.Index++;
                         }
                     }
@@ -239,43 +250,63 @@ namespace PeakCSR
         {
             public static void Postfix(LiveChatOverlay __instance, float now, float inner)
             {
+                ApplyCursorVisual(__instance, now, inner);
+            }
+
+            // 供 HistoryPatch 在委托直调原版 RenderInput 后显式调用 (委托调用不走 Harmony Postfix)
+            public static void ApplyCursorVisual(LiveChatOverlay __instance, float now, float inner)
+            {
                 try
                 {
                     if (__instance == null || LiveChatOverlay.PreviewMode) return;
                     EnsureReflection();
                     if (!_ready) return;
-                    if (!(bool)_fWriting.GetValue(__instance)) return;
-                    StringBuilder sb = (StringBuilder)_fComposing.GetValue(__instance);
+                    if (!_rWriting(__instance)) return;
+                    StringBuilder sb = _rComposing(__instance);
                     if (sb == null) return;
 
                     CursorState cs = States.GetOrCreateValue(__instance);
                     int idx = cs.Index < 0 || cs.Index > sb.Length ? sb.Length : cs.Index;
-                    if (idx == sb.Length) return; // 光标在末尾时原版已经画好了, 不动以免触发布局抖动
+                    if (idx == sb.Length) return;
 
-                    TextMeshProUGUI label = _fInputLabel != null ? (TextMeshProUGUI)_fInputLabel.GetValue(__instance) : null;
+                    TextMeshProUGUI label = _rInputLabel != null ? _rInputLabel(__instance) : null;
                     if (label == null) return;
 
                     string comp = "";
                     try { comp = Input.compositionString ?? ""; } catch { }
-                    string compPart = comp.Length > 0 ? ("<u><noparse>" + comp + "</noparse></u>") : "";
-                    string caret = Mathf.Repeat(now, 1.06f) < 0.53f ? "|" : " ";
-                    string before = "<noparse>" + sb.ToString(0, idx) + "</noparse>";
-                    string after = "<noparse>" + sb.ToString(idx, sb.Length - idx) + "</noparse>";
-
-                    label.text = "> " + before + caret + compPart + after;
-
-                    // 若光标附近文本变多导致高度增加, 同步撑高背景框
-                    float textW = inner - 150f - 16f;
-                    float prefH = label.GetPreferredValues("> " + before + compPart + after + "|", textW, 0f).y;
-                    if (prefH + 8f > label.rectTransform.rect.height)
+                    bool blink = Mathf.Repeat(now, 1.06f) < 0.53f;
+                    string key = idx + "|" + blink + "|" + comp + "|" + sb.ToString();
+                    if (!string.Equals(cs.LastCaretPrefix, key, StringComparison.Ordinal))
                     {
-                        UnityEngine.UI.Image fill = _fInputFill != null ? (UnityEngine.UI.Image)_fInputFill.GetValue(__instance) : null;
-                        if (fill != null)
+                        cs.LastCaretPrefix = key;
+                        string compPart = comp.Length > 0 ? ("<u><noparse>" + comp + "</noparse></u>") : "";
+                        string caret = blink ? "|" : " ";
+                        string before = "<noparse>" + sb.ToString(0, idx) + "</noparse>";
+                        string after = "<noparse>" + sb.ToString(idx, sb.Length - idx) + "</noparse>";
+                        label.text = "> " + before + caret + compPart + after;
+                    }
+
+                    string contentKey = idx + "|" + comp + "|" + sb.ToString();
+                    if (cs.LastMeasuredKey != contentKey)
+                    {
+                        cs.LastMeasuredKey = contentKey;
+                        float textW = inner - 150f - 16f;
+                        string plainPrefix = "<noparse>" + sb.ToString(0, idx) + "</noparse>";
+                        string plainAfter = "<noparse>" + sb.ToString(idx, sb.Length - idx) + "</noparse>";
+                        string compPart = comp.Length > 0 ? ("<u><noparse>" + comp + "</noparse></u>") : "";
+                        float prefH = label.GetPreferredValues("> " + plainPrefix + compPart + plainAfter + "|", textW, 0f).y;
+                        Image fill = _rInputFill != null ? _rInputFill(__instance) : null;
+                        if (prefH + 8f > label.rectTransform.rect.height)
                         {
-                            RectTransform frt = fill.rectTransform;
-                            frt.sizeDelta = new Vector2(frt.sizeDelta.x, Mathf.Max(frt.sizeDelta.y, prefH + 8f));
+                            if (fill != null)
+                            {
+                                RectTransform frt = fill.rectTransform;
+                                if (frt.sizeDelta.y < prefH + 8f)
+                                    frt.sizeDelta = new Vector2(frt.sizeDelta.x, prefH + 8f);
+                            }
+                            if (label.rectTransform.sizeDelta.y < prefH)
+                                label.rectTransform.sizeDelta = new Vector2(label.rectTransform.sizeDelta.x, prefH);
                         }
-                        label.rectTransform.sizeDelta = new Vector2(label.rectTransform.sizeDelta.x, Mathf.Max(label.rectTransform.sizeDelta.y, prefH));
                     }
                 }
                 catch { }
