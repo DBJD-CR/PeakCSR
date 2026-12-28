@@ -389,7 +389,8 @@ namespace PeakCSR
                 float nowIdle = Time.realtimeSinceStartup;
                 float fadeSec = Mathf.Max(1f, ReadChatFadeSeconds());
                 float inner = 440f;
-                float bottom = 170f;
+                // 最新一条比输入区上沿 (176) 再上移约 8px, 避开体力条/额外体力条下沿
+                float bottom = 162f;
                 int idleSlot = 0;
 
                 // 从最新往最旧遍历: 日期线必须紧跟在可见消息下方一起出现, 否则跳过
@@ -442,6 +443,7 @@ namespace PeakCSR
                     _setRowVisibleFn(inst, k, false);
                 }
                 _renderInputFn(inst, nowIdle, VanillaInnerWidth);
+                LiveChatCursorReadPatch.LiveChatCursorRenderPatch.ApplyCursorVisual(inst, nowIdle, VanillaInnerWidth);
                 return false;
             }
 
@@ -553,6 +555,7 @@ namespace PeakCSR
             UpdateChrome(state, realTotal, Mathf.Clamp(realFirst, 1, Math.Max(1, realTotal)), realTotal, slot, maxScroll, minTop, historyBottom);
 
             _renderInputFn(inst, now, VanillaInnerWidth);
+            LiveChatCursorReadPatch.LiveChatCursorRenderPatch.ApplyCursorVisual(inst, now, VanillaInnerWidth);
             if (extra > 0.01f)
             {
                 ShiftInputDown(inst, panel, extra);
