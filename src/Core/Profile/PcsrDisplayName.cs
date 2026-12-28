@@ -18,10 +18,33 @@ namespace PeakCSR
             return fallback ?? "";
         }
 
-        // 只查 PCSR 昵称, 查不到返回空串
+        private static readonly System.Collections.Generic.Dictionary<string, string> _nickCache =
+            new System.Collections.Generic.Dictionary<string, string>(StringComparer.Ordinal);
+        private static readonly System.Collections.Generic.Dictionary<string, float> _nickCacheAt =
+            new System.Collections.Generic.Dictionary<string, float>(StringComparer.Ordinal);
+        private const float NickCacheTtlSeconds = 10f;
+
+        // 只查 PCSR 昵称, 查不到返回空串 (带 10s 短 TTL 缓存, 避免每次遍历整张 50 人榜单)
         public static string Lookup(string steamId)
         {
             if (string.IsNullOrEmpty(steamId)) return "";
+            float now = UnityEngine.Time.realtimeSinceStartup;
+            string cachedNick;
+            float cachedAt;
+            if (_nickCache.TryGetValue(steamId, out cachedNick) && _nickCacheAt.TryGetValue(steamId, out cachedAt)
+                && now - cachedAt < NickCacheTtlSeconds)
+            {
+                return cachedNick;
+            }
+
+            string result = LookupUncached(steamId);
+            _nickCache[steamId] = result;
+            _nickCacheAt[steamId] = now;
+            return result;
+        }
+
+        private static string LookupUncached(string steamId)
+        {
             try
             {
                 LadderSyncService svc = LadderSyncService.Instance;
