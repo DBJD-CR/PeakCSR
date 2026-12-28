@@ -776,14 +776,15 @@ namespace PeakCSR
             List<BiomeSegment> segs = s.BuildRouteSegments();
             if (segs == null || segs.Count == 0) return "";
 
-            float progress = Mathf.Clamp01(s.SelfProgress);
+            // 用历史最高进度判段: 下篝火进入下一地貌时高度回落, 不能退回前一槽位
+            float progress = Mathf.Max(Mathf.Clamp01(s.SelfProgress), Mathf.Clamp01(s.MyBestProgress));
             int usable = Mathf.Min(plan.Count, segs.Count);
             int chosen = 0;
             for (int i = 0; i < usable; i++)
             {
                 float start01, end01;
                 if (!plan.TryGetProgressSpan(i, out start01, out end01)) continue;
-                if (progress >= start01) chosen = i;
+                if (progress >= start01 - 0.0005f) chosen = i;
             }
             for (int i = chosen; i >= 0; i--)
             {
@@ -1222,6 +1223,11 @@ namespace PeakCSR
                     JObject res = new JObject { ["s"] = mainPct };
                     if (extraPct > 0) res["ex"] = extraPct;
                     if (affObj != null && affObj.Count > 0) res["st"] = affObj;
+                    if (c.data != null && IsInvincibleData(c.data))
+                    {
+                        res["inv"] = true;
+                        sigBuilder.Append("|inv1");
+                    }
                     sig = sigBuilder.ToString();
                     return res;
                 }
@@ -1423,13 +1429,16 @@ namespace PeakCSR
                     object instData = ReadMemberByName(slotObj, "data") ?? (item != null ? item.data : null);
                     int uses = ExtractItemUses(instData);
                     int usePct = ExtractItemUsePercent(instData);
+                    int cook = ExtractItemCookAmount(instData);
 
                     sig.Append('|').Append(key).Append(':').Append(uses);
                     if (usePct >= 0) sig.Append('@').Append(usePct);
+                    if (cook > 0) sig.Append('~').Append(cook);
                     JObject obj = new JObject { ["k"] = key };
                     if (itemId >= 0) obj["id"] = itemId;
                     if (uses > 0) obj["u"] = uses;
                     if (usePct >= 0) obj["p"] = usePct;
+                    if (cook > 0) obj["c"] = cook;
                     return obj;
                 }
                 catch
@@ -1513,6 +1522,17 @@ namespace PeakCSR
                 return null;
             }
 
+            private static bool IsInvincibleData(CharacterData data)
+            {
+                try
+                {
+                    MemberInfo m = FindMemberCached(data.GetType(), "isInvincible", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    object v = ReadMember(data, m);
+                    return v is bool && (bool)v;
+                }
+                catch { return false; }
+            }
+
             private static JObject ReadItemInstance(Item item, StringBuilder sig)
             {
                 if (item == null) return null;
@@ -1521,12 +1541,15 @@ namespace PeakCSR
                 int id = ExtractItemId(item);
                 int uses = ExtractItemUses(item.data);
                 int usePct = ExtractItemUsePercent(item.data);
+                int cook = ExtractItemCookAmount(item.data);
                 sig.Append('|').Append(key).Append(':').Append(uses);
                 if (usePct >= 0) sig.Append('@').Append(usePct);
+                if (cook > 0) sig.Append('~').Append(cook);
                 JObject obj = new JObject { ["k"] = key };
                 if (id >= 0) obj["id"] = id;
                 if (uses > 0) obj["u"] = uses;
                 if (usePct >= 0) obj["p"] = usePct;
+                if (cook > 0) obj["c"] = cook;
                 return obj;
             }
 
@@ -1602,6 +1625,20 @@ namespace PeakCSR
                 {
                 }
                 return -1;
+            }
+
+            private static int ExtractItemCookAmount(object instData)
+            {
+                try
+                {
+                    ItemInstanceData data = instData as ItemInstanceData;
+                    if (data == null) return 0;
+                    IntItemData val;
+                    if (data.TryGetDataEntry<IntItemData>(DataEntryKey.CookedAmount, out val) && val != null)
+                        return Mathf.Clamp(val.Value, 0, 12);
+                }
+                catch { }
+                return 0;
             }
         }
     }
