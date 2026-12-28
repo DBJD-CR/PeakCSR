@@ -4,6 +4,7 @@ using RankedPeak.Live;
 using RankedPeak.Models;
 using RankedPeak.Services;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace PeakCSR
 {
@@ -26,6 +27,27 @@ namespace PeakCSR
         private float _nadirSpawnY;
         private float _nadirExitY;
 
+        // 场景静态几何缓存: 进度点与篝火位置在一张图加载完成后不再移动,
+        // 避免段模型/边界回调反复做全场景 FindObjectsByType 与 ProgressPointEx 数组分配
+        private int _geoCacheScene = int.MinValue;
+        private ProgressPointInfo[] _progressPointsCache;
+        private MountainProgressHandler _progressPointsSource;
+        private Campfire[] _campfiresCache;
+        private readonly Dictionary<int, SegmentPoint?> _campfirePointCache = new Dictionary<int, SegmentPoint?>();
+
+        private void EnsureSceneCache()
+        {
+            int scene = SceneManager.GetActiveScene().handle;
+            if (scene == _geoCacheScene) return;
+            _geoCacheScene = scene;
+            _progressPointsCache = null;
+            _progressPointsSource = null;
+            _campfiresCache = null;
+            _campfirePointCache.Clear();
+            _anchorCacheValid = false;
+            _nadirBoundsValid = false;
+        }
+
         public MapRouteGeometry(Func<RaceInfo> raceSource)
         {
             _raceSource = raceSource;
@@ -36,8 +58,12 @@ namespace PeakCSR
         {
             try
             {
+                EnsureSceneCache();
                 MountainProgressHandler handler = MountainProgressHandler.Instance;
                 if (handler == null || handler.progressPoints == null) return new ProgressPointInfo[0];
+                if (_progressPointsCache != null && ReferenceEquals(_progressPointsSource, handler))
+                    return _progressPointsCache;
+
                 ProgressPointEx[] pts = ProgressPointEx.From(handler.progressPoints);
                 ProgressPointInfo[] result = new ProgressPointInfo[pts.Length];
                 for (int i = 0; i < pts.Length; i++)
@@ -51,6 +77,8 @@ namespace PeakCSR
                     result[i].BiomeRaw = pts[i].BiomeRaw;
                     result[i].Title = pts[i].Title;
                 }
+                _progressPointsCache = result;
+                _progressPointsSource = handler;
                 return result;
             }
             catch (Exception ex)
@@ -76,24 +104,42 @@ namespace PeakCSR
             point = new SegmentPoint();
             try
             {
+                EnsureSceneCache();
+                SegmentPoint? cached;
+                if (_campfirePointCache.TryGetValue(boundaryPointIndex, out cached))
+                {
+                    if (!cached.HasValue) return false;
+                    point = cached.Value;
+                    return true;
+                }
+
                 MountainProgressHandler handler = MountainProgressHandler.Instance;
                 MapHandler map = MapHandler.Instance;
                 if (handler == null || handler.progressPoints == null || map == null) return false;
 
-                ProgressPointEx[] pts = ProgressPointEx.From(handler.progressPoints);
-                if (boundaryPointIndex < 0 || boundaryPointIndex >= pts.Length) return false;
+                ProgressPointInfo[] info = GetProgressPoints();
+                if (boundaryPointIndex < 0 || boundaryPointIndex >= info.Length) return false;
 
                 // 段出口对应的目标 Segment: 用目标进度点的 biome 反查该群系在本次地图里的段序号
-                Segment targetSegment = SegmentOfPoint(boundaryPointIndex, pts, map);
-                if (targetSegment == Segment.Void) return false;
+                Segment targetSegment = SegmentOfPoint(boundaryPointIndex, info, map);
+                if (targetSegment == Segment.Void)
+                {
+                    _campfirePointCache[boundaryPointIndex] = null;
+                    return false;
+                }
 
                 Campfire fire = FindCampfireAdvancingTo(targetSegment);
-                if (fire == null) return false;
+                if (fire == null)
+                {
+                    // 篝火尚未生成时不缓存空结果, 允许稍后自动找到
+                    return false;
+                }
 
                 Vector3 p = fire.transform.position;
                 point.X = p.x;
                 point.Y = p.y;
                 point.Z = p.z;
+                _campfirePointCache[boundaryPointIndex] = point;
                 return true;
             }
             catch (Exception ex)
@@ -112,18 +158,34 @@ namespace PeakCSR
         // 正确做法: 用地图自己的 segments[i].biome 反查段号 (游戏本体的 GetBiomeForSegment 同源)
         private static Segment SegmentOfPoint(int pointIndex, ProgressPointEx[] pts, MapHandler map)
         {
-            if (pts == null || map == null) return Segment.Void;
+            if (pts == null) return Segment.Void;
+            int[] raws = new int[pts.Length];
+            for (int i = 0; i < pts.Length; i++) raws[i] = pts[i].BiomeRaw;
+            return SegmentOfBiomeRaws(pointIndex, raws, map);
+        }
+
+        private static Segment SegmentOfPoint(int pointIndex, ProgressPointInfo[] pts, MapHandler map)
+        {
+            if (pts == null) return Segment.Void;
+            int[] raws = new int[pts.Length];
+            for (int i = 0; i < pts.Length; i++) raws[i] = pts[i].BiomeRaw;
+            return SegmentOfBiomeRaws(pointIndex, raws, map);
+        }
+
+        private static Segment SegmentOfBiomeRaws(int pointIndex, int[] raws, MapHandler map)
+        {
+            if (raws == null || map == null || pointIndex < 0 || pointIndex >= raws.Length) return Segment.Void;
             try
             {
-                Biome.BiomeType biome = (Biome.BiomeType)pts[pointIndex].BiomeRaw;
+                Biome.BiomeType biome = (Biome.BiomeType)raws[pointIndex];
 
                 // 该点在本局同 biome 进度点里排第几个 (0 起)
                 // 一个群系可能横跨多个 Segment (火山群系同时包含 CALDERA 与 THE KILN),
                 // 只按 biome 反查会永远命中第一个, 把出口篝火错认成入口篝火
                 int occurrence = 0;
-                for (int i = 0; i < pointIndex && i < pts.Length; i++)
+                for (int i = 0; i < pointIndex && i < raws.Length; i++)
                 {
-                    if ((Biome.BiomeType)pts[i].BiomeRaw == biome) occurrence++;
+                    if ((Biome.BiomeType)raws[i] == biome) occurrence++;
                 }
 
                 // 权威映射: segments[] 的下标即 Segment 枚举值
@@ -159,11 +221,13 @@ namespace PeakCSR
             }
         }
 
-        private static Campfire FindCampfireAdvancingTo(Segment segment)
+        private Campfire FindCampfireAdvancingTo(Segment segment)
         {
             try
             {
-                Campfire[] all = UnityEngine.Object.FindObjectsByType<Campfire>(FindObjectsSortMode.None);
+                if (_campfiresCache == null)
+                    _campfiresCache = UnityEngine.Object.FindObjectsByType<Campfire>(FindObjectsSortMode.None);
+                Campfire[] all = _campfiresCache;
                 for (int i = 0; i < all.Length; i++)
                 {
                     Campfire f = all[i];
@@ -185,6 +249,8 @@ namespace PeakCSR
             _anchorCacheRoute = int.MinValue;
             _anchorCacheLevel = int.MinValue;
             _anchorCacheSeed = int.MinValue;
+            _campfiresCache = null;
+            _campfirePointCache.Clear();
         }
 
         // 缓存版: 每帧调用安全
