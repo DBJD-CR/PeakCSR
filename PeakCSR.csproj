@@ -134,6 +134,11 @@
       <HintPath>$(GameManagedDir)\UnityEngine.ParticleSystemModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <!-- RescueHookDiagPatch 射线明细诊断需要 Physics.RaycastAll / RaycastHit -->
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>$(GameManagedDir)\UnityEngine.PhysicsModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <!-- UnityWebRequestMultimedia.GetAudioClip: OGG/MP3 的唯一公开加载路径 -->
     <Reference Include="UnityEngine.UnityWebRequestAudioModule">
       <HintPath>$(GameManagedDir)\UnityEngine.UnityWebRequestAudioModule.dll</HintPath>
