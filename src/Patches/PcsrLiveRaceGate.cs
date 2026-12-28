@@ -53,66 +53,69 @@ namespace PeakCSR
             return count;
         }
 
-        // 房间是不是本版本的 PCSR 房: AutoEndMs 编了赛制魔数
-        public static bool IsPcsrRoom()
+        // 房间是不是本版本的 PCSR 房: AutoEndMs 编了赛制魔数 (下方带帧缓存重载)
+
+        private static int _identityFrame = int.MinValue;
+        private static bool _selfActiveCached;
+        private static bool _watchingCached;
+
+        private static void EnsureFrameIdentity()
         {
+            int frame = UnityEngine.Time.frameCount;
+            if (frame == _identityFrame) return;
+            _identityFrame = frame;
+
+            RaceInfo race = CurrentRace;
+            bool activeRacer = false;
             try
             {
-                RaceInfo race = CurrentRace;
-                return race != null && RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs);
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        // 本机在当前房里是否仍是活跃参赛者 (未完赛/未退赛, 也不是观战角色)
-        public static bool SelfIsActiveRacer()
-        {
-            try
-            {
-                RaceInfo race = CurrentRace;
-                if (race == null || race.Participants == null) return false;
-
-                for (int i = 0; i < race.Participants.Count; i++)
+                if (race != null && race.Participants != null)
                 {
-                    RaceParticipant p = race.Participants[i];
-                    if (p == null || p.Removed) continue;
-                    if (!IsSelf(p)) continue;
-                    if (p.IsSpectator) return false;
-                    if (p.State == "finished" || p.State == "dnf" || p.State == "disconnected") return false;
-                    return true;
+                    for (int i = 0; i < race.Participants.Count; i++)
+                    {
+                        RaceParticipant p = race.Participants[i];
+                        if (p == null || p.Removed) continue;
+                        if (!IsSelf(p)) continue;
+                        if (p.IsSpectator) { activeRacer = false; break; }
+                        if (p.State == "finished" || p.State == "dnf" || p.State == "disconnected") activeRacer = false;
+                        else activeRacer = true;
+                        break;
+                    }
                 }
-                return false;
             }
-            catch
-            {
-                return false;
-            }
-        }
+            catch { activeRacer = false; }
+            _selfActiveCached = activeRacer;
 
-        // 本地处于"看别人"的状态 (纯观战 或 跑完后转观战)
-        public static bool IsWatchingOthers()
-        {
+            bool watching = false;
             try
             {
                 RaceService svc = RaceService.Instance;
-                RaceInfo race = svc != null ? svc.CurrentRace : CurrentRace;
-                // 没有当前房间: 任何观战标记都只能是上一局残留
-                if (race == null) return false;
-
-                // 本机仍在参赛: 观战标记一律视为脏数据, 由 SpectatorStateGuard 负责清理
-                if (SelfIsActiveRacer()) return false;
-
-                if (svc != null && svc.IsSpectator) return true;
-                SpectatorService spec = SpectatorService.Instance;
-                return spec != null && spec.Active;
+                if (race != null && !activeRacer)
+                {
+                    if (svc != null && svc.IsSpectator) watching = true;
+                    else
+                    {
+                        SpectatorService spec = SpectatorService.Instance;
+                        watching = spec != null && spec.Active;
+                    }
+                }
             }
-            catch
-            {
-                return false;
-            }
+            catch { watching = false; }
+            _watchingCached = watching;
+        }
+
+        // 本机在当前房里是否仍是活跃参赛者 (未完赛/未退赛, 也不是观战角色; 帧内缓存)
+        public static bool SelfIsActiveRacer()
+        {
+            EnsureFrameIdentity();
+            return _selfActiveCached;
+        }
+
+        // 本地处于"看别人"的状态 (纯观战 或 跑完后转观战; 帧内缓存)
+        public static bool IsWatchingOthers()
+        {
+            EnsureFrameIdentity();
+            return _watchingCached;
         }
 
         // 是否正在观看一场仍然有效进行中的对局 (用于 Presence 上报, 排除已结算/无活跃选手的死房间)
@@ -138,6 +141,35 @@ namespace PeakCSR
                     }
                 }
                 return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static int _roomMagicFrame = int.MinValue;
+        private static RaceInfo _roomMagicRace;
+        private static int _roomMagicAutoEnd;
+        private static bool _roomMagicResult;
+
+        public static bool IsPcsrRoom()
+        {
+            try
+            {
+                if (ReplayPlaybackService.Active || ReplayPlaybackService.Preparing) return false;
+                RaceInfo race = CurrentRace;
+                if (race == null) return false;
+                int autoEnd = race.AutoEndMs;
+                int frame = UnityEngine.Time.frameCount;
+                if (frame == _roomMagicFrame && ReferenceEquals(race, _roomMagicRace) && autoEnd == _roomMagicAutoEnd)
+                    return _roomMagicResult;
+                bool ok = RoomMagicCodec.IsCurrentCsrMagicMs(autoEnd);
+                _roomMagicFrame = frame;
+                _roomMagicRace = race;
+                _roomMagicAutoEnd = autoEnd;
+                _roomMagicResult = ok;
+                return ok;
             }
             catch
             {
