@@ -1045,6 +1045,8 @@ namespace PeakCSR
                     }
                 }
 
+                PostMatchReportFactory.ApplyStopFractions(data.Splits, session.CurrentSegmentPlan, session, false, true);
+
                 if (session.OppPeakMs > 0) data.OppTotalMs = session.OppPeakMs;
 
                 // 归档同步更新: 否则从历史回看时对手半边还是旧的
