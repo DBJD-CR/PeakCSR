@@ -17,6 +17,13 @@ namespace PeakCSR
             get { return _root != null; }
         }
 
+        public static int LastClosedFrame { get; private set; } = -100;
+
+        public static void Close()
+        {
+            Destroy();
+        }
+
         private sealed class EscCloser : MonoBehaviour
         {
             private void Update()
@@ -246,6 +253,7 @@ namespace PeakCSR
         {
             if (_root != null)
             {
+                LastClosedFrame = Time.frameCount;
                 UnityEngine.Object.Destroy(_root);
                 _root = null;
                 PcsrSfx.Play(PcsrSfxId.UiClose);
