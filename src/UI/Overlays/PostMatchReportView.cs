@@ -45,6 +45,7 @@ namespace PeakCSR
             EventBus.OnPostMatchRepaint -= RepaintFromData;
             EventBus.OnPostMatchSplitsRepaint -= RepaintSplits;
             CsrLoc.OnLanguageChanged -= OnLanguageChanged;
+            if (_open) ClosePostMatch();
             if (ReferenceEquals(Instance, this)) Instance = null;
         }
 
@@ -95,9 +96,18 @@ namespace PeakCSR
 
         private void Update()
         {
-            if (_open && _card != null && _data != null)
-            {
+            if (!_open) return;
+            if (_card != null && _data != null)
                 _card.TickAnimation(_data, _eloAnimStart, _eloAnimFrom, _eloAnimTo, EloAnimSeconds);
+
+            // 避免每帧重抢窗口层级的 ModalGuard 栈, 只在打开时登记; 光标保持由 PcsrCursorUnlockHelper 每帧维护
+            if (Time.frameCount % 10 == 0) PcsrCursorUnlockHelper.SetNativeWindowCursorFlag(true);
+
+            if (Input.GetKeyDown(KeyCode.Escape) && !PeakCsrPrompt.IsOpen
+                && Time.frameCount > PcsrInputFocusGuard.LastInputEscapeFrame + 1)
+            {
+                ChatInputEscapeCapture.SuppressNextEscape();
+                ClosePostMatch();
             }
         }
 
@@ -137,6 +147,16 @@ namespace PeakCSR
             _root.gameObject.SetActive(true);
             _root.SetAsLastSibling();
             _open = true;
+            if (!wasOpen)
+            {
+                ModalGuard.Opened();
+                PcsrCursorKeepAliveDriver.EnsureCreated();
+                PcsrCursorUnlockHelper.Acquire();
+            }
+            else
+            {
+                PcsrCursorUnlockHelper.Unlock();
+            }
             PcsrSfxUi.Opened(wasOpen);
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
@@ -151,6 +171,12 @@ namespace PeakCSR
             _eloAnimTo = _data.NewElo;
             _eloAnimStart = Time.unscaledTime;
             _card.Render(_data, "local", "", animate, _eloAnimStart, _eloAnimFrom, _eloAnimTo);
+        }
+
+        public void PrewarmUi()
+        {
+            if (_root == null) BuildUi();
+            if (_root != null && _root.gameObject.activeSelf) _root.gameObject.SetActive(false);
         }
 
         private void BuildUi()
@@ -214,6 +240,11 @@ namespace PeakCSR
             bool wasOpen = _open;
             if (_root != null) _root.gameObject.SetActive(false);
             _open = false;
+            if (wasOpen)
+            {
+                ModalGuard.Closed();
+                PcsrCursorUnlockHelper.RestoreAfterClose();
+            }
             PcsrSfxUi.Closed(wasOpen);
         }
     }
