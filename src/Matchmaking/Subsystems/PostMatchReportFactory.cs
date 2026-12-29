@@ -363,9 +363,10 @@ namespace PeakCSR
             return data;
         }
 
-        private static void ApplyStopFractions(List<CsrSplitRow> rows, SegmentProgressPlan plan, MatchSession session)
+        internal static void ApplyStopFractions(List<CsrSplitRow> rows, SegmentProgressPlan plan, MatchSession session,
+            bool updateMine = true, bool updateOpp = true)
         {
-            if (rows == null || rows.Count == 0) return;
+            if (rows == null || rows.Count == 0 || session == null) return;
             bool myStoppedAssigned = false;
             bool oppStoppedAssigned = false;
             for (int i = 0; i < rows.Count; i++)
@@ -374,49 +375,57 @@ namespace PeakCSR
                 if (row == null) continue;
                 bool isNadir = string.Equals(row.Key, "NADIR", StringComparison.Ordinal);
 
-                if (row.MyReached)
+                if (updateMine)
                 {
-                    myStoppedAssigned = true;
-                }
-                else if (!myStoppedAssigned)
-                {
-                    myStoppedAssigned = true;
-                    float frac = 0f;
-                    if (isNadir)
+                    if (row.MyReached)
                     {
-                        if (session.SelfEnteredNadir)
+                        row.MyFraction = 0f;
+                    }
+                    else if (!myStoppedAssigned)
+                    {
+                        // 只有首个未到达段消耗名额; 已到达段绝不能置位, 否则后续未到达段比例恒为 0
+                        myStoppedAssigned = true;
+                        float frac = 0f;
+                        if (isNadir)
                         {
-                            frac = Mathf.Clamp01((session.MyBestProgress - 0.83f) / (1f - 0.83f));
+                            if (session.SelfEnteredNadir)
+                            {
+                                frac = Mathf.Clamp01((session.MyBestProgress - 0.83f) / (1f - 0.83f));
+                            }
                         }
+                        else if (plan != null && plan.Valid && i < plan.Count && !session.SelfEnteredNadir
+                            && !HasAnyReachedAfter(rows, i + 1, true))
+                        {
+                            frac = plan.FractionWithin(i, plan.ProgressToCost(session.MyBestProgress));
+                        }
+                        row.MyFraction = frac;
                     }
-                    else if (plan.Valid && i < plan.Count && !session.SelfEnteredNadir
-                        && !HasAnyReachedAfter(rows, i + 1, true))
-                    {
-                        frac = plan.FractionWithin(i, plan.ProgressToCost(session.MyBestProgress));
-                    }
-                    row.MyFraction = frac;
                 }
 
-                if (row.OppReached)
+                if (updateOpp)
                 {
-                    oppStoppedAssigned = true;
-                }
-                else if (!oppStoppedAssigned)
-                {
-                    float frac = 0f;
-                    if (isNadir)
+                    if (row.OppReached)
                     {
-                        if (session.OppEnteredNadir)
+                        row.OppFraction = 0f;
+                    }
+                    else if (!oppStoppedAssigned)
+                    {
+                        oppStoppedAssigned = true;
+                        float frac = 0f;
+                        if (isNadir)
                         {
-                            frac = Mathf.Clamp01((session.OppBestProgress - 0.83f) / (1f - 0.83f));
+                            if (session.OppEnteredNadir)
+                            {
+                                frac = Mathf.Clamp01((session.OppBestProgress - 0.83f) / (1f - 0.83f));
+                            }
                         }
+                        else if (plan != null && plan.Valid && i < plan.Count && !session.OppEnteredNadir
+                            && !HasAnyReachedAfter(rows, i + 1, false))
+                        {
+                            frac = plan.FractionWithin(i, plan.ProgressToCost(session.OppBestProgress));
+                        }
+                        row.OppFraction = frac;
                     }
-                    else if (plan.Valid && i < plan.Count && !session.OppEnteredNadir
-                        && !HasAnyReachedAfter(rows, i + 1, false))
-                    {
-                        frac = plan.FractionWithin(i, plan.ProgressToCost(session.OppBestProgress));
-                    }
-                    row.OppFraction = frac;
                 }
             }
         }
