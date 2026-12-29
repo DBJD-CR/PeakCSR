@@ -33,6 +33,8 @@ namespace PeakCSR
             try
             {
                 if (!PcsrLiveRaceGate.IsPcsrRoom()) return;
+                // 仅放行回放录制器自身那一次 SampleLocal 调用, 实时网络上报仍按原省流逻辑裁剪
+                if (ReplayRecorderDriver.InLocalReplaySample) return;
 
                 // 观战者/跑完转观战的人不能上报自己的位置
                 if (PcsrLiveRaceGate.IsWatchingOthers())
