@@ -150,6 +150,13 @@ namespace PeakCSR
         private bool _dirtySeen;
         private bool _emptyVisibleDirty = true;
 
+        internal void PrewarmUi()
+        {
+            if (_root == null) BuildUi();
+            Refresh();
+            if (_root != null && _root.gameObject.activeSelf) _root.gameObject.SetActive(false);
+        }
+
         private void BuildUi()
         {
             Canvas canvas = NativeUiFactory.GetCanvas();
