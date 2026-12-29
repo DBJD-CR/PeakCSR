@@ -45,24 +45,37 @@ namespace PeakCSR
         {
             public ReplayServerClient.RemoteEntry Remote;
             public ReplayLocalLibrary.Entry Local;
+            public string DisplayTitle;
+            public string CachedSub;
+            public Color AccentColor;
             public bool IsRemote => Remote != null;
 
-            public string Title => IsRemote ? Remote.DisplayTitle : Local.DisplayTitle;
+            public string Title => !string.IsNullOrEmpty(DisplayTitle)
+                ? DisplayTitle
+                : (IsRemote ? Remote.DisplayTitle : Local.DisplayTitle);
             public string Sub
             {
                 get
                 {
+                    if (CachedSub != null) return CachedSub;
                     if (IsRemote)
                     {
                         string mode = Remote.Complete
                             ? (Zh ? "双人完整回放" : "Full 2P")
                             : (Zh ? ("仅 " + Remote.TrackCount + " 人视角") : (Remote.TrackCount + " POV only"));
-                        return (Zh ? "种子 " : "Seed ") + Remote.Seed + "  ·  " + mode + "  ·  "
-                            + (Zh ? "用时 " : "") + FormatMs(Remote.DurationMs) + "  ·  " + (Remote.TotalBytes / 1024) + " KB";
+                        CachedSub = FormatMatchDate(Remote.SettledAtMs > 0 ? Remote.SettledAtMs : Remote.UpdatedAtMs)
+                            + "  ·  " + (Zh ? "种子 " : "Seed ") + Remote.Seed + "  ·  " + mode + "  ·  "
+                            + (Zh ? "用时 " : "") + FormatMs(Remote.DurationMs) + "  ·  " + FormatMb(Remote.TotalBytes);
                     }
-                    string ownTag = Local.OwnRecording ? (Zh ? "  ·  本机录制" : "  ·  Own") : "";
-                    return (Zh ? "种子 " : "Seed ") + Local.Seed + "  ·  " + Local.TrackCount + (Zh ? " 人视角" : " POV") + ownTag
-                        + "  ·  " + (Local.SizeBytes / 1024) + " KB  ·  " + FormatMs(Local.DurationMs);
+                    else
+                    {
+                        string ownTag = Local.OwnRecording ? (Zh ? "  ·  本机录制" : "  ·  Own") : "";
+                        long when = Local.MatchStartAtUnixMs > 0 ? Local.MatchStartAtUnixMs : Local.SavedAtUnixMs;
+                        CachedSub = FormatMatchDate(when)
+                            + "  ·  " + (Zh ? "种子 " : "Seed ") + Local.Seed + "  ·  " + Local.TrackCount + (Zh ? " 人视角" : " POV") + ownTag
+                            + "  ·  " + FormatMb(Local.SizeBytes) + "  ·  " + FormatMs(Local.DurationMs);
+                    }
+                    return CachedSub;
                 }
             }
         }
@@ -73,6 +86,9 @@ namespace PeakCSR
             public Image CardBg, AccentBar;
             public TextMeshProUGUI Title, Sub;
             public Button BtnPlay, BtnMid, BtnRight, BtnDelete;
+            public TextMeshProUGUI TxtPlay, TxtMid, TxtRight, TxtDelete;
+            public Image ImgPlay, ImgMid, ImgRight, ImgDelete;
+            public bool AppliedMidOn, AppliedRightOn, AppliedDeleteOn;
         }
 
         public static void ShowWindow(string presetMatchKey = null)
@@ -88,10 +104,33 @@ namespace PeakCSR
 
         private void Awake() { _instance = this; }
 
+        private bool _cursorOverrideActive;
+
         private void OnDestroy()
         {
             if (ReferenceEquals(_instance, this)) _instance = null;
-            if (_open) ModalGuard.Closed();
+            if (_open) CloseInternal();
+            else if (_cursorOverrideActive) { _cursorOverrideActive = false; PcsrCursorUnlockHelper.RestoreAfterClose(); }
+        }
+
+        private void SyncCursorSupportForScene()
+        {
+            bool want = PcsrCursorUnlockHelper.NeedsInSceneCursorSupport();
+            if (want && !_cursorOverrideActive)
+            {
+                _cursorOverrideActive = true;
+                PcsrCursorKeepAliveDriver.EnsureCreated();
+                PcsrCursorUnlockHelper.Acquire();
+            }
+            else if (!want && _cursorOverrideActive)
+            {
+                _cursorOverrideActive = false;
+                PcsrCursorUnlockHelper.Release();
+            }
+            else if (want && _open)
+            {
+                PcsrCursorUnlockHelper.SetNativeWindowCursorFlag(true);
+            }
         }
 
         private void OpenInternal(string presetMatchKey)
@@ -109,6 +148,8 @@ namespace PeakCSR
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
             if (!wasOpen) ModalGuard.Opened();
+            _cursorOverrideActive = false;
+            SyncCursorSupportForScene();
 
             RefreshStaticTexts();
             ReplayUploadQueue.DrainNow();
@@ -150,16 +191,31 @@ namespace PeakCSR
             _open = false;
             if (_root != null) _root.gameObject.SetActive(false);
             ModalGuard.Closed();
+            if (_cursorOverrideActive)
+            {
+                _cursorOverrideActive = false;
+                PcsrCursorUnlockHelper.RestoreAfterClose();
+            }
             PcsrSfxUi.Closed(true);
         }
+
+        private float _nextNickRefreshAt;
 
         private void Update()
         {
             if (!_open) return;
+            if (Time.unscaledTime >= _nextNickRefreshAt)
+            {
+                _nextNickRefreshAt = Time.unscaledTime + 2f;
+                RefreshVisibleTitlesIfNicknameChanged();
+            }
+            SyncCursorSupportForScene();
+            if (ModalGuard.AnyOpen) PcsrCursorUnlockHelper.KeepUnlocked();
             if (Input.GetKeyDown(KeyCode.Escape))
             {
                 if (PeakCsrPrompt.IsOpen) return;
                 if (Time.frameCount <= PcsrInputFocusGuard.LastInputEscapeFrame + 1) return;
+                ChatInputEscapeCapture.SuppressNextEscape();
                 CloseInternal();
             }
         }
@@ -192,6 +248,14 @@ namespace PeakCSR
             SetPlaceholder(_matchKeyInput, Zh ? "粘贴回放编号：房号|种子 (例 ABC123|12345)" : "Match key: ROOM|SEED (e.g. ABC123|12345)");
             SetPlaceholder(_filePathInput, Zh ? "粘贴 .pcrep 文件完整路径 (例如 D:\\Replays\\abc.pcrep)…" : "Full path to a .pcrep file...");
             RefreshTabsAndBadges();
+        }
+
+        public void PrewarmUi()
+        {
+            if (!_built || _root == null) BuildUi();
+            // 用本地索引驱动一次本地列表填充 (不触发 DrainNow 上传队列和在线搜索请求)
+            try { ReplayLocalLibrary.EnsureLoadedForUi(); } catch { }
+            if (_root != null && _root.gameObject.activeSelf) _root.gameObject.SetActive(false);
         }
 
         private void BuildUi()
@@ -413,17 +477,133 @@ namespace PeakCSR
                     return;
                 }
                 _items.Clear();
-                if (list != null) foreach (var r in list) _items.Add(new RowModel { Remote = r });
+                if (list != null)
+                    foreach (var r in list) _items.Add(BuildRemoteRowModel(r));
                 FillList();
+                SetStatus(list == null || list.Count == 0
+                    ? (Zh ? "全服回放列表加载完成，暂无符合条件的公开回放" : "Server replay list loaded: no public replays found")
+                    : (Zh ? ("已加载 " + list.Count + " 场全服公开回放") : ("Loaded " + list.Count + " public replays")), false);
             }));
         }
 
         private void RebuildLocalRows()
         {
             _items.Clear();
-            foreach (var e in ReplayLocalLibrary.Items) _items.Add(new RowModel { Local = e });
+            foreach (var e in ReplayLocalLibrary.Items) _items.Add(BuildLocalRowModel(e));
             if (_open && _tab == 1) FillList();
             RefreshTabsAndBadges();
+        }
+
+        private static string DisplayNameOf(string steamId, string rawName)
+        {
+            string nick = PcsrDisplayName.Lookup(steamId);
+            if (string.IsNullOrEmpty(nick))
+            {
+                HudAlias.EnsureNickname(steamId);
+                nick = PcsrDisplayName.Lookup(steamId);
+            }
+            return string.IsNullOrEmpty(nick) ? (rawName ?? "") : nick;
+        }
+
+        private static string PairTitle(string id1, string name1, string id2, string name2, string fallback)
+        {
+            string a = DisplayNameOf(id1, name1);
+            string b = DisplayNameOf(id2, name2);
+            if (string.IsNullOrEmpty(a) && string.IsNullOrEmpty(b)) return fallback ?? (a + " vs " + b);
+            if (string.IsNullOrEmpty(a)) a = "?";
+            if (string.IsNullOrEmpty(b)) b = "?";
+            return a + " vs " + b;
+        }
+
+        private static RowModel BuildRemoteRowModel(ReplayServerClient.RemoteEntry r)
+        {
+            var m = new RowModel { Remote = r };
+            m.DisplayTitle = PairTitle(r.Player1SteamId, r.Player1Name, r.Player2SteamId, r.Player2Name, r.DisplayTitle);
+            m.AccentColor = ComputeRowAccentColor(m);
+            string _ = m.Sub;
+            return m;
+        }
+
+        private static RowModel BuildLocalRowModel(ReplayLocalLibrary.Entry e)
+        {
+            var m = new RowModel { Local = e };
+            m.DisplayTitle = PairTitle(e.Player1SteamId, e.Player1Name, e.Player2SteamId, e.Player2Name, e.DisplayTitle);
+            m.AccentColor = ComputeRowAccentColor(m);
+            string _ = m.Sub;
+            return m;
+        }
+
+        // 色条语义: 本地回放优先按本机战报归档视角 (胜绿/负红/作废银灰); 远端回放优先服务端赛果, 未知赛果退回主题蓝。
+        private static void CacheAccentColor(RowModel m)
+        {
+            if (m.AccentColor != default(Color)) return;
+            m.AccentColor = ComputeRowAccentColor(m);
+        }
+
+        private static Color ComputeRowAccentColor(RowModel m)
+        {
+            string matchKey = m.IsRemote ? m.Remote.MatchKey : m.Local.MatchKey;
+            string code = m.IsRemote ? m.Remote.InviteCode : null;
+            if (string.IsNullOrEmpty(code) && !string.IsNullOrEmpty(matchKey))
+            {
+                int bar = matchKey.IndexOf('|');
+                if (bar > 0) code = matchKey.Substring(0, bar);
+            }
+            int seed = m.IsRemote ? m.Remote.Seed : m.Local.Seed;
+            string myId = PcsrLiveRaceGate.SelfSteamId ?? "";
+
+            // 本地回放: 本机自己的对局优先用本机战报归档视角 (胜绿 / 负红 / 作废银灰), 最贴合玩家直觉
+            if (!m.IsRemote)
+            {
+                bool v, won;
+                if (!string.IsNullOrEmpty(code) && seed != 0 && LocalReportArchive.Instance != null
+                    && LocalReportArchive.Instance.TryGetOutcome(code, seed, out v, out won))
+                {
+                    if (v) return PeakWindowStyle.Silver;
+                    return won ? PeakWindowStyle.Positive : PeakWindowStyle.Danger;
+                }
+
+                if (m.Local.IsVoid) return PeakWindowStyle.Silver;
+                string winnerId = m.Local.WinnerSteamId;
+                if (!string.IsNullOrEmpty(winnerId))
+                {
+                    // 下载/导入的他人回放若没查到本机归档, 本机是参与者按本机视角, 否则胜者绿
+                    string p1id = m.Local.Player1SteamId ?? "";
+                    string p2id = m.Local.Player2SteamId ?? "";
+                    bool mine = !string.IsNullOrEmpty(myId)
+                        && (string.Equals(myId, p1id, StringComparison.Ordinal) || string.Equals(myId, p2id, StringComparison.Ordinal));
+                    if (mine) return string.Equals(myId, winnerId, StringComparison.Ordinal) ? PeakWindowStyle.Positive : PeakWindowStyle.Danger;
+                    return PeakWindowStyle.Positive;
+                }
+
+                // 仅自己录制且本机名列在轨道里时, 若已知本机 SteamId 但归档还没出(如中途退出重开), 不猜胜负, 保持中性色
+                return PeakWindowStyle.Pill;
+            }
+
+            // 全服公开回放: 优先用服务端下发赛果, 缺失时回退本机战报归档兜底
+            bool rVoid = m.Remote.IsVoid;
+            string rWinner = m.Remote.WinnerSteamId;
+            if (rVoid) return PeakWindowStyle.Silver;
+            if (!string.IsNullOrEmpty(rWinner))
+            {
+                string p1id = m.Remote.Player1SteamId ?? "";
+                string p2id = m.Remote.Player2SteamId ?? "";
+                bool mine = !string.IsNullOrEmpty(myId)
+                    && (string.Equals(myId, p1id, StringComparison.Ordinal) || string.Equals(myId, p2id, StringComparison.Ordinal));
+                if (mine) return string.Equals(myId, rWinner, StringComparison.Ordinal) ? PeakWindowStyle.Positive : PeakWindowStyle.Danger;
+                return PeakWindowStyle.Positive;
+            }
+
+            if (!string.IsNullOrEmpty(code) && seed != 0 && LocalReportArchive.Instance != null)
+            {
+                bool v, won;
+                if (LocalReportArchive.Instance.TryGetOutcome(code, seed, out v, out won))
+                {
+                    if (v) return PeakWindowStyle.Silver;
+                    return won ? PeakWindowStyle.Positive : PeakWindowStyle.Danger;
+                }
+            }
+            return PeakWindowStyle.Pill;
         }
 
         private void FillList()
@@ -454,6 +634,27 @@ namespace PeakCSR
                 _summaryLabel.text = _tab == 0
                     ? (Zh ? ("共 " + _items.Count + " 场公开回放") : (_items.Count + " public replays"))
                     : (Zh ? ("本地 " + ReplayLocalLibrary.Items.Count + " 场  ·  待上传 " + pending + " 条") : ("Local " + ReplayLocalLibrary.Items.Count + "  ·  Pending " + pending));
+            }
+        }
+
+        private void RefreshVisibleTitlesIfNicknameChanged()
+        {
+            if (_list == null || _pool.Count == 0) return;
+            int start = _list.VisibleStartIndex;
+            for (int i = 0; i < _pool.Count; i++)
+            {
+                int dataIdx = start + i;
+                if (dataIdx < 0 || dataIdx >= _items.Count) continue;
+                RowModel m = _items[dataIdx];
+                string next = m.IsRemote
+                    ? PairTitle(m.Remote.Player1SteamId, m.Remote.Player1Name, m.Remote.Player2SteamId, m.Remote.Player2Name, m.Remote.DisplayTitle)
+                    : PairTitle(m.Local.Player1SteamId, m.Local.Player1Name, m.Local.Player2SteamId, m.Local.Player2Name, m.Local.DisplayTitle);
+                if (!string.Equals(next, m.DisplayTitle, StringComparison.Ordinal))
+                {
+                    m.DisplayTitle = next;
+                    if (_pool[i].CardBg != null && _pool[i].CardBg.gameObject.activeSelf)
+                        _pool[i].Title.text = m.Title;
+                }
             }
         }
 
@@ -488,7 +689,33 @@ namespace PeakCSR
             w.BtnPlay = CreateRightPill(cardBg.rectTransform, "Play", 280f, 110f, Zh ? "观看" : "Watch", () => OnRowButtonAt(w, 0));
             // 播放主按钮略微加宽到 112: 右锚点 x 从右边距起算
             PlaceRightPill(w.BtnPlay, 282f, 110f);
+            CacheWidgetRefs(w);
             _pool.Add(w);
+        }
+
+        private static void CacheWidgetRefs(RowWidgets w)
+        {
+            if (w.BtnPlay != null)
+            {
+                w.TxtPlay = w.BtnPlay.GetComponentInChildren<TextMeshProUGUI>(true);
+                w.ImgPlay = w.BtnPlay.GetComponent<Image>();
+            }
+            if (w.BtnMid != null)
+            {
+                w.TxtMid = w.BtnMid.GetComponentInChildren<TextMeshProUGUI>(true);
+                w.ImgMid = w.BtnMid.GetComponent<Image>();
+            }
+            if (w.BtnRight != null)
+            {
+                w.TxtRight = w.BtnRight.GetComponentInChildren<TextMeshProUGUI>(true);
+                w.ImgRight = w.BtnRight.GetComponent<Image>();
+            }
+            if (w.BtnDelete != null)
+            {
+                w.TxtDelete = w.BtnDelete.GetComponentInChildren<TextMeshProUGUI>(true);
+                w.ImgDelete = w.BtnDelete.GetComponent<Image>();
+            }
+            w.AppliedMidOn = true; w.AppliedRightOn = true; w.AppliedDeleteOn = true;
         }
 
         private Button CreateRightPill(RectTransform parent, string name, float rightOffset, float width, string text, Action onClick)
@@ -535,37 +762,37 @@ namespace PeakCSR
                 if (!show) continue;
 
                 RowModel m = _items[dataIdx];
-                w.Title.text = m.Title;
-                w.Sub.text = m.Sub;
-                w.AccentBar.color = m.IsRemote
-                    ? (m.Remote.Complete ? PeakWindowStyle.Positive : PeakWindowStyle.Gold)
-                    : PeakWindowStyle.Pill;
+                if (w.Title.text != m.Title) w.Title.text = m.Title;
+                string sub = m.Sub;
+                if (w.Sub.text != sub) w.Sub.text = sub;
+                CacheAccentColor(m);
+                if (w.AccentBar.color != m.AccentColor) w.AccentBar.color = m.AccentColor;
 
                 if (m.IsRemote)
                 {
-                    bool hasLocal = ReplayLocalLibrary.Find(m.Remote.MatchKey) != null;
                     bool completeLocal = ReplayLocalLibrary.HasCompleteLocal(m.Remote.MatchKey);
-                    PeakWindowStyle.SetPillText(w.BtnPlay, completeLocal ? (Zh ? "直接观看" : "Play Local") : (hasLocal ? (Zh ? "补齐观看" : "Update") : (Zh ? "观看" : "Watch")));
-                    PeakWindowStyle.SetPillSelected(w.BtnPlay, true, PeakWindowStyle.Positive);
-                    PeakWindowStyle.SetPillText(w.BtnMid, completeLocal ? (Zh ? "已下载" : "Cached") : (hasLocal ? (Zh ? "补双轨" : "Get 2nd") : (Zh ? "仅下载" : "Download")));
-                    PeakWindowStyle.SetPillSelected(w.BtnMid, completeLocal, PeakWindowStyle.Pill);
-                    w.BtnMid.gameObject.SetActive(true);
-                    w.BtnRight.gameObject.SetActive(false);
-                    w.BtnDelete.gameObject.SetActive(false);
+                    bool hasLocal = !completeLocal && ReplayLocalLibrary.Find(m.Remote.MatchKey) != null;
+                    SetTextIfChanged(w.TxtPlay, completeLocal ? (Zh ? "直接观看" : "Play Local") : (hasLocal ? (Zh ? "补齐观看" : "Update") : (Zh ? "观看" : "Watch")));
+                    SetColorIfChanged(w.ImgPlay, PeakWindowStyle.Positive);
+                    SetTextIfChanged(w.TxtMid, completeLocal ? (Zh ? "已下载" : "Cached") : (hasLocal ? (Zh ? "补双轨" : "Get 2nd") : (Zh ? "仅下载" : "Download")));
+                    SetColorIfChanged(w.ImgMid, completeLocal ? PeakWindowStyle.Pill : PeakWindowStyle.PillIdle);
+                    if (!w.AppliedMidOn) { w.BtnMid.gameObject.SetActive(true); w.AppliedMidOn = true; }
+                    if (w.AppliedRightOn) { w.BtnRight.gameObject.SetActive(false); w.AppliedRightOn = false; }
+                    if (w.AppliedDeleteOn) { w.BtnDelete.gameObject.SetActive(false); w.AppliedDeleteOn = false; }
                 }
                 else
                 {
-                    PeakWindowStyle.SetPillText(w.BtnPlay, Zh ? "观看" : "Watch");
-                    PeakWindowStyle.SetPillSelected(w.BtnPlay, true, PeakWindowStyle.Positive);
-                    PeakWindowStyle.SetPillText(w.BtnMid, m.Local.Favorite ? (Zh ? "已收藏" : "Saved") : (Zh ? "收藏" : "Save"));
-                    PeakWindowStyle.SetPillSelected(w.BtnMid, m.Local.Favorite, PeakWindowStyle.Gold);
-                    PeakWindowStyle.SetPillText(w.BtnRight, Zh ? "导出" : "Export");
-                    PeakWindowStyle.SetPillSelected(w.BtnRight, false, PeakWindowStyle.PillIdle);
-                    PeakWindowStyle.SetPillText(w.BtnDelete, Zh ? "删除" : "Delete");
-                    PeakWindowStyle.SetPillSelected(w.BtnDelete, true, PeakWindowStyle.Danger);
-                    w.BtnMid.gameObject.SetActive(true);
-                    w.BtnRight.gameObject.SetActive(true);
-                    w.BtnDelete.gameObject.SetActive(true);
+                    SetTextIfChanged(w.TxtPlay, Zh ? "观看" : "Watch");
+                    SetColorIfChanged(w.ImgPlay, PeakWindowStyle.Positive);
+                    SetTextIfChanged(w.TxtMid, m.Local.Favorite ? (Zh ? "已收藏" : "Saved") : (Zh ? "收藏" : "Save"));
+                    SetColorIfChanged(w.ImgMid, m.Local.Favorite ? PeakWindowStyle.Gold : PeakWindowStyle.PillIdle);
+                    SetTextIfChanged(w.TxtRight, Zh ? "导出" : "Export");
+                    SetColorIfChanged(w.ImgRight, PeakWindowStyle.PillIdle);
+                    SetTextIfChanged(w.TxtDelete, Zh ? "删除" : "Delete");
+                    SetColorIfChanged(w.ImgDelete, PeakWindowStyle.Danger);
+                    if (!w.AppliedMidOn) { w.BtnMid.gameObject.SetActive(true); w.AppliedMidOn = true; }
+                    if (!w.AppliedRightOn) { w.BtnRight.gameObject.SetActive(true); w.AppliedRightOn = true; }
+                    if (!w.AppliedDeleteOn) { w.BtnDelete.gameObject.SetActive(true); w.AppliedDeleteOn = true; }
                 }
             }
         }
@@ -585,9 +812,10 @@ namespace PeakCSR
                 }
                 else
                 {
-                    ReplayLocalLibrary.SetFavorite(m.Local, !m.Local.Favorite);
+                    bool oldFav = m.Local.Favorite;
+                    ReplayLocalLibrary.SetFavorite(m.Local, !oldFav);
                     RebuildLocalRows();
-                    SetStatus(m.Local.Favorite ? (Zh ? "已取消收藏" : "Removed from favorites") : (Zh ? "已加入收藏，不会被自动清理" : "Favorited against auto-cleanup"), false);
+                    SetStatus(!oldFav ? (Zh ? "已加入收藏，不会被自动清理" : "Favorited against auto-cleanup") : (Zh ? "已取消收藏" : "Removed from favorites"), false);
                 }
             }
             else if (buttonIndex == 2 && !m.IsRemote)
@@ -732,8 +960,8 @@ namespace PeakCSR
         private void OnHelpClicked()
         {
             string msg = Zh
-                ? "【观看操作】\nSpace 暂停/继续   ·   Tab 切换跟随的选手   ·   F 附着视角 / 自由飞行切换\n滚轮推拉 0~80m 视距（0 视距即第一人称）   ·   右键拖动环视   ·   ←/→ 快退快进 5 秒   ·   Esc 退出回放\n\n【怎么拿到双人完整回放】\n每场排位由两名玩家各自录制并上传半轨，服务器会自动按「房号|种子」配对。若只显示 1 人视角，说明另一人尚未上传，稍后再下载补齐即可。本地只存了半轨时点击「补齐观看」或「补双轨」即可合并第二人视角。\n\n【回放文件分享】\n「导出」会在本地库 export 目录生成 .pcrep 文件，直接发给好友，好友在上方输入路径导入或丢进 import 目录批量导入即可离线观看。"
-                : "[Controls]\nSpace Pause · Tab Switch racer · F Attach/Free cam · Scroll 0-80m zoom (0 = 1st person) · Right-drag Look · Left/Right Arrows ±5s · Esc Exit\n\n[Two-player Tracks]\nEach racer uploads their own half-track, paired by ROOM|SEED. If only 1 POV is listed, the other player hasn't uploaded yet. Use 'Get 2nd' later to merge it.\n\n[Sharing .pcrep]\nExport saves a .pcrep file in your export folder. Share it with friends — they can paste the path or drop it into the import folder.";
+                ? "【观看操作】\nSpace 暂停/继续   ·   Tab 切换跟随的选手   ·   F 附着视角 / 自由飞行切换   ·   H 隐藏/显示控制条\n滚轮推拉 0~80m 视距（0 视距即第一人称）   ·   右键拖动环视   ·   ←/→ 快退快进 5 秒   ·   Esc 退出回放\n自由飞行：W/S 沿视线方向移动（抬头按 W 即上升）   ·   Q/E 或 Ctrl 升降\n\n【怎么拿到双人完整回放】\n每场排位由两名玩家各自录制并上传半轨，服务器会自动按「房号|种子」配对。若只显示 1 人视角，说明另一人尚未上传，稍后再下载补齐即可。本地只存了半轨时点击「补齐观看」或「补双轨」即可合并第二人视角。\n\n【回放文件分享】\n「导出」会在本地库 export 目录生成 .pcrep 文件，直接发给好友，好友在上方输入路径导入或丢进 import 目录批量导入即可离线观看。"
+                : "[Controls]\nSpace Pause · Tab Switch racer · F Attach/Free cam · H Toggle bar · Scroll 0-80m zoom (0 = 1st person) · Right-drag Look · Left/Right Arrows ±5s · Esc Exit\nFree fly: W/S move along view direction · Q/E or Ctrl up/down\n\n[Two-player Tracks]\nEach racer uploads their own half-track, paired by ROOM|SEED. If only 1 POV is listed, the other player hasn't uploaded yet. Use 'Get 2nd' later to merge it.\n\n[Sharing .pcrep]\nExport saves a .pcrep file in your export folder. Share it with friends — they can paste the path or drop it into the import folder.";
             PeakCsrPrompt.Info(Zh ? "回放库使用说明" : "Replay Library Guide", msg);
         }
 
@@ -772,11 +1000,38 @@ namespace PeakCSR
             _statusLabel.color = isError ? new Color(0.73f, 0.196f, 0.176f, 1f) : PeakWindowStyle.TextMuted;
         }
 
+        private static void SetTextIfChanged(TextMeshProUGUI t, string text)
+        {
+            if (t != null && t.text != text) t.text = text;
+        }
+
+        private static void SetColorIfChanged(Image img, Color c)
+        {
+            if (img != null && img.color != c) img.color = c;
+        }
+
         private static string FormatMs(long ms)
         {
             if (ms <= 0) return "--:--";
             TimeSpan ts = TimeSpan.FromMilliseconds(ms);
             return ((int)ts.TotalMinutes) + ":" + ts.Seconds.ToString("00");
+        }
+
+        private static string FormatMatchDate(long unixMs)
+        {
+            if (unixMs <= 0) return "--";
+            try
+            {
+                return DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+            }
+            catch { return "--"; }
+        }
+
+        private static string FormatMb(long bytes)
+        {
+            if (bytes <= 0) return "0.00 MB";
+            double mb = bytes / (1024.0 * 1024.0);
+            return (mb > 0 && mb < 0.01 ? 0.01 : mb).ToString("0.00") + " MB";
         }
     }
 }
