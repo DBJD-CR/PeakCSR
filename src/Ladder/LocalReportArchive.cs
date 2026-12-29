@@ -149,6 +149,7 @@ namespace PeakCSR
             if (string.Equals(_ownerSteamId, current, StringComparison.Ordinal)) return true;
 
             _reports.Clear();
+            _byMatchKeyDirty = true;
             _ownerSteamId = current;
             BackupLegacyArchiveOnce();
             Load();
@@ -198,8 +199,45 @@ namespace PeakCSR
             // 最新的放最前
             _reports.Insert(0, dto);
             while (_reports.Count > MaxEntries) _reports.RemoveAt(_reports.Count - 1);
+            _byMatchKeyDirty = true;
 
             Save();
+
+            // 若本局回放先封口、后出结算结论, 用归档的权威本地结论回填回放赛果
+            try
+            {
+                string myId = RankedPeak.Services.SteamIdentity.GetSteamId64() ?? "";
+                string winner = data.IsVoid ? "" : (data.IWon ? myId : FindOpponentSteamIdForMatch(code));
+                if (data.IsVoid || !string.IsNullOrEmpty(winner))
+                    ReplayLocalLibrary.BackfillSettledOutcome(LocalReportArchive.ArchiveKey(code, data.Seed), winner, data.IsVoid);
+            }
+            catch { }
+        }
+
+        private string FindOpponentSteamIdForMatch(string inviteCode)
+        {
+            try
+            {
+                MatchCoordinator mc = MatchCoordinator.Instance;
+                MatchSession session = mc != null ? mc.CurrentSession : null;
+                if (session != null && string.Equals(session.InviteCode, inviteCode, StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrEmpty(session.OpponentSteamId))
+                    return session.OpponentSteamId;
+            }
+            catch { }
+            try
+            {
+                LadderSyncService svc = LadderSyncService.Instance;
+                IReadOnlyList<CsrHistoryEntry> hist = svc != null ? svc.History : null;
+                if (hist != null)
+                {
+                    for (int i = 0; i < hist.Count; i++)
+                        if (hist[i] != null && string.Equals(hist[i].InviteCode, inviteCode, StringComparison.OrdinalIgnoreCase))
+                            return hist[i].OpponentSteamId ?? "";
+                }
+            }
+            catch { }
+            return "";
         }
 
         private static ReportDto BuildDto(CsrPostMatchData data)
@@ -292,20 +330,48 @@ namespace PeakCSR
             return result;
         }
 
-        // 查本地是否有该局完整战报, 命中则投影成回看用数据
+        private readonly Dictionary<string, ReportDto> _byMatchKey = new Dictionary<string, ReportDto>(StringComparer.OrdinalIgnoreCase);
+        private bool _byMatchKeyDirty = true;
+
+        // O(1) 键查找缓存: 回放库列表色条等 UI 高频调用 TryFind 时不再线性扫全部 1000 条归档
+        private void EnsureMatchKeyIndex()
+        {
+            if (!_byMatchKeyDirty) return;
+            _byMatchKeyDirty = false;
+            _byMatchKey.Clear();
+            for (int i = _reports.Count - 1; i >= 0; i--)
+            {
+                ReportDto r = _reports[i];
+                if (r == null || string.IsNullOrEmpty(r.InviteCode)) continue;
+                _byMatchKey[ArchiveKey(r.InviteCode, r.Seed)] = r;
+            }
+        }
+
         public CsrReportLookup TryFind(string inviteCode, int seed)
         {
             if (!EnsureLoaded()) return CsrReportLookup.Miss();
-            for (int i = 0; i < _reports.Count; i++)
-            {
-                ReportDto r = _reports[i];
-                if (string.Equals(r.InviteCode, inviteCode ?? "", StringComparison.OrdinalIgnoreCase)
-                    && r.Seed == seed)
-                {
-                    return CsrReportLookup.Hit(ToPostMatch(r));
-                }
-            }
+            EnsureMatchKeyIndex();
+            ReportDto r;
+            if (_byMatchKey.TryGetValue(ArchiveKey(inviteCode, seed), out r) && r != null)
+                return CsrReportLookup.Hit(ToPostMatch(r));
             return CsrReportLookup.Miss();
+        }
+
+        // 极轻量赛果查询: 直接读归档 DTO 的两个布尔值, 不构造 CsrPostMatchData/Splits/Integrity 对象图, 供列表 UI 高频使用
+        public bool TryGetOutcome(string inviteCode, int seed, out bool isVoid, out bool won)
+        {
+            isVoid = false; won = false;
+            if (string.IsNullOrEmpty(inviteCode)) return false;
+            if (!EnsureLoaded()) return false;
+            EnsureMatchKeyIndex();
+            ReportDto r;
+            if (_byMatchKey.TryGetValue(ArchiveKey(inviteCode, seed), out r) && r != null)
+            {
+                isVoid = r.IsVoid;
+                won = r.Won;
+                return true;
+            }
+            return false;
         }
 
         private static CsrPostMatchData ToPostMatch(ReportDto r)
@@ -502,6 +568,7 @@ namespace PeakCSR
                     return;
                 }
                 _reports.AddRange(dto.Reports);
+                _byMatchKeyDirty = true;
             }
             catch (Exception ex)
             {
