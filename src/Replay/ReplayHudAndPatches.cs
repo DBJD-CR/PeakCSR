@@ -119,15 +119,52 @@ namespace PeakCSR
     public static class PcsrReplayRaceHudEnsurePatch
     {
         private static FieldInfo _panelField;
+        private static bool _anchorCached;
+        private static Vector2 _savedAnchorMin, _savedAnchorMax, _savedPivot;
 
-        public static void Postfix(RaceHudOverlay __instance)
+        public static void RestoreNativeAnchor()
         {
-            if (!ReplayPlaybackService.Active || __instance == null) return;
+            if (!_anchorCached) return;
             try
             {
                 if (_panelField == null) _panelField = AccessTools.Field(typeof(RaceHudOverlay), "_panel");
+                foreach (RaceHudOverlay overlay in UnityEngine.Object.FindObjectsByType<RaceHudOverlay>(FindObjectsSortMode.None))
+                {
+                    if (overlay == null || _panelField == null) continue;
+                    RectTransform rt = _panelField.GetValue(overlay) as RectTransform;
+                    if (rt == null) continue;
+                    rt.anchorMin = _savedAnchorMin;
+                    rt.anchorMax = _savedAnchorMax;
+                    rt.pivot = _savedPivot;
+                }
+            }
+            catch { }
+            _anchorCached = false;
+        }
+
+        public static void Postfix(RaceHudOverlay __instance)
+        {
+            if (__instance == null) return;
+            try
+            {
+                if (!ReplayPlaybackService.Active)
+                {
+                    RestoreNativeAnchor();
+                    return;
+                }
+
+                if (_panelField == null) _panelField = AccessTools.Field(typeof(RaceHudOverlay), "_panel");
                 RectTransform rt = _panelField.GetValue(__instance) as RectTransform;
                 if (rt == null) return;
+
+                if (!_anchorCached)
+                {
+                    _savedAnchorMin = rt.anchorMin;
+                    _savedAnchorMax = rt.anchorMax;
+                    _savedPivot = rt.pivot;
+                    _anchorCached = true;
+                }
+
                 if (!rt.gameObject.activeSelf) rt.gameObject.SetActive(true);
 
                 rt.anchorMin = new Vector2(1f, 1f);
