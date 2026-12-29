@@ -119,7 +119,14 @@ namespace PeakCSR
             }
         }
 
-        private static ReplayPackage ReadBody(BinaryReader r)
+        internal static ReplayPackage DeserializeBody(byte[] body)
+        {
+            using (var ms = new MemoryStream(body, false))
+            using (var r = new BinaryReader(ms, Encoding.UTF8))
+                return ReadBody(r);
+        }
+
+        internal static ReplayPackage ReadBody(BinaryReader r)
         {
             string metaJson = r.ReadString();
             if (metaJson.Length > 256 * 1024) throw new InvalidDataException("meta too large");
@@ -231,6 +238,9 @@ namespace PeakCSR
                 m.Player2SteamId = b.Player2SteamId;
                 m.Player2Name = b.Player2Name;
             }
+            if (string.IsNullOrEmpty(m.WinnerSteamId)) m.WinnerSteamId = b.WinnerSteamId ?? "";
+            if (!m.IsVoid && b.IsVoid) m.IsVoid = true;
+            if (m.IsVoid) m.WinnerSteamId = "";
             if (string.IsNullOrEmpty(m.MatchKey) && !string.IsNullOrEmpty(m.InviteCode))
                 m.MatchKey = m.InviteCode.Trim().ToUpperInvariant() + "|" + m.Seed;
             return m;
@@ -267,6 +277,9 @@ namespace PeakCSR
         [JsonProperty("p1n")] public string Player1Name = "";
         [JsonProperty("p2")] public string Player2SteamId = "";
         [JsonProperty("p2n")] public string Player2Name = "";
+        // 权威赛果: winnerId 为空且 void=false 表示结算尚未写入(旧回放或未完赛); 供回放库左侧色条标色
+        [JsonProperty("winnerId")] public string WinnerSteamId = "";
+        [JsonProperty("void")] public bool IsVoid;
 
         public ReplayMeta Clone()
         {
@@ -284,6 +297,33 @@ namespace PeakCSR
     {
         public uint Ms;
         public byte[] Frame; // 带 ownerSlot 的下行格式: [0x50][type][ownerSlot][payload...]
+
+        // 录制期池化存储: 不单独分配 Frame 字节数组, 序列化与播放时通过 GetBytes 取切片
+        [NonSerialized] public byte[] SharedBlock;
+        [NonSerialized] public int Offset;
+        [NonSerialized] public int Length = -1;
+
+        public void GetBytes(out byte[] buffer, out int offset, out int length)
+        {
+            if (Frame != null)
+            {
+                buffer = Frame;
+                offset = 0;
+                length = Frame.Length;
+            }
+            else if (SharedBlock != null)
+            {
+                buffer = SharedBlock;
+                offset = Offset;
+                length = Length >= 0 ? Length : 0;
+            }
+            else
+            {
+                buffer = Array.Empty<byte>();
+                offset = 0;
+                length = 0;
+            }
+        }
     }
 
     public sealed class ReplayTrack
@@ -336,13 +376,119 @@ namespace PeakCSR
             DecodedFrames = states;
         }
 
+        // 直接接管录制器已精确长度的池拷贝, 不再二次 BlockCopy 整段字节池
+        public void SetRecordedPoolSnapshot(byte[] poolCopy, int[] frameOffsets, uint[] frameMs, List<LiveState> states)
+        {
+            _rawPool = poolCopy ?? new byte[0];
+            _frameOffsets = frameOffsets ?? new int[0];
+            _frameMs = frameMs ?? new uint[_frameOffsets.Length];
+            DecodedFrames = states;
+        }
+
+        // 不触发 EnsureDecoded 全量解码, 只解析末条记录拿时间戳, 供上传队列/库合并比较轨道长度
+        public bool TryGetLastFrameTime(out long lastTimeMs, out int frameCount)
+        {
+            lastTimeMs = 0;
+            frameCount = _frameOffsets.Length;
+            if (frameCount == 0 || _rawPool == null) return false;
+            if (_frameMs != null && _frameMs.Length == frameCount && _frameMs[frameCount - 1] > 0)
+            {
+                lastTimeMs = _frameMs[frameCount - 1];
+                return true;
+            }
+            int off = _frameOffsets[frameCount - 1];
+            if (off < 0 || off >= _rawPool.Length - 2) return false;
+            int prefixLen = VarUIntPrefixLen(_rawPool, off);
+            if (off + prefixLen >= _rawPool.Length) return false;
+            LiveState tmp = new LiveState();
+            try
+            {
+                LiveFrame.Read(_rawPool, off + prefixLen, tmp);
+                lastTimeMs = tmp.TimeMs;
+                if (lastTimeMs <= 0) lastTimeMs = _frameMs != null && frameCount <= _frameMs.Length ? _frameMs[frameCount - 1] : 0;
+                return lastTimeMs > 0;
+            }
+            catch { return false; }
+        }
+
+        public void AppendRawFrameChunk(byte[] chunkPool, int[] chunkOffsets)
+        {
+            if (chunkOffsets == null || chunkOffsets.Length == 0) return;
+            int oldLen = _rawPool != null ? _rawPool.Length : 0;
+            int addLen = chunkPool != null ? chunkPool.Length : 0;
+            Array.Resize(ref _rawPool, oldLen + addLen);
+            if (addLen > 0) Buffer.BlockCopy(chunkPool, 0, _rawPool, oldLen, addLen);
+
+            int oldCount = _frameOffsets != null ? _frameOffsets.Length : 0;
+            int[] mergedOffsets = new int[oldCount + chunkOffsets.Length];
+            if (oldCount > 0) Array.Copy(_frameOffsets, mergedOffsets, oldCount);
+            for (int i = 0; i < chunkOffsets.Length; i++) mergedOffsets[oldCount + i] = oldLen + chunkOffsets[i];
+            _frameOffsets = mergedOffsets;
+            _frameMs = new uint[_frameOffsets.Length];
+            DecodedFrames = null;
+        }
+
+        public void InsertWorldEventSorted(uint ms, byte[] frame)
+        {
+            int lo = 0, hi = WorldEvents.Count;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (WorldEvents[mid].Ms <= ms) lo = mid + 1;
+                else hi = mid;
+            }
+            WorldEvents.Insert(lo, new ReplayWorldEvent { Ms = ms, Frame = frame });
+            _fuelEvents = null;
+        }
+
+        [NonSerialized] private List<ReplayWorldEvent> _fuelEvents;
+
+        public List<ReplayWorldEvent> GetFuelEvents()
+        {
+            if (_fuelEvents != null) return _fuelEvents;
+            _fuelEvents = new List<ReplayWorldEvent>();
+            for (int i = 0; i < WorldEvents.Count; i++)
+            {
+                byte[] arr;
+                int off, len;
+                WorldEvents[i].GetBytes(out arr, out off, out len);
+                if (len >= 1 && arr[off] == ReplayRecorderDriver.ReplayFuelMagic) _fuelEvents.Add(WorldEvents[i]);
+            }
+            _fuelEvents.Sort((a, b) => a.Ms.CompareTo(b.Ms));
+            return _fuelEvents;
+        }
+
+        public void InvalidateFuelIndex()
+        {
+            _fuelEvents = null;
+        }
+
         public void SetWorldEvents(List<ReplayWorldEvent> events)
         {
             WorldEvents = events ?? new List<ReplayWorldEvent>();
+            InvalidateFuelIndex();
         }
 
         public ReplayTrack CloneShallowFrames()
         {
+            var evs = new List<ReplayWorldEvent>(WorldEvents != null ? WorldEvents.Count : 0);
+            if (WorldEvents != null)
+            {
+                for (int i = 0; i < WorldEvents.Count; i++)
+                {
+                    ReplayWorldEvent e = WorldEvents[i];
+                    // 克隆成独立字节数组, 防止后续录制器继续写入共享块影响已合并轨道
+                    byte[] src, dst = null;
+                    int off, len;
+                    e.GetBytes(out src, out off, out len);
+                    if (len > 0)
+                    {
+                        dst = new byte[len];
+                        Buffer.BlockCopy(src, off, dst, 0, len);
+                    }
+                    evs.Add(new ReplayWorldEvent { Ms = e.Ms, Frame = dst ?? new byte[0] });
+                }
+            }
             ReplayTrack c = new ReplayTrack
             {
                 SteamId = SteamId,
@@ -352,7 +498,7 @@ namespace PeakCSR
                 TotalMs = TotalMs,
                 MatchStartAtUnixMs = MatchStartAtUnixMs,
                 Splits = new List<ReplaySplit>(Splits ?? new List<ReplaySplit>()),
-                WorldEvents = new List<ReplayWorldEvent>(WorldEvents ?? new List<ReplayWorldEvent>())
+                WorldEvents = evs
             };
             if (_rawPool != null)
             {
@@ -387,15 +533,35 @@ namespace PeakCSR
                 else if (i > 0 && cur.TimeMs < prevMs) cur.TimeMs = prevMs;
                 prevMs = cur.TimeMs;
 
-                // LiveState.Copy 不复制标志位且会额外拷贝整组数组, 这里手动拷贝需要保留的标志与时间戳
+                // LiveFrame.Read 仅在本条记录带 0x2000 Pose 位时更新 cur.Pose 并置 PoseUpdated;
+                // 非骨骼记录沿用 cur.Pose 上一帧骨骼值, 但 PoseUpdated=false 供播放端区分真实骨骼关键帧
                 LiveState copy = cur.Copy();
                 copy.TimeMs = cur.TimeMs;
-                copy.PoseUpdated = cur.Pose != null && !GhostPose.IsEmpty(cur.Pose);
+                copy.PoseUpdated = cur.PoseUpdated;
                 copy.PositionUpdated = cur.PositionUpdated;
                 list.Add(copy);
             }
             DecodedFrames = list;
             for (int s = 0; s < _sampleHintSlots.Length; s++) _sampleHintSlots[s] = -1;
+            RebuildPoseKeyframes();
+        }
+
+        [JsonIgnore]
+        public List<int> PoseKeyframeIndices { get; private set; }
+
+        private void RebuildPoseKeyframes()
+        {
+            var list = new List<int>();
+            if (DecodedFrames != null)
+            {
+                for (int i = 0; i < DecodedFrames.Count; i++)
+                {
+                    LiveState f = DecodedFrames[i];
+                    if (f != null && f.PoseUpdated && f.Pose != null && f.Pose.Length >= 74 && !GhostPose.IsEmpty(f.Pose))
+                        list.Add(i);
+                }
+            }
+            PoseKeyframeIndices = list;
         }
 
         private static uint ReadVarUIntAt(byte[] buf, int offset, int maxLen)
@@ -507,11 +673,8 @@ namespace PeakCSR
             for (int i = 0; i < s.Anim.Length && i < a.Anim.Length; i++)
                 s.Anim[i] = (byte)Mathf.RoundToInt(Mathf.Lerp(a.Anim[i], b.Anim[i], t));
 
-            // 骨骼取最近关键帧写回 (Pose 在 SamplePoseFrame 有 5Hz 缓存; 避免 60fps 每帧重复 Decode/Lerp 产生 GC)
             byte[] pa = a.Pose, pb = b.Pose;
-            bool hasA = pa != null && pa.Length >= 74 && !GhostPose.IsEmpty(pa);
-            bool hasB = pb != null && pb.Length >= 74 && !GhostPose.IsEmpty(pb);
-            byte[] src = (t >= 0.5f && hasB) ? pb : (hasA ? pa : (hasB ? pb : null));
+            byte[] src = pa != null && pa.Length >= 74 && !GhostPose.IsEmpty(pa) ? pa : (pb != null && pb.Length >= 74 ? pb : null);
             if (s.Pose == null || s.Pose.Length < 74) s.Pose = new byte[74];
             if (src != null)
             {
@@ -522,6 +685,26 @@ namespace PeakCSR
             {
                 s.PoseUpdated = false;
             }
+        }
+
+        // 与 GhostAnimParams.DecodeSample 完全一致的 14 浮点解码: 6 个连续值插值, 8 个布尔开关离散切换
+        internal static void LerpAnimInto(byte[] animA, byte[] animB, float t, float[] dst)
+        {
+            if (dst == null || dst.Length < 14) return;
+            if (animA == null || animA.Length < 11) return;
+            byte[] srcB = (animB != null && animB.Length >= 11) ? animB : animA;
+            dst[0] = Mathf.Lerp((sbyte)animA[0] / 127f, (sbyte)srcB[0] / 127f, t);
+            dst[1] = Mathf.Lerp((sbyte)animA[1] / 127f, (sbyte)srcB[1] / 127f, t);
+            short x2a = (short)(animA[2] | (animA[3] << 8)), x2b = (short)(srcB[2] | (srcB[3] << 8));
+            short x4a = (short)(animA[4] | (animA[5] << 8)), x4b = (short)(srcB[4] | (srcB[5] << 8));
+            short x6a = (short)(animA[6] | (animA[7] << 8)), x6b = (short)(srcB[6] | (srcB[7] << 8));
+            short x8a = (short)(animA[8] | (animA[9] << 8)), x8b = (short)(srcB[8] | (srcB[9] << 8));
+            dst[2] = Mathf.Lerp(x2a / 256f, x2b / 256f, t);
+            dst[3] = Mathf.Lerp(x4a / 256f, x4b / 256f, t);
+            dst[4] = Mathf.Lerp(x6a / 64f, x6b / 64f, t);
+            dst[5] = Mathf.Lerp(x8a / 64f, x8b / 64f, t);
+            byte bits = t < 0.5f ? animA[10] : srcB[10];
+            for (int i = 0; i < 8; i++) dst[6 + i] = (bits & (1 << i)) != 0 ? 1f : 0f;
         }
 
         internal void WriteTo(BinaryWriter w)
@@ -560,9 +743,11 @@ namespace PeakCSR
                 uint dt = ev.Ms >= prevMs ? ev.Ms - prevMs : 0;
                 WriteVarUInt(w, dt);
                 prevMs = ev.Ms;
-                byte[] f = ev.Frame ?? new byte[0];
-                w.Write(f.Length);
-                w.Write(f, 0, f.Length);
+                byte[] arr;
+                int off, len;
+                ev.GetBytes(out arr, out off, out len);
+                w.Write(len);
+                if (len > 0) w.Write(arr, off, len);
             }
         }
 
