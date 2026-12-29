@@ -55,6 +55,11 @@ namespace PeakCSR
             return c.GetInstanceID();
         }
 
+        public static bool HasAnySummitLatch()
+        {
+            return _summited.Count > 0;
+        }
+
         public static bool IsSummited(Character c)
         {
             if (c == null) return false;
@@ -242,6 +247,9 @@ namespace PeakCSR
 
                 // 挂点存活证明: 供 L2 判断能否作废
                 SummitHeightGuard.MarkGateAlive();
+
+                // 尚未有任何玩家合法登顶锁存时, 原版判定为 false 即可直接返回, 省去每帧遍历全角色找 owner
+                if (!SummitHeightGuard.HasAnySummitLatch() && !__result) return;
 
                 // 反查 owner, 用于按玩家锁存
                 Character owner = SummitHeightGuard.FindOwner(position);
