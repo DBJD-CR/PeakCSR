@@ -37,7 +37,9 @@ namespace PeakCSR
             public float CreatedAt;
             public int PrefabId;
             public Vector3 Scale = Vector3.one;
+            public Vector3 RootScale = Vector3.one;
             public bool TrailOn;
+            public bool AppliedTrailOn;
 
             // 特殊类型状态缓存
             public string PrefabName;
@@ -68,6 +70,12 @@ namespace PeakCSR
             public bool FuseStarted;
             public bool FirePlayed;
             public long LuggageKey;
+            public Vector3 AppliedPos;
+            public Quaternion AppliedRot = Quaternion.identity;
+            public Vector3 AppliedScale = Vector3.one;
+            public float AppliedRopeCutoff = -1f;
+            public float AppliedCannonAngle = float.NaN;
+            public readonly List<Material> OwnedRuntimeMats = new List<Material>();
         }
 
         private sealed class SlotWorld
@@ -102,6 +110,7 @@ namespace PeakCSR
         {
             public GameObject Root;
             public float ExpireAt;
+            public bool OwnsMaterials = true;
         }
         private static readonly List<TempEffect> TempEffects = new List<TempEffect>();
 
@@ -110,6 +119,7 @@ namespace PeakCSR
 
         // 回放模式适配: 回放引擎开启时无需真实房间与 WS 观战态, 时钟统一走回放时钟
         internal static bool ReplayModeActive;
+        internal static bool IsSeekRebuild;
         internal static float ReplayElapsedSeconds;
         private static float NowSeconds { get { return ReplayModeActive ? ReplayElapsedSeconds : Time.unscaledTime; } }
 
@@ -147,21 +157,127 @@ namespace PeakCSR
             }
         }
 
+        // 每帧维护按 (slot, kind) 分桶的轻量代表点缓存, 避免原生放置物桥逐个 visual 全表扫字典 (O(N*M) -> O(N*K))
+        private static readonly Dictionary<ulong, List<Vector3>> _nearbyBuckets = new Dictionary<ulong, List<Vector3>>();
+        private static int _nearbyBucketFrame = -1;
+
+        private static void RebuildNearbyBuckets()
+        {
+            int frame = Time.frameCount;
+            if (frame == _nearbyBucketFrame) return;
+            _nearbyBucketFrame = frame;
+            foreach (KeyValuePair<ulong, List<Vector3>> kv in _nearbyBuckets) kv.Value.Clear();
+
+            foreach (KeyValuePair<byte, SlotWorld> kv in Worlds)
+            {
+                byte slot = kv.Key;
+                foreach (KeyValuePair<uint, RemoteItem> entry in kv.Value.Items)
+                {
+                    RemoteItem ri = entry.Value;
+                    if (ri.Root == null) continue;
+                    byte kind = ri.Kind;
+                    if (kind != SpectatorWorldProtocol.KindVine && kind != SpectatorWorldProtocol.KindBeanVine && kind != SpectatorWorldProtocol.KindRope)
+                        continue;
+                    ulong bkey = ((ulong)slot << 8) | kind;
+                    if (!_nearbyBuckets.TryGetValue(bkey, out List<Vector3> list))
+                    {
+                        list = new List<Vector3>(8);
+                        _nearbyBuckets[bkey] = list;
+                    }
+                    Vector3 p = kind == SpectatorWorldProtocol.KindRope && ri.TargetBones != null && ri.TargetBones.Length > 0
+                        ? ri.TargetBones[0] : (kind == SpectatorWorldProtocol.KindBeanVine ? ri.TargetPos : ri.PointA);
+                    list.Add(p);
+                }
+            }
+        }
+
+        public static bool HasBuiltNearbyRemote(byte slot, byte kind, Vector3 pointA, float radiusM)
+        {
+            RebuildNearbyBuckets();
+            ulong bkey = ((ulong)slot << 8) | kind;
+            if (!_nearbyBuckets.TryGetValue(bkey, out List<Vector3> list) || list == null) return false;
+            float r2 = radiusM * radiusM;
+            for (int i = 0; i < list.Count; i++)
+                if ((list[i] - pointA).sqrMagnitude <= r2) return true;
+            return false;
+        }
+
         public static bool HasNearbyRemote(byte slot, byte kind, Vector3 pointA, float radiusM)
         {
-            SlotWorld sw;
-            if (!Worlds.TryGetValue(slot, out sw) || sw == null) return false;
+            RebuildNearbyBuckets();
+            ulong bkey = ((ulong)slot << 8) | kind;
+            if (!_nearbyBuckets.TryGetValue(bkey, out List<Vector3> list) || list == null) return false;
             float r2 = radiusM * radiusM;
-            foreach (KeyValuePair<uint, RemoteItem> kv in sw.Items)
+            for (int i = 0; i < list.Count; i++)
             {
-                RemoteItem ri = kv.Value;
-                if (ri.Kind != kind) continue;
-                Vector3 p = ri.Kind == SpectatorWorldProtocol.KindRope && ri.TargetBones != null && ri.TargetBones.Length > 0
-                    ? ri.TargetBones[0] : ri.PointA;
-                if (ri.Kind == SpectatorWorldProtocol.KindItem || ri.Kind == SpectatorWorldProtocol.KindBeanVine) p = ri.TargetPos;
-                if ((p - pointA).sqrMagnitude <= r2) return true;
+                if ((list[i] - pointA).sqrMagnitude <= r2) return true;
             }
             return false;
+        }
+
+        private static void ApplyOwnedTint(GameObject go, int cook, byte slot, RemoteItem item)
+        {
+            Renderer[] rends = go.GetComponentsInChildren<Renderer>(true);
+            bool applyCook = cook > 0;
+            bool applySlot = ShowAllPlacements;
+            if (!applyCook && !applySlot) return;
+            Color slotTint = SlotTint(slot);
+            for (int r = 0; r < rends.Length; r++)
+            {
+                Renderer rd = rends[r];
+                if (rd == null) continue;
+                Material[] shared = rd.sharedMaterials;
+                Material[] owned = new Material[shared.Length];
+                bool changed = false;
+                for (int i = 0; i < shared.Length; i++)
+                {
+                    Material m = shared[i];
+                    if (m == null) continue;
+                    // 如果该材质已是本 RemoteItem 拥有的实例, 直接改; 否则克隆并登记以便销毁时回收
+                    if (!item.OwnedRuntimeMats.Contains(m))
+                    {
+                        m = new Material(m);
+                        item.OwnedRuntimeMats.Add(m);
+                        owned[i] = m;
+                        changed = true;
+                    }
+                    else
+                    {
+                        owned[i] = m;
+                    }
+                    if (applyCook)
+                    {
+                        Color tint = ItemCooking.GetCookColor(Mathf.Clamp(cook, 0, 12));
+                        if (m.HasProperty("_Tint")) m.SetColor("_Tint", tint);
+                        else if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", tint * m.GetColor("_BaseColor"));
+                    }
+                    else if (applySlot)
+                    {
+                        if (m.HasProperty("_BaseColor"))
+                            m.SetColor("_BaseColor", Color.Lerp(m.GetColor("_BaseColor"), slotTint, 0.35f));
+                        else if (m.HasProperty("_Color"))
+                            m.SetColor("_Color", Color.Lerp(m.GetColor("_Color"), slotTint, 0.35f));
+                    }
+                }
+                if (changed) rd.sharedMaterials = owned;
+            }
+        }
+
+        private static void SetTransformIfChanged(RemoteItem item, Vector3 pos, Quaternion rot, Vector3 scale, bool force = false)
+        {
+            if (item.Root == null) return;
+            Transform t = item.Root.transform;
+            if (force || (t.position - pos).sqrMagnitude > 0.000001f || Quaternion.Angle(t.rotation, rot) > 0.05f)
+            {
+                t.SetPositionAndRotation(pos, rot);
+                item.AppliedPos = pos;
+                item.AppliedRot = rot;
+            }
+            if (force || (t.localScale - scale).sqrMagnitude > 0.000001f)
+            {
+                t.localScale = scale;
+                item.AppliedScale = scale;
+            }
         }
 
         public static byte GetFocusAmuletBits(byte focusSlot)
@@ -192,7 +308,7 @@ namespace PeakCSR
             {
                 RemoteItem it = e.Value;
                 if (it.Kind != SpectatorWorldProtocol.KindAntiSphere) continue;
-                if (now - it.LastUpdateAt > 12f) continue;
+                if (!ReplayModeActive && now - it.LastUpdateAt > 12f) continue;
                 if ((p - it.SmoothPos).sqrMagnitude <= it.Radius * it.Radius) return true;
             }
             return false;
@@ -314,6 +430,26 @@ namespace PeakCSR
                 return;
             }
 
+            if (rec.Kind == SpectatorWorldProtocol.KindCampfire)
+            {
+                if (rec.Length >= 12)
+                {
+                    long ckey = SpectatorWorldProtocol.LuggageKeyOf(
+                        BitConverter.ToSingle(frame, o),
+                        BitConverter.ToSingle(frame, o + 4),
+                        BitConverter.ToSingle(frame, o + 8));
+                    RemoteItem ci;
+                    if (!sw.Items.TryGetValue(rec.Key, out ci) || ci == null)
+                    {
+                        ci = new RemoteItem { Key = rec.Key, Id = rec.Id, Kind = rec.Kind, LastUpdateAt = NowSeconds, CreatedAt = NowSeconds };
+                        sw.Items[rec.Key] = ci;
+                    }
+                    ci.LuggageKey = ckey;
+                    ci.LastUpdateAt = NowSeconds;
+                }
+                return;
+            }
+
             RemoteItem item;
             bool isNew = !sw.Items.TryGetValue(rec.Key, out item) || item == null;
             if (isNew)
@@ -328,126 +464,187 @@ namespace PeakCSR
             catch { }
         }
 
+        private static ushort U16(byte[] b, int p) => (ushort)(b[p] | (b[p + 1] << 8));
+        private static float F32(byte[] b, int p) => BitConverter.ToSingle(b, p);
+
+        private static Vector3 Vec3Span(byte[] b, int end, ref int p)
+        {
+            if (p + 12 > end) throw new EndOfStreamException();
+            Vector3 v = new Vector3(F32(b, p), F32(b, p + 4), F32(b, p + 8));
+            p += 12;
+            if (float.IsNaN(v.x) || float.IsNaN(v.y) || float.IsNaN(v.z) ||
+                Mathf.Abs(v.x) > 200000f || Mathf.Abs(v.y) > 200000f || Mathf.Abs(v.z) > 200000f)
+                return Vector3.zero;
+            return v;
+        }
+
+        private static Quaternion QuatSpan(byte[] b, int end, ref int p)
+        {
+            if (p + 4 > end) throw new EndOfStreamException();
+            float x = unchecked((sbyte)b[p]) / 127f;
+            float y = unchecked((sbyte)b[p + 1]) / 127f;
+            float z = unchecked((sbyte)b[p + 2]) / 127f;
+            float w = unchecked((sbyte)b[p + 3]) / 127f;
+            p += 4;
+            Quaternion q = new Quaternion(x, y, z, w);
+            float m = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            return m < 0.0001f ? Quaternion.identity : Quaternion.Normalize(q);
+        }
+
+        // 零分配按偏移解析: 不再为每条记录 new MemoryStream / BinaryReader / bool[] / 字符串临时字节数组
         private static void ParsePayload(RemoteItem item, byte[] data, int offset, int length)
         {
-            using (MemoryStream ms = new MemoryStream(data, offset, length, false))
-            using (BinaryReader r = new BinaryReader(ms))
+            int p = offset, end = offset + length;
+            if (p >= end) return;
+            switch (item.Kind)
             {
-                // data 去掉了 3 字节键头, 直接从原第 4 字节开始解析
-                switch (item.Kind)
+                case SpectatorWorldProtocol.KindItem:
                 {
-                    case SpectatorWorldProtocol.KindItem:
+                    if (p + 2 > end) break;
+                    ushort prefabItemId = U16(data, p); p += 2;
+                    Vector3 pos = Vec3Span(data, end, ref p);
+                    Quaternion rot = QuatSpan(data, end, ref p);
+                    if (p + 3 > end) break;
+                    byte cook = data[p++];
+                    byte flags = data[p++];
+                    float scalePct = data[p++];
+                    string prefabName = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                    SetTarget(item, pos, rot);
+                    item.PrefabId = prefabItemId;
+                    item.PrefabName = prefabName;
+                    item.TrailOn = (flags & 1) != 0;
+                    float sc = Mathf.Clamp(scalePct / 100f, 0.1f, 3f);
+                    item.Scale = new Vector3(sc, sc, sc);
+                    item.LastDataHash = (int)prefabItemId | (cook << 16);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindRope:
+                {
+                    string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                    if (p + 1 + 12 + 4 + 4 + 1 > end) break;
+                    byte state = data[p++];
+                    Vector3 startPt = Vec3Span(data, end, ref p);
+                    Quaternion startRot = QuatSpan(data, end, ref p);
+                    float cutoff = F32(data, p); p += 4;
+                    int boneCount = data[p++];
+                    item.PrefabName = prefab;
+                    item.PrefabId = state;
+                    item.PointA = startPt;
+                    item.Scale = new Vector3(cutoff, 0f, 0f);
+                    Vector3[] targets = item.TargetBones != null && item.TargetBones.Length == boneCount
+                        ? item.TargetBones : new Vector3[boneCount];
+                    Quaternion[] rots = item.TargetBoneRots != null && item.TargetBoneRots.Length == boneCount
+                        ? item.TargetBoneRots : new Quaternion[boneCount];
+                    bool[] scales = item.TargetBoneScaleOn != null && item.TargetBoneScaleOn.Length == boneCount
+                        ? item.TargetBoneScaleOn : new bool[boneCount];
+                    for (int i = 0; i < boneCount; i++)
                     {
-                        ushort prefabItemId = r.ReadUInt16();
-                        Vector3 pos = SpectatorWorldProtocol.ReadVec3(r);
-                        Quaternion rot = SpectatorWorldProtocol.ReadQuatCompact(r);
-                        byte cook = r.ReadByte();
-                        byte flags = r.ReadByte();
-                        float scalePct = r.ReadByte();
-                        string prefabName = SpectatorWorldProtocol.ReadString(r);
-                        SetTarget(item, pos, rot);
-                        item.PrefabId = prefabItemId;
-                        item.PrefabName = prefabName;
-                        item.TrailOn = (flags & 1) != 0;
-                        float sc = Mathf.Clamp(scalePct / 100f, 0.1f, 3f);
-                        item.Scale = new Vector3(sc, sc, sc);
-                        item.LastDataHash = (int)prefabItemId | (cook << 16);
-                        break;
+                        targets[i] = Vec3Span(data, end, ref p);
+                        rots[i] = QuatSpan(data, end, ref p);
+                        scales[i] = p < end ? data[p++] != 0 : true;
                     }
-                    case SpectatorWorldProtocol.KindRope:
+                    item.TargetBones = targets;
+                    item.TargetBoneRots = rots;
+                    item.TargetBoneScaleOn = scales;
+                    SetTarget(item, targets.Length > 0 ? targets[0] : startPt, startRot);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindVine:
+                {
+                    string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                    Vector3 from = Vec3Span(data, end, ref p);
+                    Vector3 to = Vec3Span(data, end, ref p);
+                    Vector3 mid = Vec3Span(data, end, ref p);
+                    float meshLen = p + 4 <= end ? F32(data, p) : 40f;
+                    item.PrefabName = prefab;
+                    item.PointA = from;
+                    item.PointB = to;
+                    item.PointMid = mid;
+                    item.MeshLength = Mathf.Clamp(meshLen, 1f, 500f);
+                    item.LastDataHash = from.GetHashCode() ^ to.GetHashCode() ^ (int)Mathf.Round(mid.y * 100f);
+                    SetTarget(item, from, Quaternion.identity);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindBeanVine:
+                {
+                    string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                    Vector3 pos = Vec3Span(data, end, ref p);
+                    Quaternion rot = QuatSpan(data, end, ref p);
+                    Vector3 scale = Vec3Span(data, end, ref p);
+                    Quaternion vRot = p + 4 <= end ? QuatSpan(data, end, ref p) : Quaternion.identity;
+                    string originPath = p + 1 <= end ? SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p) : "";
+                    item.PrefabName = prefab;
+                    item.Scale = scale;
+                    item.OriginRot = vRot;
+                    item.PrefabOriginPath = originPath;
+                    SetTarget(item, pos, rot);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindCannon:
+                {
+                    Vector3 pos = Vec3Span(data, end, ref p);
+                    Quaternion rot = QuatSpan(data, end, ref p);
+                    if (p + 6 > end) break;
+                    float angleOff = F32(data, p); p += 4;
+                    bool lit = data[p++] != 0;
+                    float fireTime = F32(data, p); p += 4;
+                    item.FireTime = Mathf.Clamp(fireTime, 0.5f, 15f);
+                    item.LastDataHash = Mathf.RoundToInt(angleOff * 10f);
+                    item.Scale = new Vector3(angleOff, 0f, 0f);
+                    bool justLit = lit && !item.Lit;
+                    item.Lit = lit;
+                    SetTarget(item, pos, rot);
+                    if (justLit) StartCannonFuse(item);
+                    if (!lit && item.FuseStarted)
                     {
-                        string prefab = SpectatorWorldProtocol.ReadString(r);
-                        byte state = r.ReadByte();
-                        Vector3 startPt = SpectatorWorldProtocol.ReadVec3(r);
-                        Quaternion startRot = SpectatorWorldProtocol.ReadQuatCompact(r);
-                        float cutoff = r.ReadSingle();
-                        int boneCount = r.ReadByte();
-                        item.PrefabName = prefab;
-                        item.PrefabId = state;
-                        item.PointA = startPt;
-                        item.Scale = new Vector3(cutoff, 0f, 0f);
-                        Vector3[] targets = item.TargetBones != null && item.TargetBones.Length == boneCount
-                            ? item.TargetBones : new Vector3[boneCount];
-                        Quaternion[] rots = item.TargetBoneRots != null && item.TargetBoneRots.Length == boneCount
-                            ? item.TargetBoneRots : new Quaternion[boneCount];
-                        bool[] scales = new bool[boneCount];
-                        for (int i = 0; i < boneCount; i++)
-                        {
-                            targets[i] = SpectatorWorldProtocol.ReadVec3(r);
-                            rots[i] = SpectatorWorldProtocol.ReadQuatCompact(r);
-                            scales[i] = ms.Position < ms.Length ? r.ReadByte() != 0 : true;
-                        }
-                        item.TargetBones = targets;
-                        item.TargetBoneRots = rots;
-                        item.TargetBoneScaleOn = scales;
-                        SetTarget(item, targets.Length > 0 ? targets[0] : startPt, startRot);
-                        break;
+                        item.FuseStarted = false;
+                        item.FirePlayed = false;
+                        item.LitStartAt = 0f;
                     }
-                    case SpectatorWorldProtocol.KindVine:
-                    {
-                        string prefab = SpectatorWorldProtocol.ReadString(r);
-                        Vector3 from = SpectatorWorldProtocol.ReadVec3(r);
-                        Vector3 to = SpectatorWorldProtocol.ReadVec3(r);
-                        Vector3 mid = SpectatorWorldProtocol.ReadVec3(r);
-                        float meshLen = ms.Position + 4 <= ms.Length ? r.ReadSingle() : 40f;
-                        item.PrefabName = prefab;
-                        item.PointA = from;
-                        item.PointB = to;
-                        item.PointMid = mid;
-                        item.MeshLength = Mathf.Clamp(meshLen, 1f, 500f);
-                        item.LastDataHash = from.GetHashCode() ^ to.GetHashCode() ^ (int)Mathf.Round(mid.y * 100f);
-                        SetTarget(item, from, Quaternion.identity);
-                        break;
-                    }
-                    case SpectatorWorldProtocol.KindBeanVine:
-                    {
-                        string prefab = SpectatorWorldProtocol.ReadString(r);
-                        Vector3 pos = SpectatorWorldProtocol.ReadVec3(r);
-                        Quaternion rot = SpectatorWorldProtocol.ReadQuatCompact(r);
-                        Vector3 scale = SpectatorWorldProtocol.ReadVec3(r);
-                        Quaternion vRot = ms.Position + 4 <= ms.Length ? SpectatorWorldProtocol.ReadQuatCompact(r) : Quaternion.identity;
-                        string originPath = ms.Position + 1 <= ms.Length ? SpectatorWorldProtocol.ReadString(r) : "";
-                        item.PrefabName = prefab;
-                        item.Scale = scale;
-                        item.OriginRot = vRot;
-                        item.PrefabOriginPath = originPath;
-                        SetTarget(item, pos, rot);
-                        break;
-                    }
-                    case SpectatorWorldProtocol.KindCannon:
-                    {
-                        Vector3 pos = SpectatorWorldProtocol.ReadVec3(r);
-                        Quaternion rot = SpectatorWorldProtocol.ReadQuatCompact(r);
-                        float angleOff = r.ReadSingle();
-                        bool lit = r.ReadByte() != 0;
-                        float fireTime = r.ReadSingle();
-                        item.FireTime = Mathf.Clamp(fireTime, 0.5f, 15f);
-                        item.LastDataHash = Mathf.RoundToInt(angleOff * 10f);
-                        item.Scale = new Vector3(angleOff, 0f, 0f);
-                        bool justLit = lit && !item.Lit;
-                        item.Lit = lit;
-                        SetTarget(item, pos, rot);
-                        if (justLit) StartCannonFuse(item);
-                        if (!lit && item.FuseStarted)
-                        {
-                            // 对端引信结束 (被打断或重新处于未点燃态)
-                            item.FuseStarted = false;
-                            item.FirePlayed = false;
-                            item.LitStartAt = 0f;
-                        }
-                        break;
-                    }
-                    case SpectatorWorldProtocol.KindAntiSphere:
-                    {
-                        Vector3 pos = SpectatorWorldProtocol.ReadVec3(r);
-                        Quaternion rot = SpectatorWorldProtocol.ReadQuatCompact(r);
-                        float radius = r.ReadSingle();
-                        float life = r.ReadSingle();
-                        item.Radius = Mathf.Clamp(radius, 0.5f, 200f);
-                        item.Lifetime = Mathf.Clamp(life, 0.5f, 120f);
-                        SetTarget(item, pos, rot);
-                        break;
-                    }
+                    break;
+                }
+                case SpectatorWorldProtocol.KindAntiSphere:
+                {
+                    Vector3 pos = Vec3Span(data, end, ref p);
+                    Quaternion rot = QuatSpan(data, end, ref p);
+                    if (p + 8 > end) break;
+                    float radius = F32(data, p); p += 4;
+                    float life = F32(data, p); p += 4;
+                    item.Radius = Mathf.Clamp(radius, 0.5f, 200f);
+                    item.Lifetime = Mathf.Clamp(life, 0.5f, 120f);
+                    SetTarget(item, pos, rot);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindProp:
+                {
+                    if (p + 1 > end) break;
+                    byte propKind = data[p++];
+                    string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                    Vector3 pos = Vec3Span(data, end, ref p);
+                    Quaternion rot = QuatSpan(data, end, ref p);
+                    item.PrefabId = propKind;
+                    item.PrefabName = prefab;
+                    SetTarget(item, pos, rot);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindHook:
+                {
+                    Vector3 from = Vec3Span(data, end, ref p);
+                    Vector3 to = Vec3Span(data, end, ref p);
+                    item.PointA = from;
+                    item.PointB = to;
+                    item.PointMid = (from + to) * 0.5f;
+                    SetTarget(item, (from + to) * 0.5f, Quaternion.identity);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindBalloon:
+                {
+                    Vector3 pos = Vec3Span(data, end, ref p);
+                    Quaternion rot = QuatSpan(data, end, ref p);
+                    int colorIdx = p < end ? data[p] : 0;
+                    item.PrefabId = colorIdx;
+                    SetTarget(item, pos, rot);
+                    break;
                 }
             }
         }
@@ -560,6 +757,7 @@ namespace PeakCSR
                 {
                     RemoteItem item = entry.Value;
                     if (item.Kind == SpectatorWorldProtocol.KindLuggage) continue;
+                    if (item.Kind == SpectatorWorldProtocol.KindCampfire) continue;
                     if (item.Root == null)
                     {
                         if (!visibleSlot || maxBuilds <= 0) continue;
@@ -587,6 +785,7 @@ namespace PeakCSR
             {
                 _nextLuggageApply = now + 0.4f;
                 ApplyNativeLuggage(focusSlot);
+                ApplyNativeCampfires(focusSlot);
             }
 
             // 本地残局隐藏 (跑完转观战者自己世界遗留的道具/箱子); 回放离线地图不做残局清扫防止误删回放重建物
@@ -596,7 +795,6 @@ namespace PeakCSR
                 HideOwnResidualItems();
             }
 
-            // 临时特效清理 (仅销毁 PCSR 自己创建的根, 材质同步释放)
             for (int i = TempEffects.Count - 1; i >= 0; i--)
             {
                 if (now >= TempEffects[i].ExpireAt)
@@ -604,20 +802,19 @@ namespace PeakCSR
                     GameObject fxRoot = TempEffects[i].Root;
                     if (fxRoot != null)
                     {
-                        Renderer[] rs = fxRoot.GetComponentsInChildren<Renderer>(true);
-                        for (int r = 0; r < rs.Length; r++)
+                        if (TempEffects[i].OwnsMaterials && fxRoot.name == "PCSR_CloneBeam")
                         {
-                            if (rs[r] != null && rs[r].sharedMaterial != null && fxRoot.name == "PCSR_CloneBeam")
-                            {
-                                Material owned = rs[r].sharedMaterial;
-                                DestroyGo(fxRoot);
+                            Renderer r = fxRoot.GetComponent<Renderer>();
+                            Material owned = r != null ? r.sharedMaterial : null;
+                            DestroyGo(fxRoot);
+                            if (owned != null && owned != _beamMatOk && owned != _beamMatFail)
                                 UnityEngine.Object.Destroy(owned);
-                                fxRoot = null;
-                                break;
-                            }
+                        }
+                        else
+                        {
+                            DestroyGo(fxRoot);
                         }
                     }
-                    if (fxRoot != null) DestroyGo(fxRoot);
                     TempEffects.RemoveAt(i);
                 }
             }
@@ -659,14 +856,29 @@ namespace PeakCSR
             return 255;
         }
 
+        private static Camera _frameCamera;
+        private static int _frameCameraTick = -1;
+        private static Vector3 _frameCameraPos;
+
+        private static Camera FrameCamera()
+        {
+            int f = Time.frameCount;
+            if (_frameCameraTick != f)
+            {
+                _frameCameraTick = f;
+                _frameCamera = Camera.main;
+                if (_frameCamera != null) _frameCameraPos = _frameCamera.transform.position;
+            }
+            return _frameCamera;
+        }
+
         private static bool ShouldRenderItem(RemoteItem item)
         {
-            // 曲迁菇等飞行道具在距离过远 (>250m) 时不建不画, 节约 GPU
-            Camera cam = Camera.main;
+            Camera cam = FrameCamera();
             if (cam != null && item.Kind == SpectatorWorldProtocol.KindItem)
             {
                 Vector3 p = item.Root != null ? item.Root.transform.position : item.SmoothPos;
-                if ((p - cam.transform.position).sqrMagnitude > 300f * 300f) return false;
+                if ((p - _frameCameraPos).sqrMagnitude > 300f * 300f) return false;
             }
             return true;
         }
@@ -701,19 +913,20 @@ namespace PeakCSR
                     if (srcPrefab == null && !string.IsNullOrEmpty(item.PrefabName)) srcPrefab = LoadPlacedPrefab(item.PrefabName);
                     GameObject go = srcPrefab != null ? BuildCleanVisual(srcPrefab, "PCSR_World_Item_" + item.PrefabId, true, false) : null;
                     if (go == null) return;
+                    HideReferenceGripHands(go);
                     item.BuiltDataHash = item.LastDataHash;
-                    if (item.LastDataHash > 0) ApplyCookColor(go, (item.LastDataHash >> 16) & 0xFF);
-                    if (item.TrailOn) ApplyTrailParticles(go, true);
                     item.Root = go;
-                    item.Root.transform.SetPositionAndRotation(item.SmoothPos, item.SmoothRot);
-                    item.Root.transform.localScale = item.Scale;
-                    ApplyPlacementColorIfShowAll(go, slot);
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.Scale, true);
+                    ApplyOwnedTint(go, item.LastDataHash > 0 ? (item.LastDataHash >> 16) & 0xFF : 0, slot, item);
+                    ApplyTrailParticles(go, item.TrailOn);
+                    item.AppliedTrailOn = item.TrailOn;
                     break;
                 }
                 case SpectatorWorldProtocol.KindRope:
                 {
-                    GameObject prefab = LoadPlacedPrefab(item.PrefabName);
-                    if (prefab == null) prefab = LoadFirstRopePrefab();
+                    GameObject prefab = GetSpoolRopePrefab(item.PrefabName);
+                    if (prefab == null || prefab.GetComponentInChildren<RopeBoneVisualizer>(true) == null) prefab = LoadPlacedPrefab(item.PrefabName);
+                    if (prefab == null || prefab.GetComponentInChildren<RopeBoneVisualizer>(true) == null) prefab = LoadFirstRopePrefab();
                     if (prefab == null) return;
 
                     // 剥离脚本前缓存 prefab 的 RopeBoneVisualizer 材质与骨骼根路径
@@ -725,9 +938,10 @@ namespace PeakCSR
                     if (smr == null) { DestroyGo(go); return; }
                     Transform boneRoot = !string.IsNullOrEmpty(boneRootRelPath) ? go.transform.Find(boneRootRelPath) : null;
                     if (boneRoot == null) boneRoot = FindBestBoneRoot(go.transform, item.TargetBones != null ? item.TargetBones.Length : 0);
-                    Transform[] allT = boneRoot.GetComponentsInChildren<Transform>(true);
-                    item.Bones = new Transform[Mathf.Max(0, allT.Length - 1)];
-                    for (int i = 0; i < item.Bones.Length; i++) item.Bones[i] = allT[i + 1];
+                    List<Transform> sortedBones = new List<Transform>(boneRoot.GetComponentsInChildren<Transform>(true));
+                    sortedBones.Remove(boneRoot);
+                    sortedBones.Sort(CompareBoneNames);
+                    item.Bones = sortedBones.ToArray();
                     smr.updateWhenOffscreen = true;
                     // 只启用主绳索 SkinnedMeshRenderer, 隐藏附带预览网格 (与 RANKED 原生 BuildRope 一致)
                     foreach (Renderer r in go.GetComponentsInChildren<Renderer>(true))
@@ -750,8 +964,7 @@ namespace PeakCSR
                     Material initialMat = item.PrefabId == 1 ? item.SpoolMat : item.RopeMat;
                     if (initialMat != null) smr.sharedMaterial = initialMat;
                     item.Root = go;
-                    item.Root.transform.position = Vector3.zero;
-                    item.Root.transform.rotation = Quaternion.identity;
+                    SetTransformIfChanged(item, Vector3.zero, Quaternion.identity, Vector3.one, true);
                     if (item.TargetBones != null)
                     {
                         item.CurrentBones = new Vector3[item.TargetBones.Length];
@@ -770,19 +983,19 @@ namespace PeakCSR
                             }
                         }
                     }
-                    ApplyPlacementColorIfShowAll(go, slot);
+                    ApplyOwnedTint(go, 0, slot, item);
                     break;
                 }
                 case SpectatorWorldProtocol.KindVine:
                 {
                     GameObject prefab = LoadPlacedPrefab(item.PrefabName);
                     if (prefab == null) return;
-                    GameObject go = BuildCleanVisual(prefab, "PCSR_World_Vine_" + item.Id, false, false, true);
+                    GameObject go = BuildCleanVisual(prefab, "PCSR_World_Vine_" + item.Id, false, false, false);
                     if (go == null) return;
                     item.OwnedMat = ConfigureVineVisual(go, item.PointA, item.PointB, item.PointMid, item.MeshLength);
                     item.Root = go;
-                    item.Root.transform.SetPositionAndRotation(item.PointA, Quaternion.identity);
-                    ApplyPlacementColorIfShowAll(go, slot);
+                    SetTransformIfChanged(item, item.PointA, Quaternion.identity, Vector3.one, true);
+                    ApplyOwnedTint(go, 0, slot, item);
                     break;
                 }
                 case SpectatorWorldProtocol.KindBeanVine:
@@ -792,7 +1005,8 @@ namespace PeakCSR
                     GameObject go = BuildCleanVisual(prefab, "PCSR_World_BeanVine_" + item.Id, false, false, true);
                     if (go == null) return;
                     item.Root = go;
-                    item.Root.transform.SetPositionAndRotation(item.SmoothPos, item.SmoothRot);
+                    item.RootScale = go.transform.localScale.sqrMagnitude > 0.000001f ? go.transform.localScale : Vector3.one;
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale, true);
                     Transform origin = null;
                     if (!string.IsNullOrEmpty(item.PrefabOriginPath))
                         origin = go.transform.Find(item.PrefabOriginPath);
@@ -803,33 +1017,116 @@ namespace PeakCSR
                         item.ScaleTarget.localScale = item.Scale;
                         item.ScaleTarget.localRotation = item.OriginRot;
                     }
-                    ApplyPlacementColorIfShowAll(go, slot);
+                    ApplyOwnedTint(go, 0, slot, item);
                     break;
                 }
                 case SpectatorWorldProtocol.KindCannon:
                 {
                     GameObject template = FindCannonTemplateCached();
-                    GameObject go = template != null ? BuildCleanVisual(template, "PCSR_World_Cannon_" + item.Id, false, true) : null;
+                    GameObject go = template != null ? BuildCleanVisual(template, "PCSR_World_Cannon_" + item.Id, false, true, true) : null;
                     if (go == null) return;
                     item.Root = go;
-                    item.Root.transform.SetPositionAndRotation(item.SmoothPos, item.SmoothRot);
-                    ApplyCannonAngle(item);
-                    ApplyPlacementColorIfShowAll(go, slot);
+                    item.RootScale = template.transform.localScale.sqrMagnitude > 0.000001f ? template.transform.localScale : Vector3.one;
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale, true);
+                    ApplyCannonAngle(item, true);
+                    ApplyOwnedTint(go, 0, slot, item);
                     if (item.Lit) StartCannonFuse(item);
                     break;
                 }
                 case SpectatorWorldProtocol.KindAntiSphere:
                 {
-                    // 克隆地图里现有 AntiSphere 外观? 若无现成场景模板则构建半透明蓝白球体+光环粒子
                     GameObject go = BuildAntiSphereVisual(item.Radius);
                     if (go == null) return;
                     item.Root = go;
-                    item.Root.transform.SetPositionAndRotation(item.SmoothPos, item.SmoothRot);
-                    item.Root.transform.localScale = Vector3.one * (item.Radius * 2f);
-                    ApplyPlacementColorIfShowAll(go, slot);
+                    item.RootScale = Vector3.one;
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one * AntiSphereScale(item.Radius), true);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindProp:
+                {
+                    GameObject prefab = LoadPlacedPrefab(item.PrefabName);
+                    if (prefab == null) return;
+                    GameObject go = BuildCleanVisual(prefab, "PCSR_World_Prop_" + item.Id, false, false, false);
+                    if (go == null) return;
+                    Transform ghostPart = FindDeepChild(go.transform, "ghostPart");
+                    if (ghostPart != null) ghostPart.gameObject.SetActive(false);
+                    Transform previewPart = FindDeepChild(go.transform, "Preview");
+                    if (previewPart != null) previewPart.gameObject.SetActive(false);
+                    HideReferenceGripHands(go);
+                    item.Root = go;
+                    Vector3 sc = prefab.transform.localScale.sqrMagnitude > 0.000001f ? prefab.transform.localScale : Vector3.one;
+                    item.RootScale = sc;
+                    SetTransformIfChanged(item, item.TargetPos, item.TargetRot, sc, true);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindHook:
+                {
+                    GameObject go = BuildHookChainVisual(item.PointA, item.PointB);
+                    if (go == null) return;
+                    item.Root = go;
+                    SetTransformIfChanged(item, Vector3.zero, Quaternion.identity, Vector3.one, true);
+                    break;
+                }
+                case SpectatorWorldProtocol.KindBalloon:
+                {
+                    GameObject go = BuildBalloonVisual(item.PrefabId);
+                    if (go == null) return;
+                    item.Root = go;
+                    item.RootScale = Vector3.one;
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one, true);
                     break;
                 }
             }
+        }
+
+        // 屏蔽道具 prefab 内 Hand_R / Hand_L 下的参考手模 (原版 HandVisual.Awake 负责隐藏, 模板非激活克隆不会跑 Awake)
+        private static void HideReferenceGripHands(GameObject go)
+        {
+            if (go == null) return;
+            string[] gripNames = { "Hand_R", "Hand_L" };
+            for (int g = 0; g < gripNames.Length; g++)
+            {
+                Transform[] all = go.GetComponentsInChildren<Transform>(true);
+                for (int i = 0; i < all.Length; i++)
+                {
+                    Transform t = all[i];
+                    if (t == null || t.name != gripNames[g]) continue;
+                    for (int c = 0; c < t.childCount; c++)
+                    {
+                        Transform ch = t.GetChild(c);
+                        if (ch != null) ch.gameObject.SetActive(false);
+                    }
+                }
+            }
+        }
+
+        private static int CompareBoneNames(Transform a, Transform b)
+        {
+            if (ReferenceEquals(a, b)) return 0;
+            if (a == null) return 1;
+            if (b == null) return -1;
+            string na = a.name, nb = b.name;
+            int ia = 0, ib = 0;
+            while (ia < na.Length && ib < nb.Length)
+            {
+                char ca = na[ia], cb = nb[ib];
+                if (char.IsDigit(ca) && char.IsDigit(cb))
+                {
+                    int sa = ia, sb = ib;
+                    while (ia < na.Length && char.IsDigit(na[ia])) ia++;
+                    while (ib < nb.Length && char.IsDigit(nb[ib])) ib++;
+                    long va = long.Parse(na.Substring(sa, ia - sa));
+                    long vb = long.Parse(nb.Substring(sb, ib - sb));
+                    if (va != vb) return va < vb ? -1 : 1;
+                    if ((ia - sa) != (ib - sb)) return (ia - sa).CompareTo(ib - sb);
+                }
+                else
+                {
+                    if (ca != cb) return ca.CompareTo(cb);
+                    ia++; ib++;
+                }
+            }
+            return (na.Length - ia).CompareTo(nb.Length - ib);
         }
 
         private static GameObject _cannonTemplateCache;
@@ -840,19 +1137,23 @@ namespace PeakCSR
             if (_cannonTemplateCache != null) return _cannonTemplateCache;
             float now = NowSeconds;
             if (now < _nextCannonTemplateSearchAt) return null;
-            _nextCannonTemplateSearchAt = now + 2f;
+            _nextCannonTemplateSearchAt = now + 3f;
             try
             {
+                foreach (string path in new[] { "ScoutCannon_Placed", "scoutcannon_placed", "ScoutCannon", "0_Items/ScoutCannon" })
+                {
+                    GameObject res = Resources.Load<GameObject>(path);
+                    if (res != null && res.GetComponentInChildren<Transform>(true) != null
+                        && res.GetComponentInChildren<Transform>(true).Find("Cannon") != null)
+                    {
+                        _cannonTemplateCache = res; return _cannonTemplateCache;
+                    }
+                }
                 ScoutCannon[] all = UnityEngine.Object.FindObjectsByType<ScoutCannon>(FindObjectsSortMode.None);
                 if (all != null && all.Length > 0)
                 {
                     _cannonTemplateCache = all[0].gameObject;
                     return _cannonTemplateCache;
-                }
-                foreach (string path in new[] { "ScoutCannon", "0_Items/ScoutCannon", "Prefabs/ScoutCannon" })
-                {
-                    GameObject res = Resources.Load<GameObject>(path);
-                    if (res != null) { _cannonTemplateCache = res; break; }
                 }
             }
             catch { }
@@ -875,30 +1176,191 @@ namespace PeakCSR
             return res;
         }
 
+        private static GameObject _antiSphereTemplateCache;
+        private static float _nextAntiSphereTemplateAt;
+
+        // 优先用原版反重力场 prefab 网格与 ShaderGraph 特效材质, 保持外观一致; 找不到再退回半透明球
         private static GameObject BuildAntiSphereVisual(float radius)
         {
             try
             {
-                GameObject go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-                go.name = "PCSR_AntiSphereVisual";
-                UnityEngine.Object.DestroyImmediate(go.GetComponent<Collider>());
-                Renderer r = go.GetComponent<Renderer>();
-                Shader sh = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard") ?? Shader.Find("Sprites/Default");
+                GameObject prefab = _antiSphereTemplateCache;
+                if (prefab == null && Time.unscaledTime >= _nextAntiSphereTemplateAt)
+                {
+                    _nextAntiSphereTemplateAt = Time.unscaledTime + 3f;
+                    foreach (string path in new[] { "AntiSphere", "AntiSphere_Projectile", "antisphere", "antisphere_projectile", "0_Items/AntiSphere" })
+                    {
+                        GameObject cand = Resources.Load<GameObject>(path);
+                        if (cand != null && cand.GetComponentInChildren<Renderer>(true) != null) { prefab = cand; break; }
+                    }
+                    if (prefab == null)
+                    {
+                        // 从反重力炮道具字段里拿 prefab 兜底 (力场 prefab 常作为字段挂在 Action/Item 上而不在 Resources 根目录)
+                        var items = Item.ALL_ITEMS;
+                        if (items != null)
+                        {
+                            for (int i = 0; i < items.Count; i++)
+                            {
+                                Item it = items[i];
+                                if (it == null || it.name.IndexOf("AntiZooka", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                foreach (FieldInfo fi in it.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                                {
+                                    if (fi.FieldType != typeof(GameObject)) continue;
+                                    string fn = fi.Name.ToLowerInvariant();
+                                    if (!fn.Contains("sphere") && !fn.Contains("grav") && !fn.Contains("proj") && !fn.Contains("spawn") && !fn.Contains("prefab")) continue;
+                                    GameObject cand = fi.GetValue(it) as GameObject;
+                                    if (cand != null && cand.GetComponentInChildren<Renderer>(true) != null) { prefab = cand; break; }
+                                }
+                                if (prefab != null) break;
+                            }
+                        }
+                    }
+                    if (prefab == null)
+                    {
+                        Type antiT = typeof(Character).Assembly.GetType("Peak.AntiSphere");
+                        if (antiT != null)
+                        {
+                            UnityEngine.Object[] found = UnityEngine.Object.FindObjectsByType(antiT, FindObjectsSortMode.None);
+                            for (int i = 0; i < found.Length; i++)
+                            {
+                                MonoBehaviour mb = found[i] as MonoBehaviour;
+                                if (mb != null && mb.GetComponentInChildren<Renderer>(true) != null) { prefab = mb.gameObject; break; }
+                            }
+                        }
+                    }
+                    if (prefab != null) _antiSphereTemplateCache = prefab;
+                }
+                if (prefab != null && prefab.GetComponentInChildren<Renderer>(true) != null)
+                {
+                    EnsureAntiSphereMeshSpan(prefab);
+                    GameObject go = BuildCleanVisual(prefab, "PCSR_AntiSphereVisual", true, false, true);
+                    if (go != null)
+                    {
+                        foreach (Renderer rend in go.GetComponentsInChildren<Renderer>(true))
+                        {
+                            if (rend != null && !(rend is ParticleSystemRenderer)) { rend.enabled = true; rend.shadowCastingMode = ShadowCastingMode.Off; }
+                        }
+                        foreach (ParticleSystem ps in go.GetComponentsInChildren<ParticleSystem>(true))
+                            if (ps != null) ps.Play(true);
+                        return go;
+                    }
+                }
+                GameObject fallback = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                fallback.name = "PCSR_AntiSphereVisual";
+                UnityEngine.Object.DestroyImmediate(fallback.GetComponent<Collider>());
+                Renderer r = fallback.GetComponent<Renderer>();
+                Shader sh = Shader.Find("Sprites/Default") ?? Shader.Find("Universal Render Pipeline/Unlit");
                 if (sh != null)
                 {
                     Material m = new Material(sh);
-                    Color c = new Color(0.55f, 0.88f, 1f, 0.2f);
+                    Color c = new Color(0.55f, 0.88f, 1f, 0.18f);
                     if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", c);
                     m.color = c;
-                    if (m.HasProperty("_Surface")) { m.SetFloat("_Surface", 1f); m.SetFloat("_Blend", 0f); }
-                    m.SetOverrideTag("RenderType", "Transparent");
-                    m.SetInt("_SrcBlend", 5); m.SetInt("_DstBlend", 10); m.SetInt("_ZWrite", 0);
-                    m.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
-                    m.renderQueue = 3000;
                     r.sharedMaterial = m;
                 }
                 r.shadowCastingMode = ShadowCastingMode.Off;
                 r.receiveShadows = false;
+                return fallback;
+            }
+            catch { return null; }
+        }
+
+        private static GameObject BuildHookChainVisual(Vector3 from, Vector3 to)
+        {
+            GameObject go = new GameObject("PCSR_HookChain");
+            if (_holderRoot != null) go.transform.SetParent(_holderRoot, true);
+            LineRenderer lr = go.AddComponent<LineRenderer>();
+            lr.useWorldSpace = true;
+            lr.positionCount = 8;
+            lr.startWidth = 0.09f;
+            lr.endWidth = 0.09f;
+            Material mat = GetHookChainMaterial();
+            if (mat != null) lr.sharedMaterial = mat;
+            UpdateHookLinePositions(lr, from, to);
+            return go;
+        }
+
+        private static Material _hookChainMat;
+
+        private static Material GetHookChainMaterial()
+        {
+            if (_hookChainMat != null) return _hookChainMat;
+            Shader sh = Shader.Find("Sprites/Default") ?? Shader.Find("Universal Render Pipeline/Unlit");
+            if (sh == null) return null;
+            _hookChainMat = new Material(sh) { color = new Color(0.85f, 0.88f, 0.92f, 1f) };
+            return _hookChainMat;
+        }
+
+        private static void UpdateHookLinePositions(LineRenderer lr, Vector3 from, Vector3 to)
+        {
+            if (lr == null) return;
+            Vector3 dir = (to - from);
+            float dist = dir.magnitude;
+            Vector3 side = dist > 0.01f ? Vector3.Cross(dir.normalized, Vector3.up) : Vector3.right;
+            if (side.sqrMagnitude < 0.001f) side = Vector3.right;
+            side.Normalize();
+            int n = lr.positionCount;
+            for (int i = 0; i < n; i++)
+            {
+                float t = i / (float)(n - 1);
+                float sag = Mathf.Sin(t * Mathf.PI) * Mathf.Clamp(dist * 0.06f, 0.05f, 0.8f);
+                Vector3 p = Vector3.Lerp(from, to, t) + Vector3.down * sag + side * (Mathf.Sin(t * 20f) * 0.02f);
+                lr.SetPosition(i, p);
+            }
+        }
+
+        private static GameObject _balloonPrefabCache;
+        private static Material[] _balloonMatsCache;
+        private static float _nextBalloonPrefabAt;
+
+        private static GameObject BuildBalloonVisual(int colorIdx)
+        {
+            try
+            {
+                if (_balloonPrefabCache == null && Time.unscaledTime >= _nextBalloonPrefabAt)
+                {
+                    _nextBalloonPrefabAt = Time.unscaledTime + 5f;
+                    GameObject cand = Resources.Load<GameObject>("TiedBalloon");
+                    if (cand == null) cand = Resources.Load<GameObject>("tiedballoon");
+                    if (cand == null)
+                    {
+                        TiedBalloon tb = UnityEngine.Object.FindAnyObjectByType<TiedBalloon>();
+                        if (tb != null) cand = tb.gameObject;
+                    }
+                    if (cand != null) _balloonPrefabCache = cand;
+                }
+                if (_balloonMatsCache == null)
+                {
+                    Character local = Character.localCharacter;
+                    if (local != null && local.refs != null && local.refs.balloons != null)
+                        _balloonMatsCache = local.refs.balloons.balloonColors;
+                }
+                GameObject go;
+                if (_balloonPrefabCache != null)
+                {
+                    go = BuildCleanVisual(_balloonPrefabCache, "PCSR_World_Balloon", true, false, false);
+                    if (go != null)
+                    {
+                        Transform startT = FindDeepChild(go.transform, "start") ?? FindDeepChild(go.transform, "Anchor") ?? FindDeepChild(go.transform, "anchor");
+                        LineRenderer lr = go.GetComponentInChildren<LineRenderer>(true);
+                        if (lr != null) lr.enabled = true;
+                    }
+                }
+                else
+                {
+                    go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                    go.name = "PCSR_World_Balloon";
+                    UnityEngine.Object.DestroyImmediate(go.GetComponent<Collider>());
+                    go.transform.localScale = new Vector3(0.7f, 0.85f, 0.7f);
+                    if (_holderRoot != null) go.transform.SetParent(_holderRoot, true);
+                }
+                if (go != null && _balloonMatsCache != null && _balloonMatsCache.Length > 0)
+                {
+                    Material m = _balloonMatsCache[Mathf.Abs(colorIdx) % _balloonMatsCache.Length];
+                    if (m != null)
+                        foreach (Renderer r in go.GetComponentsInChildren<Renderer>(true))
+                            if (r is MeshRenderer) r.sharedMaterial = m;
+                }
                 return go;
             }
             catch { return null; }
@@ -928,7 +1390,10 @@ namespace PeakCSR
                     meshT.rotation = Quaternion.LookRotation(dir.normalized);
                 meshT.localScale = Vector3.one * num;
             }
-            Renderer mr = meshT != null ? meshT.GetComponent<Renderer>() : go.GetComponentInChildren<Renderer>(true);
+            Renderer mr = meshT != null ? meshT.GetComponent<Renderer>() : null;
+            if (mr == null || mr is ParticleSystemRenderer || mr is SkinnedMeshRenderer) mr = null;
+            // 网格可能在子物体 (如 ChainShootable 的 Mesh/Jungle_HangingVine)
+            if (mr == null || (mr is ParticleSystemRenderer)) mr = FindVineMeshRenderer(go, meshT);
             if (mr != null && mr.sharedMaterial != null)
             {
                 Material m = new Material(mr.sharedMaterial);
@@ -937,7 +1402,50 @@ namespace PeakCSR
                 mr.sharedMaterial = m;
                 owned = m;
             }
+            // 锁链 (ChainShootable) 有 start/end 锚夹子物体: 对齐 SpawnedVine.SpawnVine 的摆放逻辑
+            Transform anchorT = FindDeepChild(go.transform, "Chain Anchor");
+            Transform chomperT = FindDeepChild(go.transform, "Chomper");
+            Transform previewT = anchorT != null ? FindDirectChild(anchorT, "Preview") : null;
+            if (previewT != null) previewT.gameObject.SetActive(false);
+            if (anchorT != null)
+            {
+                anchorT.position = from;
+                Vector3 look = to - from; look.y = 0f;
+                if (look.sqrMagnitude > 0.01f) anchorT.rotation = Quaternion.LookRotation(look.normalized);
+            }
+            if (chomperT != null)
+            {
+                chomperT.position = to;
+                Vector3 dirEnd = to - from;
+                if (dirEnd.sqrMagnitude > 0.01f) chomperT.rotation = Quaternion.LookRotation(dirEnd.normalized);
+            }
             return owned;
+        }
+
+        private static Transform FindDirectChild(Transform parent, string name)
+        {
+            for (int i = 0; i < parent.childCount; i++)
+                if (parent.GetChild(i).name == name) return parent.GetChild(i);
+            return null;
+        }
+
+        private static Renderer FindVineMeshRenderer(GameObject root, Transform preferredMesh)
+        {
+            if (preferredMesh != null)
+            {
+                Renderer r0 = preferredMesh.GetComponentInChildren<MeshRenderer>(true);
+                if (r0 != null) return r0;
+                if (preferredMesh.childCount > 0) r0 = preferredMesh.GetComponentInChildren<Renderer>(true);
+                if (r0 != null && !(r0 is ParticleSystemRenderer) && !(r0 is SkinnedMeshRenderer)) return r0;
+            }
+            Renderer[] all = root.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < all.Length; i++)
+            {
+                if (all[i] is MeshRenderer && all[i].sharedMaterial != null && all[i].sharedMaterial.HasProperty("_Hang")) return all[i];
+            }
+            for (int i = 0; i < all.Length; i++)
+                if (all[i] is MeshRenderer) return all[i];
+            return null;
         }
 
         private static void ApplyCookColor(GameObject go, int cook)
@@ -1010,7 +1518,6 @@ namespace PeakCSR
 
         private static void DriveRemoteVisual(RemoteItem item, float dt, float now, byte slot)
         {
-            // 平滑插值到目标位置 (最大间隔超过 2s 视为传送直接跳变)
             float gap = now - item.LastUpdateAt;
             if (gap < 1.5f)
             {
@@ -1028,13 +1535,16 @@ namespace PeakCSR
             {
                 case SpectatorWorldProtocol.KindItem:
                 {
-                    item.Root.transform.SetPositionAndRotation(item.SmoothPos, item.SmoothRot);
-                    Vector3 targetS = item.Scale;
-                    item.Root.transform.localScale = Vector3.Lerp(item.Root.transform.localScale, targetS, 1f - Mathf.Exp(-dt * 10f));
+                    Vector3 nextScale = Vector3.Lerp(item.Root.transform.localScale, item.Scale, 1f - Mathf.Exp(-dt * 10f));
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, nextScale);
                     if (item.LastDataHash != item.BuiltDataHash)
                     {
                         item.BuiltDataHash = item.LastDataHash;
-                        ApplyCookColor(item.Root, (item.LastDataHash >> 16) & 0xFF);
+                        ApplyOwnedTint(item.Root, (item.LastDataHash >> 16) & 0xFF, slot, item);
+                    }
+                    if (item.AppliedTrailOn != item.TrailOn)
+                    {
+                        item.AppliedTrailOn = item.TrailOn;
                         ApplyTrailParticles(item.Root, item.TrailOn);
                     }
                     break;
@@ -1049,33 +1559,100 @@ namespace PeakCSR
                     if (item.ScaleTarget != null)
                     {
                         float k = 1f - Mathf.Exp(-dt * 8f);
-                        item.ScaleTarget.localScale = Vector3.Lerp(item.ScaleTarget.localScale, item.Scale, k);
-                        item.ScaleTarget.localRotation = Quaternion.Slerp(item.ScaleTarget.localRotation, item.OriginRot, k);
+                        Vector3 curS = item.ScaleTarget.localScale;
+                        Vector3 wantS = Vector3.Lerp(curS, item.Scale, k);
+                        if ((wantS - curS).sqrMagnitude > 0.0000001f)
+                            item.ScaleTarget.localScale = wantS;
+                        Quaternion curR = item.ScaleTarget.localRotation;
+                        Quaternion nextR = Quaternion.Slerp(curR, item.OriginRot, k);
+                        if (Quaternion.Angle(curR, nextR) > 0.01f)
+                            item.ScaleTarget.localRotation = nextR;
                     }
-                    item.Root.transform.SetPositionAndRotation(item.SmoothPos, item.SmoothRot);
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale);
                     break;
                 }
                 case SpectatorWorldProtocol.KindCannon:
                 {
-                    item.Root.transform.SetPositionAndRotation(item.SmoothPos, item.SmoothRot);
-                    ApplyCannonAngle(item);
-                    // 本地引信进度到期后自动播开炮动画与粒子 (和选手端 fireTime 对齐)
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale);
+                    if (!item.Lit) ApplyCannonAngle(item, false);
                     if (item.Lit && item.LitStartAt > 0f && now - item.LitStartAt >= item.FireTime && !item.FirePlayed)
                     {
                         item.FirePlayed = true;
                         PlayCannonFireVisual(item);
                     }
                     if (item.Lit && item.LitStartAt > 0f && now - item.LitStartAt >= item.FireTime + 2f)
+                    {
                         item.Lit = false;
+                        item.FuseStarted = false;
+                    }
                     break;
                 }
                 case SpectatorWorldProtocol.KindAntiSphere:
                 {
-                    item.Root.transform.SetPositionAndRotation(item.SmoothPos, item.SmoothRot);
-                    item.Root.transform.localScale = Vector3.one * (item.Radius * 2f);
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one * AntiSphereScale(item.Radius));
+                    break;
+                }
+                case SpectatorWorldProtocol.KindHook:
+                {
+                    if (item.Root != null)
+                    {
+                        LineRenderer lr = item.Root.GetComponent<LineRenderer>();
+                        UpdateHookLinePositions(lr, item.PointA, item.PointB);
+                    }
+                    break;
+                }
+                case SpectatorWorldProtocol.KindBalloon:
+                {
+                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one);
                     break;
                 }
             }
+        }
+
+        private static float _antiSphereMeshSpan = 1f;
+        private static bool _antiScaleProbed;
+
+        // 原版 prefab 碰撞半径 vs 网格世界直径校准: 使力场外径与同步碰撞半径一致
+        private static void EnsureAntiSphereMeshSpan(GameObject prefab)
+        {
+            if (_antiScaleProbed && _antiSphereTemplateCache == prefab) return;
+            _antiScaleProbed = true;
+            _antiSphereMeshSpan = 1f;
+            if (prefab == null) return;
+            // 力场 prefab 网格常在子物体上, 取包围盒世界尺寸与根物体 localScale 的商作为基准跨度
+            Vector3 rootScale = prefab.transform.localScale;
+            if (rootScale.x <= 0.0001f) rootScale = Vector3.one;
+            Renderer best = null;
+            foreach (Renderer r in prefab.GetComponentsInChildren<MeshRenderer>(true))
+            {
+                if (r == null) continue;
+                best = r;
+                break;
+            }
+            if (best != null)
+            {
+                // 纯数学估算网格跨度 (不实例化 prefab, 避免触发原版 Awake/物理副作用):
+                // 子网格 localBounds 乘以它相对根节点的累积 localScale 得到 prefab 空间尺寸
+                Vector3 accumulated = Vector3.one;
+                Transform cur = best.transform;
+                while (cur != null && cur != prefab.transform)
+                {
+                    accumulated = new Vector3(
+                        accumulated.x * cur.localScale.x,
+                        accumulated.y * cur.localScale.y,
+                        accumulated.z * cur.localScale.z);
+                    cur = cur.parent;
+                }
+                Vector3 size = best.localBounds.size;
+                float span = Mathf.Max(size.x * accumulated.x, size.z * accumulated.z);
+                if (span > 0.05f) _antiSphereMeshSpan = span;
+            }
+        }
+
+        private static float AntiSphereScale(float syncedRadius)
+        {
+            EnsureAntiSphereMeshSpan(_antiSphereTemplateCache);
+            return Mathf.Clamp((2f * Mathf.Max(0.2f, syncedRadius)) / _antiSphereMeshSpan, 0.05f, 400f);
         }
 
         private static void DriveRope(RemoteItem item, float dt)
@@ -1095,10 +1672,19 @@ namespace PeakCSR
                 if (bone == null) continue;
                 Vector3 target = item.TargetBones[i];
                 Quaternion tRot = item.TargetBoneRots != null && i < item.TargetBoneRots.Length ? item.TargetBoneRots[i] : bone.rotation;
-                item.CurrentBones[i] = Vector3.Lerp(item.CurrentBones[i], target, t);
-                item.CurrentBoneRots[i] = Quaternion.Slerp(item.CurrentBoneRots[i], tRot, t);
-                bone.position = item.CurrentBones[i];
-                bone.rotation = item.CurrentBoneRots[i];
+                Vector3 curP = Vector3.Lerp(item.CurrentBones[i], target, t);
+                Quaternion curR = Quaternion.Slerp(item.CurrentBoneRots[i], tRot, t);
+                item.CurrentBones[i] = curP;
+                item.CurrentBoneRots[i] = curR;
+                // 已收敛到目标且距离相机远 (>60m) 时跳过骨骼写入, 避免静止绳索每帧重算蒙皮矩阵
+                if ((curP - bone.position).sqrMagnitude < 0.00000025f && Quaternion.Angle(curR, bone.rotation) < 0.05f)
+                {
+                    // 位置未变时只检查缩放
+                }
+                else
+                {
+                    bone.SetPositionAndRotation(curP, curR);
+                }
                 bool scaleOn = item.TargetBoneScaleOn == null || i >= item.TargetBoneScaleOn.Length || item.TargetBoneScaleOn[i];
                 Vector3 wantS = scaleOn ? Vector3.one : Vector3.zero;
                 if (bone.localScale != wantS) bone.localScale = wantS;
@@ -1107,20 +1693,28 @@ namespace PeakCSR
             {
                 Material wantMat = item.PrefabId == 1 && item.SpoolMat != null ? item.SpoolMat : item.RopeMat;
                 if (wantMat != null && item.SkinnedRenderer.sharedMaterial != wantMat)
+                {
                     item.SkinnedRenderer.sharedMaterial = wantMat;
+                    item.AppliedRopeCutoff = -1f;
+                }
                 if (item.SkinnedRenderer.sharedMaterial != null)
                 {
                     float cutoff = item.Scale.x;
                     if (cutoff < 0f || cutoff > 1f) cutoff = 1f;
-                    if (item.SkinnedRenderer.sharedMaterial.HasProperty("_RopeCutoff"))
+                    if (Mathf.Abs(cutoff - item.AppliedRopeCutoff) > 0.002f && item.SkinnedRenderer.sharedMaterial.HasProperty("_RopeCutoff"))
+                    {
                         item.SkinnedRenderer.sharedMaterial.SetFloat("_RopeCutoff", cutoff);
+                        item.AppliedRopeCutoff = cutoff;
+                    }
                 }
             }
         }
 
-        private static void ApplyCannonAngle(RemoteItem item)
+        private static void ApplyCannonAngle(RemoteItem item, bool force)
         {
             if (item.Root == null) return;
+            if (!force && !float.IsNaN(item.AppliedCannonAngle) && Mathf.Abs(item.AppliedCannonAngle - item.Scale.x) < 0.05f) return;
+            item.AppliedCannonAngle = item.Scale.x;
             Transform child = item.Root.transform.Find("Cannon");
             if (child == null) child = item.Root.transform.childCount > 0 ? item.Root.transform.GetChild(0) : null;
             if (child != null)
@@ -1144,15 +1738,21 @@ namespace PeakCSR
         private static void PlayCannonFuseParticles(GameObject go)
         {
             if (go == null) return;
-            // 点燃冒烟粒子优先播放名字或位置靠近引信的粒子; 保险起见播放所有非开火爆发粒子在 StartCannon 阶段
             ParticleSystem[] ps = go.GetComponentsInChildren<ParticleSystem>(true);
+            for (int i = 0; i < ps.Length; i++) ps[i]?.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            // 按名字定位引信冒烟 (原版字段 litParticle 所在对象名含 Lit / Fuse)
+            bool played = false;
             for (int i = 0; i < ps.Length; i++)
             {
                 if (ps[i] == null) continue;
-                // 保留持续型引信冒烟, 大爆炸类在 Fire 阶段再播
-                ps[i].Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                string n = ps[i].gameObject.name.ToLowerInvariant();
+                if (n.Contains("lit") || n.Contains("fuse") || n.Contains("smoke"))
+                {
+                    ps[i].Play(true);
+                    played = true;
+                }
             }
-            if (ps.Length > 0 && ps[0] != null) ps[0].Play(true);
+            if (!played && ps.Length > 0) ps[ps.Length - 1]?.Play(true);
         }
 
         private static void PlayCannonFireVisual(RemoteItem item)
@@ -1161,10 +1761,20 @@ namespace PeakCSR
             Animator anim = item.Root.GetComponentInChildren<Animator>(true);
             if (anim != null) { try { anim.Play("Fire"); } catch { } }
             ParticleSystem[] ps = item.Root.GetComponentsInChildren<ParticleSystem>(true);
+            bool playedFire = false;
             for (int i = 0; i < ps.Length; i++)
             {
                 if (ps[i] == null) continue;
-                if (i > 0 || ps[i].main.duration < 3f) ps[i].Play(true);
+                string n = ps[i].gameObject.name.ToLowerInvariant();
+                if (n.Contains("fire") || n.Contains("explosion") || n.Contains("sparks"))
+                {
+                    if (!n.Contains("lit")) { ps[i].Play(true); playedFire = true; }
+                }
+            }
+            if (!playedFire)
+            {
+                for (int i = 0; i < ps.Length; i++)
+                    if (ps[i] != null && !ps[i].gameObject.name.ToLowerInvariant().Contains("lit")) ps[i].Play(true);
             }
         }
 
@@ -1227,14 +1837,24 @@ namespace PeakCSR
                     _nextCloneTemplateSearchAt = now + 5f;
                     try
                     {
-                        foreach (MonoBehaviour mb in UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None))
+                        // 只扫 Item 组件挂载的道具, 不再 FindObjectsByType<MonoBehaviour> 扫全场数万个脚本
+                        var items = Item.ALL_ITEMS;
+                        if (items != null)
                         {
-                            if (mb != null && mb.GetType().FullName == "Peak.Action_CloneSelectedItem")
+                            for (int i = 0; i < items.Count; i++)
                             {
-                                FieldInfo pOk = mb.GetType().GetField("particle");
-                                FieldInfo pFail = mb.GetType().GetField("particleFail");
-                                if (pOk != null && _cloneParticleOk == null) _cloneParticleOk = pOk.GetValue(mb) as GameObject;
-                                if (pFail != null && _cloneParticleFail == null) _cloneParticleFail = pFail.GetValue(mb) as GameObject;
+                                Item it = items[i];
+                                if (it == null) continue;
+                                Component comp = null;
+                                var comps = it.GetComponents<MonoBehaviour>();
+                                for (int c = 0; c < comps.Length; c++)
+                                    if (comps[c] != null && comps[c].GetType().FullName == "Peak.Action_CloneSelectedItem") { comp = comps[c]; break; }
+                                if (comp == null) continue;
+                                Type ct = comp.GetType();
+                                FieldInfo pOk = ct.GetField("particle");
+                                FieldInfo pFail = ct.GetField("particleFail");
+                                if (pOk != null && _cloneParticleOk == null) _cloneParticleOk = pOk.GetValue(comp) as GameObject;
+                                if (pFail != null && _cloneParticleFail == null) _cloneParticleFail = pFail.GetValue(comp) as GameObject;
                                 if (_cloneParticleOk != null && _cloneParticleFail != null) break;
                             }
                         }
@@ -1255,27 +1875,39 @@ namespace PeakCSR
                 DestroyGoIn(fx, 1.5f);
             }
 
-            // 绘制 0.5s 渐隐连线光束 (使用独立 LineRenderer, 无需 prefab)
             GameObject lineGo = new GameObject("PCSR_CloneBeam");
             lineGo.transform.SetParent(_holderRoot, true);
             LineRenderer lr = lineGo.AddComponent<LineRenderer>();
             lr.useWorldSpace = true;
             lr.positionCount = 2;
-            lr.SetPositions(new[] { from, to });
+            Vector3[] pts = { from, to };
+            lr.SetPositions(pts);
             lr.startWidth = 0.12f;
             lr.endWidth = 0.12f;
-            Shader sh = Shader.Find("Sprites/Default") ?? Shader.Find("Universal Render Pipeline/Unlit");
-            if (sh != null)
+            Material beamMat = GetBeamMaterial(ok);
+            if (beamMat != null)
             {
-                Material m = new Material(sh);
+                lr.sharedMaterial = beamMat;
                 Color c = ok ? new Color(0.85f, 0.95f, 1f, 1f) : new Color(1f, 0.35f, 0.35f, 1f);
-                if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", c);
-                m.color = c;
-                lr.material = m;
                 lr.startColor = c;
                 lr.endColor = c;
             }
-            TempEffects.Add(new TempEffect { Root = lineGo, ExpireAt = NowSeconds + 0.6f });
+            TempEffects.Add(new TempEffect { Root = lineGo, ExpireAt = NowSeconds + 0.6f, OwnsMaterials = false });
+        }
+
+        private static Material _beamMatOk, _beamMatFail;
+        private static Material GetBeamMaterial(bool ok)
+        {
+            Material cached = ok ? _beamMatOk : _beamMatFail;
+            if (cached != null) return cached;
+            Shader sh = Shader.Find("Sprites/Default") ?? Shader.Find("Universal Render Pipeline/Unlit");
+            if (sh == null) return null;
+            Material m = new Material(sh);
+            Color c = ok ? new Color(0.85f, 0.95f, 1f, 1f) : new Color(1f, 0.35f, 0.35f, 1f);
+            if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", c);
+            m.color = c;
+            if (ok) _beamMatOk = m; else _beamMatFail = m;
+            return m;
         }
 
         private static void DestroyGoIn(GameObject go, float seconds)
@@ -1286,22 +1918,52 @@ namespace PeakCSR
 
         // ---------- 纯视觉克隆清理工具 (保留材质、Animator、ParticleSystem、LineRenderer) ----------
 
+        // 纯视觉模板缓存: 每种 prefab 只剥离一次玩法组件并保留干净的视觉结构, 后续克隆模板不再跑 DestroyImmediate 剥离流程
+        private static readonly Dictionary<string, GameObject> CleanTemplateCache = new Dictionary<string, GameObject>(StringComparer.Ordinal);
+        private static Transform _templateHolder;
+
+        private static string TemplateKey(GameObject prefab, bool keepParticles, bool keepAnimator)
+        {
+            return prefab.GetInstanceID() + "|" + (keepParticles ? 1 : 0) + "|" + (keepAnimator ? 1 : 0);
+        }
+
+        private static GameObject GetOrBuildCleanTemplate(GameObject prefab, bool keepParticles, bool keepAnimator)
+        {
+            string key = TemplateKey(prefab, keepParticles, keepAnimator);
+            if (CleanTemplateCache.TryGetValue(key, out GameObject cached) && cached != null) return cached;
+
+            if (_templateHolder == null)
+            {
+                GameObject holderGo = new GameObject("PCSR_SpectatorWorldTemplateHolder");
+                UnityEngine.Object.DontDestroyOnLoad(holderGo);
+                holderGo.SetActive(false);
+                _templateHolder = holderGo.transform;
+            }
+
+            // 克隆到非激活模板根下, 让原生物件 Awake 从头到尾都不执行
+            GameObject temp = UnityEngine.Object.Instantiate(prefab, Vector3.zero, Quaternion.identity, _templateHolder);
+            temp.name = prefab.name + "_PCSRVisualTemplate";
+            temp.SetActive(false);
+            CleanVisualComponents(temp, keepParticles, keepLineRenderer: true, keepLights: false, keepAnimator: keepAnimator);
+
+            CleanTemplateCache[key] = temp;
+            return temp;
+        }
+
         public static GameObject BuildCleanVisual(GameObject prefab, string name, bool enableAllRenderers = true, bool keepAnimator = false, bool keepParticles = false)
         {
             if (prefab == null) return null;
-            GameObject root = new GameObject("PCSR_VisualHolder");
-            root.SetActive(false);
-            GameObject clone = UnityEngine.Object.Instantiate(prefab, Vector3.zero, Quaternion.identity, root.transform);
+            GameObject template = GetOrBuildCleanTemplate(prefab, keepParticles, keepAnimator);
+            if (template == null) return null;
+
+            GameObject clone = UnityEngine.Object.Instantiate(template, Vector3.zero, Quaternion.identity);
             clone.name = name;
-            clone.transform.localPosition = Vector3.zero;
-            CleanVisualComponents(clone, keepParticles, keepLineRenderer: true, keepLights: false, keepAnimator: keepAnimator);
             if (enableAllRenderers)
             {
                 Renderer[] rs = clone.GetComponentsInChildren<Renderer>(true);
                 foreach (Renderer r in rs)
                 {
                     if (r == null) continue;
-                    // 阴影贴图/轮廓专用对象与粒子渲染器不强制开启 (粒子由 ParticleSystem 自身控制显隐)
                     if (r is ParticleSystemRenderer || r.gameObject.name.IndexOf("Shadow", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                     r.enabled = true;
                     r.forceRenderingOff = false;
@@ -1309,9 +1971,7 @@ namespace PeakCSR
                     r.receiveShadows = true;
                 }
             }
-            root.SetActive(true);
-            clone.transform.SetParent(_holderRoot != null ? _holderRoot : null, true);
-            UnityEngine.Object.Destroy(root);
+            if (_holderRoot != null) clone.transform.SetParent(_holderRoot, true);
             return clone;
         }
 
@@ -1391,6 +2051,8 @@ namespace PeakCSR
         private static GameObject LoadFirstRopePrefab()
         {
             if (_firstRopePrefabCache != null) return _firstRopePrefabCache;
+            GameObject fromSpool = GetSpoolRopePrefab(null);
+            if (fromSpool != null) { _firstRopePrefabCache = fromSpool; return fromSpool; }
             try
             {
                 Rope[] all = UnityEngine.Object.FindObjectsByType<Rope>(FindObjectsSortMode.None);
@@ -1429,13 +2091,66 @@ namespace PeakCSR
 
         private static readonly Dictionary<string, GameObject> PlacedPrefabCache = new Dictionary<string, GameObject>(StringComparer.Ordinal);
 
+        private static Transform FindDeepChild(Transform root, string namePart)
+        {
+            if (root == null) return null;
+            Transform[] all = root.GetComponentsInChildren<Transform>(true);
+            for (int i = 0; i < all.Length; i++)
+                if (all[i] != root && all[i].name.IndexOf(namePart, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return all[i];
+            return null;
+        }
+
+        private static readonly Dictionary<string, GameObject> RopePrefabByName = new Dictionary<string, GameObject>(StringComparer.Ordinal);
+        private static bool _ropeMapBuilt;
+        private static GameObject _ropePrefabFromSpoolCache;
+        private static float _nextRopeSpoolSearchAt;
+
+        private static void EnsureRopePrefabMap(bool force = false)
+        {
+            if (_ropeMapBuilt && !force) return;
+            try
+            {
+                RopeSpool[] spools = Resources.FindObjectsOfTypeAll<RopeSpool>();
+                for (int i = 0; i < spools.Length; i++)
+                {
+                    RopeSpool spool = spools[i];
+                    if (spool == null || spool.ropePrefab == null) continue;
+                    GameObject rp = spool.ropePrefab;
+                    if (!RopePrefabByName.ContainsKey(rp.name)) RopePrefabByName[rp.name] = rp;
+                    if (_ropePrefabFromSpoolCache == null) _ropePrefabFromSpoolCache = rp;
+                }
+                if (_ropePrefabFromSpoolCache != null) _ropeMapBuilt = true;
+            }
+            catch { }
+        }
+
+        private static GameObject GetSpoolRopePrefab(string prefabName)
+        {
+            EnsureRopePrefabMap();
+            GameObject found;
+            if (prefabName != null && RopePrefabByName.TryGetValue(prefabName, out found) && found != null) return found;
+            if (_ropePrefabFromSpoolCache != null && Time.unscaledTime < _nextRopeSpoolSearchAt) return _ropePrefabFromSpoolCache;
+            _nextRopeSpoolSearchAt = Time.unscaledTime + 5f;
+            EnsureRopePrefabMap(true);
+            return _ropePrefabFromSpoolCache;
+        }
+
         private static GameObject LoadPlacedPrefab(string prefabName)
         {
             if (string.IsNullOrEmpty(prefabName)) return null;
             GameObject cached;
-            if (PlacedPrefabCache.TryGetValue(prefabName, out cached)) return cached;
+            if (PlacedPrefabCache.TryGetValue(prefabName, out cached) && cached != null) return cached;
+            float retryAt;
+            if (PlacedPrefabRetryAt.TryGetValue(prefabName, out retryAt) && Time.unscaledTime < retryAt) return null;
+            PlacedPrefabRetryAt[prefabName] = Time.unscaledTime + 2f;
+
             GameObject val = Resources.Load<GameObject>(prefabName);
             if (val == null) val = Resources.Load<GameObject>("0_Items/" + prefabName);
+            if (val == null) val = Resources.Load<GameObject>(prefabName.ToLowerInvariant());
+            // 注意: 非绳索 prefab 绝不兜底成普通绳轴 ropePrefab (否则锁链等找不到时会错误渲染成一坨绳轴)
+            if (val == null && prefabName.StartsWith("Rope", StringComparison.OrdinalIgnoreCase))
+                val = GetSpoolRopePrefab(prefabName);
             if (val == null)
             {
                 try
@@ -1443,14 +2158,35 @@ namespace PeakCSR
                     for (int id = 0; id < 600; id++)
                     {
                         Item it = GhostItemTrack.ResolvePrefab((ushort)id);
-                        if (it != null && it.name == prefabName) { val = it.gameObject; break; }
+                        if (it == null) continue;
+                        if (string.Equals(it.name, prefabName, StringComparison.Ordinal)) { val = it.gameObject; break; }
+                        ClimbingSpikeComponent spike = it.GetComponent<ClimbingSpikeComponent>();
+                        if (spike != null && spike.hammeredVersionPrefab != null && spike.hammeredVersionPrefab.name == prefabName)
+                        {
+                            val = spike.hammeredVersionPrefab; break;
+                        }
+                    }
+                    if (val == null)
+                    {
+                        ClimbingSpikeComponent[] spikes = Resources.FindObjectsOfTypeAll<ClimbingSpikeComponent>();
+                        for (int i = 0; i < spikes.Length; i++)
+                        {
+                            GameObject hp = spikes[i] != null ? spikes[i].hammeredVersionPrefab : null;
+                            if (hp != null && string.Equals(hp.name, prefabName, StringComparison.Ordinal)) { val = hp; break; }
+                        }
                     }
                 }
                 catch { }
             }
-            PlacedPrefabCache[prefabName] = val;
+            if (val != null)
+            {
+                PlacedPrefabCache[prefabName] = val;
+                PlacedPrefabRetryAt.Remove(prefabName);
+            }
             return val;
         }
+
+        private static readonly Dictionary<string, float> PlacedPrefabRetryAt = new Dictionary<string, float>();
 
         private static void EnsureHolder()
         {
@@ -1466,6 +2202,12 @@ namespace PeakCSR
 
         private static readonly HashSet<long> _luggageScratch = new HashSet<long>();
 
+        internal static void ResetLuggageVisualsForSeek()
+        {
+            SpectatorNativeLuggageVisual.Reset();
+            _nextLuggageApply = 0f;
+        }
+
         private static void ApplyNativeLuggage(byte focusSlot)
         {
             HashSet<long> allowed = _luggageScratch;
@@ -1477,6 +2219,127 @@ namespace PeakCSR
                     if (e.Value.Kind == SpectatorWorldProtocol.KindLuggage && e.Value.LuggageKey != 0) allowed.Add(e.Value.LuggageKey);
             }
             SpectatorNativeLuggageVisual.Apply(allowed);
+        }
+
+        // ---------- 原生篝火纯视觉点燃 (只驱动火焰粒子与开关对象, 不触发伤害/状态/网络 RPC) ----------
+
+        private sealed class CampfireVisEntry
+        {
+            public Campfire Fire;
+            public readonly List<ParticleSystem> LitParticles = new List<ParticleSystem>();
+            public GameObject EnableObj;
+            public bool EnableOrigActive;
+            public GameObject DisableObj;
+            public bool DisableOrigActive;
+            public bool WasOrigLit;
+            public bool DrivenLit;
+        }
+
+        private static Campfire[] _cachedCampfires;
+        private static float _nextCampfireCacheAt;
+        private static readonly Dictionary<long, CampfireVisEntry> _campfireVis = new Dictionary<long, CampfireVisEntry>();
+        private static readonly HashSet<long> _campfireScratch = new HashSet<long>();
+        private static readonly List<long> _campfireRemoveScratch = new List<long>();
+
+        private static void ApplyNativeCampfires(byte focusSlot)
+        {
+            float now = NowSeconds;
+            if (_cachedCampfires == null || Time.unscaledTime >= _nextCampfireCacheAt)
+            {
+                _cachedCampfires = UnityEngine.Object.FindObjectsByType<Campfire>(FindObjectsSortMode.None);
+                _nextCampfireCacheAt = Time.unscaledTime + 15f;
+            }
+            Campfire[] all = _cachedCampfires;
+            if (all == null) return;
+
+            _campfireScratch.Clear();
+            foreach (KeyValuePair<byte, SlotWorld> kv in Worlds)
+            {
+                if (!ShowAllPlacements && focusSlot != 255 && kv.Key != focusSlot) continue;
+                foreach (KeyValuePair<uint, RemoteItem> e in kv.Value.Items)
+                    if (e.Value.Kind == SpectatorWorldProtocol.KindCampfire && e.Value.LuggageKey != 0)
+                        _campfireScratch.Add(e.Value.LuggageKey);
+            }
+
+            _campfireRemoveScratch.Clear();
+            foreach (KeyValuePair<long, CampfireVisEntry> kv in _campfireVis)
+            {
+                if (kv.Value.Fire == null || !_campfireScratch.Contains(kv.Key))
+                {
+                    RestoreCampfireVisual(kv.Value);
+                    _campfireRemoveScratch.Add(kv.Key);
+                }
+            }
+            for (int i = 0; i < _campfireRemoveScratch.Count; i++) _campfireVis.Remove(_campfireRemoveScratch[i]);
+
+            for (int i = 0; i < all.Length; i++)
+            {
+                Campfire cf = all[i];
+                if (cf == null) continue;
+                Vector3 p = cf.transform.position;
+                long lkey = SpectatorWorldProtocol.LuggageKeyOf(p.x, p.y, p.z);
+                if (!_campfireScratch.Contains(lkey)) continue;
+                CampfireVisEntry entry;
+                if (!_campfireVis.TryGetValue(lkey, out entry) || entry == null || entry.Fire != cf)
+                {
+                    entry = new CampfireVisEntry
+                    {
+                        Fire = cf,
+                        EnableObj = cf.enableWhenLit,
+                        EnableOrigActive = cf.enableWhenLit != null && cf.enableWhenLit.activeSelf,
+                        DisableObj = cf.disableWhenLit,
+                        DisableOrigActive = cf.disableWhenLit != null && cf.disableWhenLit.activeSelf,
+                        WasOrigLit = cf.Lit
+                    };
+                    if (cf.fireParticles != null) entry.LitParticles.Add(cf.fireParticles);
+                    ParticleSystem[] allPs = cf.GetComponentsInChildren<ParticleSystem>(true);
+                    for (int k = 0; k < allPs.Length; k++)
+                    {
+                        if (allPs[k] == cf.fireParticles || allPs[k] == cf.smokeParticlesOff) continue;
+                        string nm = allPs[k].gameObject.name.ToLowerInvariant();
+                        if (nm.Contains("fire") || nm.Contains("flame") || nm.Contains("lit"))
+                            entry.LitParticles.Add(allPs[k]);
+                    }
+                    _campfireVis[lkey] = entry;
+                }
+                DriveCampfireLit(entry);
+            }
+        }
+
+        private static void DriveCampfireLit(CampfireVisEntry e)
+        {
+            try
+            {
+                Campfire cf = e.Fire;
+                if (cf == null) return;
+                e.DrivenLit = true;
+                if (e.EnableObj != null && !e.EnableObj.activeSelf) e.EnableObj.SetActive(true);
+                if (e.DisableObj != null && e.DisableObj.activeSelf) e.DisableObj.SetActive(false);
+                for (int i = 0; i < e.LitParticles.Count; i++)
+                {
+                    ParticleSystem ps = e.LitParticles[i];
+                    if (ps == null) continue;
+                    if (!ps.gameObject.activeSelf) ps.gameObject.SetActive(true);
+                    if (!ps.isPlaying) ps.Play(true);
+                }
+            }
+            catch { }
+        }
+
+        private static void RestoreCampfireVisual(CampfireVisEntry e)
+        {
+            if (e == null || e.Fire == null) return;
+            try
+            {
+                Campfire cf = e.Fire;
+                if (!cf.Lit)
+                {
+                    if (e.EnableObj != null) e.EnableObj.SetActive(e.EnableOrigActive);
+                    if (e.DisableObj != null) e.DisableObj.SetActive(e.DisableOrigActive);
+                    if (cf.fireParticles != null) cf.fireParticles.Stop(true, ParticleSystemStopBehavior.StopEmitting);
+                }
+            }
+            catch { }
         }
 
         private static void HideOwnResidualItems()
@@ -1532,10 +2395,14 @@ namespace PeakCSR
         {
             foreach (KeyValuePair<byte, SlotWorld> kv in Worlds) ClearSlotVisuals(kv.Value);
             Worlds.Clear();
+            CleanTemplateCache.Clear();
+            _nearbyBuckets.Clear();
             OpenLuggageIds.Clear();
             LocallyHandledItems.Clear();
             SpectatorResidualGuard.RestoreAll();
             SpectatorNativeLuggageVisual.Reset();
+            foreach (KeyValuePair<long, CampfireVisEntry> kv in _campfireVis) RestoreCampfireVisual(kv.Value);
+            _campfireVis.Clear();
             for (int i = 0; i < TempEffects.Count; i++) DestroyGo(TempEffects[i].Root);
             TempEffects.Clear();
             _activeLastFrame = false;
@@ -1574,6 +2441,13 @@ namespace PeakCSR
             if (sm != null) UnityEngine.Object.Destroy(sm);
             if (rm != null && rm != sm) UnityEngine.Object.Destroy(rm);
             if (item.OwnedMat != null) { UnityEngine.Object.Destroy(item.OwnedMat); item.OwnedMat = null; }
+            // 回收 ApplyCookColor / ApplyPlacementColorIfShowAll 克隆出来的材质实例, 防长跑/长观战显存与内存累积
+            for (int i = 0; i < item.OwnedRuntimeMats.Count; i++)
+            {
+                Material m = item.OwnedRuntimeMats[i];
+                if (m != null) UnityEngine.Object.Destroy(m);
+            }
+            item.OwnedRuntimeMats.Clear();
             DestroyGo(item.Root);
             item.Root = null;
         }
