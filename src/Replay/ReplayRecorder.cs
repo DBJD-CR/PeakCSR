@@ -4,7 +4,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using HarmonyLib;
 using Newtonsoft.Json;
 using RankedPeak.Live;
 using RankedPeak.Services;
@@ -14,17 +16,18 @@ using UnityEngine;
 
 namespace PeakCSR
 {
-    // 客户端本机录制器: 在 PCSR 对局 Running 期间以 10Hz 采样本机 LiveState (骨骼 5Hz 差分)
+    // 客户端本机录制器: 在 PCSR 对局 Running 期间以 10Hz 采样本机 LiveState (骨骼同为 10Hz 关键帧, 播放端四元数 Slerp)
     // 时间轴统一使用本机 RaceTimer 开赛累计毫秒 (未起跑阶段对齐到 0), 保证分段/燃料/世界事件同一时钟
-    // checkpoint 裸 body 序列化放后台线程写盘; 封口压缩与写盘也放后台线程, 不卡主线程
+    // checkpoint 序列化写盘与封口压缩/本地库合并/上传入队均在后台线程, 主线程只做增量指针整理
     public sealed class ReplayRecorderDriver : MonoBehaviour
     {
         private const float SampleIntervalSeconds = 0.1f;
-        private const float PoseSampleIntervalSeconds = 0.2f;
-        private const float CheckpointIntervalSeconds = 30f;
+        private const float PoseSampleIntervalSeconds = 0.1f;
+        private const float CheckpointIntervalSeconds = 1.5f;
 
         private bool _recording;
         private string _roomCode = "";
+        private string _lastSealedMatchKey = "";
         private int _seed;
         private int _autoEndMs;
         private long _matchStartAtUnixMs;
@@ -36,55 +39,141 @@ namespace PeakCSR
         private float _nextSampleAt;
         private float _nextCheckpointAt;
         private float _nextFuelRecordAt;
+        private float _nextHazardSampleAt;
         private float _finishedObservedAt = -1f;
         private string _ownSteamId = "";
+        private string _cachedLookData;
 
-        private readonly List<LiveState> _states = new List<LiveState>();
-        private readonly List<byte[]> _records = new List<byte[]>();
+        // 录制期只累计帧数与原始字节池, 不再为每帧额外 Copy 整套 LiveState 对象图 (避免 10Hz GC 垃圾累积)
+        private int _recordedFrameCount;
+        private byte _lastRecordedState = 0xFF;
+        private byte[] _rawPool = new byte[64 * 1024];
+        private int _poolLength;
+        private readonly List<int> _frameOffsets = new List<int>();
+        private readonly List<uint> _frameMs = new List<uint>();
         private List<ReplayWorldEvent> _worldEvents = new List<ReplayWorldEvent>();
         private ReplayMeta _meta;
         private static ReplayRecorderDriver _activeInstance;
         private static readonly object CaptureLock = new object();
         private readonly List<ReplayWorldEvent> _pendingCapturedWorld = new List<ReplayWorldEvent>();
+        private readonly PooledByteBlocks _worldBlockPool = new PooledByteBlocks();
+        private ReplayIncrementalCheckpoint _checkpointWriter;
+        private string _activeCheckpointPath;
+        private LiveState _sampleState;
+        private float[] _animScratch;
+        private static AccessTools.FieldRef<MainCamera, Camera> _mainCamRef;
+        private static AccessTools.FieldRef<CharacterData, bool> _isInvincibleRef;
+        private static AccessTools.FieldRef<CharacterData, bool> _isInvincibleMilkRef;
 
         public bool IsRecording { get { return _recording; } }
 
+        [ThreadStatic]
+        private static bool _inLocalReplaySample = false;
+        internal static bool InLocalReplaySample => _inLocalReplaySample;
+
+        private static FieldInfo _serverClockOffsetFi;
         private static long ServerNowUnixMs()
         {
             try
             {
-                FieldInfo fi = typeof(RaceService).GetField("_serverClockOffsetMs", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (_serverClockOffsetFi == null)
+                    _serverClockOffsetFi = typeof(RaceService).GetField("_serverClockOffsetMs", BindingFlags.Instance | BindingFlags.NonPublic);
                 RaceService rs = RaceService.Instance;
-                long offset = (fi != null && rs != null) ? (long)fi.GetValue(rs) : 0L;
+                long offset = (_serverClockOffsetFi != null && rs != null) ? (long)_serverClockOffsetFi.GetValue(rs) : 0L;
                 return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + offset;
             }
             catch { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); }
         }
 
+        private readonly PooledByteBlocks _captureBlockPool = new PooledByteBlocks();
+
         public static void ReceiveLocalWorldCapture(byte[] downFrame)
         {
+            if (downFrame == null) return;
+            ReceiveLocalWorldCaptureSpan(downFrame, 0, downFrame.Length);
+        }
+
+        // 本地录制帧直写共享池块: 加 ownerSlot 字节改成下行格式时仅做一次池内写入, 不产生新 byte[]
+        internal static void ReceiveLocalWorldCaptureSpan(byte[] src, int offset, int length)
+        {
             ReplayRecorderDriver inst = _activeInstance;
-            if (inst == null || downFrame == null || downFrame.Length < 2) return;
+            if (inst == null || src == null || length < 2) return;
             long ms = inst.CurrentElapsedMs(RaceTimer.Instance);
+            uint msClamped = (uint)Math.Max(0L, ms);
             lock (CaptureLock)
             {
                 if (!inst._recording) return;
-                // 单条 0x50 事件上限与播放端限制对齐; 队列过大时丢弃最旧的非燃料帧防止内存膨胀
-                if (inst._pendingCapturedWorld.Count > 20000) inst._pendingCapturedWorld.RemoveAt(0);
-                inst._pendingCapturedWorld.Add(new ReplayWorldEvent { Ms = (uint)Math.Max(0L, ms), Frame = downFrame });
+                // 只有 0x50 世界帧使用下行 [magic][type][ownerSlot] 布局; 0x51 燃料 / 0x52 危险物帧保持原始协议布局
+                bool needOwnerSlot = src[offset] == SpectatorWorldProtocol.Magic;
+                int totalLen = needOwnerSlot ? length + 1 : length;
+                byte[] block;
+                int off;
+                if (totalLen <= 12288)
+                {
+                    byte[] tmp = _spanWriteScratch ?? (_spanWriteScratch = new byte[12288]);
+                    if (needOwnerSlot)
+                    {
+                        tmp[0] = src[offset];
+                        tmp[1] = src[offset + 1];
+                        tmp[2] = 0;
+                        Buffer.BlockCopy(src, offset + 2, tmp, 3, length - 2);
+                    }
+                    else
+                    {
+                        Buffer.BlockCopy(src, offset, tmp, 0, length);
+                    }
+                    inst._captureBlockPool.Append(tmp.AsSpan(0, totalLen), out block, out off);
+                }
+                else
+                {
+                    byte[] tmp = new byte[totalLen];
+                    if (needOwnerSlot)
+                    {
+                        tmp[0] = src[offset]; tmp[1] = src[offset + 1]; tmp[2] = 0;
+                        Buffer.BlockCopy(src, offset + 2, tmp, 3, length - 2);
+                    }
+                    else
+                    {
+                        Buffer.BlockCopy(src, offset, tmp, 0, length);
+                    }
+                    inst._captureBlockPool.Append(tmp, out block, out off);
+                }
+                if (inst._pendingCapturedWorld.Count > 20000)
+                    inst._pendingCapturedWorld.RemoveAt(0);
+                inst._pendingCapturedWorld.Add(new ReplayWorldEvent { Ms = msClamped, SharedBlock = block, Offset = off, Length = totalLen });
             }
+        }
+
+        [ThreadStatic] private static byte[] _spanWriteScratch;
+
+        internal static void EnqueueLocalReplayEvent(byte[] frame)
+        {
+            ReceiveLocalWorldCaptureSpan(frame, 0, frame != null ? frame.Length : 0);
+        }
+
+        private static Camera ResolveMainCamera()
+        {
+            if (_mainCamRef == null)
+            {
+                try { _mainCamRef = AccessTools.FieldRefAccess<MainCamera, Camera>("cam"); } catch { }
+            }
+            MainCamera mc = MainCamera.instance;
+            if (mc != null && _mainCamRef != null)
+            {
+                Camera c = _mainCamRef(mc);
+                if (c != null) return c;
+            }
+            return Camera.main;
         }
 
         private void OnEnable()
         {
             _activeInstance = this;
-            // 必须在主线程提前创建主线程回调 Dispatcher, 严禁后台 Task 里首次惰性 new GameObject
             UnityMainThreadDispatcher.EnsureCreatedOnMainThread();
         }
 
         private void Update()
         {
-            // 兜底泵: 即使极端情况下 Dispatcher 被销毁, 也由常驻主线程组件排空回调队列, 绝不丢封口任务
             UnityMainThreadDispatcher.PumpOnMainThread();
 
             try
@@ -118,21 +207,25 @@ namespace PeakCSR
 
             RaceTimer rt = RaceTimer.Instance;
             if (rt == null) return;
-            bool timerRunning = rt.State == TimerState.Running || rt.State == TimerState.Finished;
+            if (rt.State == TimerState.Finished) return;
+            bool timerRunning = rt.State == TimerState.Running;
             if (!timerRunning)
             {
-                // 倒计时归零且 race 已 running 但计时器尚在 WaitingForInput 时, 仅当房已开赛 (MsUntilStart<=0) 才提前起录
                 if (race.Status != "running" || (rs.MsUntilStart.HasValue && rs.MsUntilStart.Value > 0)) return;
                 if (rt.State != TimerState.WaitingForInput && rt.State != TimerState.Armed) return;
             }
+
+            int candidateSeed = race.Seed > 0 ? race.Seed : rt.CurrentSeed;
+            string candidateKey = (race.InviteCode ?? "").Trim().ToUpperInvariant() + "|" + candidateSeed;
+            if (candidateKey.Length > 1 && string.Equals(candidateKey, _lastSealedMatchKey, StringComparison.OrdinalIgnoreCase))
+                return;
 
             StartNewRecording(race, rt);
         }
 
         private void StartNewRecording(RaceInfo race, RaceTimer rt)
         {
-            // 上一局若因异常仍在录制, 先无损封口 (而不是直接丢数据)
-            StopAndSeal(_states.Count >= 2, "new_room_reset");
+            StopAndSeal(_recordedFrameCount >= 2, "new_room_reset");
 
             _roomCode = (race.InviteCode ?? "").Trim().ToUpperInvariant();
             _seed = race.Seed > 0 ? race.Seed : (rt != null && rt.CurrentSeed > 0 ? rt.CurrentSeed : -1);
@@ -176,20 +269,31 @@ namespace PeakCSR
                 _meta.Player2Name = opp.PlayerName ?? "";
             }
 
-            _states.Clear();
-            _records.Clear();
+            _recordedFrameCount = 0;
+            _lastRecordedState = 0xFF;
+            _poolLength = 0;
+            _frameOffsets.Clear();
+            _frameMs.Clear();
+            _worldBlockPool.Clear();
+            _captureBlockPool.Clear();
             lock (CaptureLock)
             {
                 _worldEvents = new List<ReplayWorldEvent>();
                 _pendingCapturedWorld.Clear();
             }
+            _checkpointWriter = new ReplayIncrementalCheckpoint();
+            _activeCheckpointPath = ReplayIncrementalCheckpoint.NewCheckpointPath(_meta.MatchKey);
+            _sampleState = new LiveState();
+            _animScratch = new float[14];
             _lastSentState = null;
             _hasPoseSampled = false;
+            _cachedLookData = null;
             _finishedObservedAt = -1f;
             _nextFuelRecordAt = 0f;
+            _nextHazardSampleAt = 0f;
+            ReplayHazardSampler.Reset();
             _startedAtRealtime = Time.realtimeSinceStartup;
 
-            // 录制器先启动旁路, 世界帧时间戳以开跑 0ms 基准对齐 (起跑前最多约 1~2s 会贴到 0ms, 回放加载首帧不丢场景初始世界)
             SpectatorWorldSender.LocalReplayCaptureEnabled = true;
             SpectatorWorldSender.ResetSenderStateForReplayRecording();
 
@@ -197,6 +301,18 @@ namespace PeakCSR
             _nextSampleAt = 0f;
             _nextCheckpointAt = Time.realtimeSinceStartup + CheckpointIntervalSeconds;
             _recording = true;
+
+            try
+            {
+                CaptureLookCached();
+                ReplayPackage initPkg = BuildPackage("recording", false, false);
+                _checkpointWriter.StartNew(_meta.MatchKey, initPkg, _activeCheckpointPath);
+            }
+            catch (Exception ex)
+            {
+                if (DiagOnce.First("replay.ckpt.start"))
+                    PcsrLog.LogWarning("[PeakCSR] 启动增量 checkpoint 失败: " + ex.Message);
+            }
 
             PcsrLog.LogInfo("[PeakCSR] 开始录制本局回放轨迹: " + _meta.MatchKey);
         }
@@ -224,9 +340,7 @@ namespace PeakCSR
                 && rs != null && !rs.IsSpectator
                 && (race.Status == "running" || race.Status == "countdown");
 
-            // 本方死亡/登顶后本地计时器均变 Finished: 完赛登顶多录 2s 收尾; DNF (State=="dnf" 或 EndReason 非 summit) 也封口,
-            // 但不再用计时器 Finished 时长当登顶时长, 轨道总长由最后一帧时间决定
-            bool runEnded = rt != null && rt.State == TimerState.Finished && _states.Count > 0;
+            bool runEnded = rt != null && rt.State == TimerState.Finished && _recordedFrameCount > 0;
             bool raceSettledForUs = race != null && (race.Status == "finished" || race.Status == "lobby");
 
             if (!stillInMatch)
@@ -254,12 +368,19 @@ namespace PeakCSR
                 _nextFuelRecordAt = Time.unscaledTime + 0.5f;
                 RecordLocalFuelSnapshot();
             }
+            if (Time.unscaledTime >= _nextHazardSampleAt)
+            {
+                _nextHazardSampleAt = Time.unscaledTime + 0.2f;
+                ReplayHazardSampler.Tick(Time.realtimeSinceStartup,
+                    (uint)Math.Max(0L, CurrentElapsedMs(rt)),
+                    EnqueueLocalReplayEvent);
+            }
             DrainCapturedWorldEvents();
 
             if (Time.realtimeSinceStartup >= _nextCheckpointAt)
             {
                 _nextCheckpointAt = Time.realtimeSinceStartup + CheckpointIntervalSeconds;
-                WriteCheckpointAsync();
+                FlushCheckpointIncremental();
             }
         }
 
@@ -269,7 +390,6 @@ namespace PeakCSR
         private static readonly int[] CachedCook = new int[5];
         private static readonly ushort[] CachedIds = new ushort[5];
 
-        // 回放端按时间查询最近一次燃料快照: 用二分或尾向游标避免每帧 O(N) 线性扫 (25 分钟约 3000 条燃料事件)
         public static bool TryGetFuelAt(ReplayTrack track, long playbackMs, out int selectedSlot,
             out int[] pctArr, out int[] cookArr, out ushort[] idArr)
         {
@@ -277,7 +397,7 @@ namespace PeakCSR
             pctArr = null; cookArr = null; idArr = null;
             if (track == null || track.WorldEvents == null || track.WorldEvents.Count == 0) return false;
             uint target = (uint)Math.Max(0L, playbackMs);
-            var evs = track.WorldEvents;
+            List<ReplayWorldEvent> evs = track.GetFuelEvents();
             int lo = 0, hi = evs.Count - 1, found = -1;
             while (lo <= hi)
             {
@@ -285,20 +405,25 @@ namespace PeakCSR
                 if (evs[mid].Ms <= target) { found = mid; lo = mid + 1; }
                 else hi = mid - 1;
             }
-            for (int i = found; i >= 0 && found - i < 64; i--)
+            if (found >= 0)
             {
-                byte[] f = evs[i].Frame;
-                if (f == null || f.Length < 22 || f[0] != ReplayFuelMagic) continue;
-                selectedSlot = (sbyte)f[1];
-                for (int k = 0; k < 5; k++)
+                byte[] f;
+                int fOff, fLen;
+                evs[found].GetBytes(out f, out fOff, out fLen);
+                if (fLen >= 22 && f[fOff] == ReplayFuelMagic)
                 {
-                    int pos = 2 + k * 4;
-                    CachedIds[k] = (ushort)(f[pos] | (f[pos + 1] << 8));
-                    CachedPct[k] = (sbyte)f[pos + 2];
-                    CachedCook[k] = f[pos + 3];
+                    fOff++;
+                    selectedSlot = (sbyte)f[fOff++];
+                    for (int k = 0; k < 5; k++)
+                    {
+                        CachedIds[k] = (ushort)(f[fOff] | (f[fOff + 1] << 8));
+                        CachedPct[k] = (sbyte)f[fOff + 2];
+                        CachedCook[k] = f[fOff + 3];
+                        fOff += 4;
+                    }
+                    pctArr = CachedPct; cookArr = CachedCook; idArr = CachedIds;
+                    return true;
                 }
-                pctArr = CachedPct; cookArr = CachedCook; idArr = CachedIds;
-                return true;
             }
             return false;
         }
@@ -317,65 +442,76 @@ namespace PeakCSR
                 }
                 catch { }
 
-                using (MemoryStream ms = new MemoryStream(24))
-                using (BinaryWriter w = new BinaryWriter(ms))
+                byte[] frame = new byte[22];
+                frame[0] = ReplayFuelMagic;
+                frame[1] = (byte)Mathf.Clamp(sel, -1, 255);
+                int pos = 2;
+                for (int i = 0; i < 3; i++)
                 {
-                    w.Write(ReplayFuelMagic);
-                    w.Write((byte)Mathf.Clamp(sel, -1, 255));
-                    for (int i = 0; i < 3; i++)
-                    {
-                        ItemSlot slot = local.player != null && local.player.itemSlots != null && i < local.player.itemSlots.Length ? local.player.itemSlots[i] : null;
-                        ushort id; int pct, cook;
-                        ReadSlotFuelForReplay(slot, out id, out pct, out cook);
-                        w.Write(id); w.Write((sbyte)Mathf.Clamp(pct, -1, 100)); w.Write((byte)Mathf.Clamp(cook, 0, 12));
-                    }
-                    Item cur = local.data.currentItem;
-                    ushort curId = cur != null ? cur.itemID : (ushort)0xFFFF;
-                    int curPct = -1, curCook = 0;
-                    if (cur != null) ReadInstFuel(cur.data, out curPct, out curCook);
-                    w.Write(curId); w.Write((sbyte)Mathf.Clamp(curPct, -1, 100)); w.Write((byte)Mathf.Clamp(curCook, 0, 12));
+                    ItemSlot slot = local.player != null && local.player.itemSlots != null && i < local.player.itemSlots.Length ? local.player.itemSlots[i] : null;
+                    ushort id; int pct, cook;
+                    ReadSlotFuelForReplay(slot, out id, out pct, out cook);
+                    WriteFuelEntry(frame, ref pos, id, pct, cook);
+                }
+                Item cur = local.data.currentItem;
+                ushort curId = cur != null ? cur.itemID : (ushort)0xFFFF;
+                int curPct = -1, curCook = 0;
+                if (cur != null) ReadInstFuel(cur.data, out curPct, out curCook);
+                WriteFuelEntry(frame, ref pos, curId, curPct, curCook);
 
-                    ItemSlot bp = local.player != null ? local.player.backpackSlot : null;
-                    ushort bpId; int bpPct, bpCook;
-                    ReadSlotFuelForReplay(bp, out bpId, out bpPct, out bpCook);
-                    w.Write(bpId); w.Write((sbyte)Mathf.Clamp(bpPct, -1, 100)); w.Write((byte)Mathf.Clamp(bpCook, 0, 12));
-                    w.Flush();
+                ItemSlot bp = local.player != null ? local.player.backpackSlot : null;
+                ushort bpId; int bpPct, bpCook;
+                ReadSlotFuelForReplay(bp, out bpId, out bpPct, out bpCook);
+                WriteFuelEntry(frame, ref pos, bpId, bpPct, bpCook);
 
-                    byte[] frame = ms.ToArray();
-                    uint msElapsed = (uint)CurrentElapsedMs(RaceTimer.Instance);
-                    lock (CaptureLock)
-                    {
-                        _pendingCapturedWorld.Add(new ReplayWorldEvent { Ms = msElapsed, Frame = frame });
-                    }
+                uint msElapsed = (uint)CurrentElapsedMs(RaceTimer.Instance);
+                byte[] blk;
+                int off;
+                _worldBlockPool.Append(frame, out blk, out off);
+                lock (CaptureLock)
+                {
+                    _pendingCapturedWorld.Add(new ReplayWorldEvent { Ms = msElapsed, SharedBlock = blk, Offset = off, Length = frame.Length });
                 }
             }
             catch { }
         }
 
+        private static void WriteFuelEntry(byte[] buf, ref int pos, ushort id, int pct, int cook)
+        {
+            buf[pos] = (byte)id;
+            buf[pos + 1] = (byte)(id >> 8);
+            buf[pos + 2] = unchecked((byte)(sbyte)Mathf.Clamp(pct, -1, 100));
+            buf[pos + 3] = (byte)Mathf.Clamp(cook, 0, 12);
+            pos += 4;
+        }
+
+        // 增量追加: 新事件时间戳基本 >= 末尾, 直接追加并做局部插入排序, 绝不全表复制重建
         private void DrainCapturedWorldEvents()
         {
-            List<ReplayWorldEvent> drained = null;
+            List<ReplayWorldEvent> pending = _pendingCapturedWorld;
+            int addedCount;
             lock (CaptureLock)
             {
-                if (_pendingCapturedWorld.Count > 0)
-                {
-                    drained = new List<ReplayWorldEvent>(_pendingCapturedWorld);
-                    _pendingCapturedWorld.Clear();
-                }
+                if (pending.Count == 0) return;
+                addedCount = pending.Count;
+                for (int i = 0; i < pending.Count; i++) _worldEvents.Add(pending[i]);
+                pending.Clear();
             }
-            if (drained == null) return;
-            // 两路都按时间递增: 线性归并维持 WorldEvents 有序, 供 TryGetFuelAt 二分与回放时间轴直接使用
-            int n = _worldEvents.Count, m = drained.Count;
-            List<ReplayWorldEvent> merged = new List<ReplayWorldEvent>(n + m);
-            int ia = 0, ib = 0;
-            while (ia < n && ib < m)
+
+            // _worldEvents 前段已有序, 新追加的尾部局部插入排序维护整体 Ms 非递减 (供写盘 dt 与回放时间轴使用)
+            int start = _worldEvents.Count - addedCount;
+            for (int i = start; i < _worldEvents.Count; i++)
             {
-                if (_worldEvents[ia].Ms <= drained[ib].Ms) merged.Add(_worldEvents[ia++]);
-                else merged.Add(drained[ib++]);
+                ReplayWorldEvent cur = _worldEvents[i];
+                uint curMs = cur.Ms;
+                int j = i - 1;
+                while (j >= 0 && _worldEvents[j].Ms > curMs)
+                {
+                    _worldEvents[j + 1] = _worldEvents[j];
+                    j--;
+                }
+                _worldEvents[j + 1] = cur;
             }
-            while (ia < n) merged.Add(_worldEvents[ia++]);
-            while (ib < m) merged.Add(drained[ib++]);
-            _worldEvents = merged;
         }
 
         private static void ReadSlotFuelForReplay(ItemSlot slot, out ushort id, out int pct, out int cook)
@@ -398,7 +534,6 @@ namespace PeakCSR
                 cook = Mathf.Clamp(cv.Value, 0, 12);
         }
 
-        // 统一回放时钟: 计时器 Running/Finished 用计时器累计毫秒; 起跑前统一钳到 0 (避免墙钟起点与 Splits 不一致)
         private long CurrentElapsedMs(RaceTimer rt)
         {
             if (rt != null && (rt.State == TimerState.Running || rt.State == TimerState.Finished))
@@ -406,32 +541,226 @@ namespace PeakCSR
             return 0L;
         }
 
+        private readonly byte[] _encodeScratch = new byte[164];
+        private readonly byte[] _varintScratch = new byte[5];
+
+        private static readonly CharacterAfflictions.STATUSTYPE[] StatusTypes = (CharacterAfflictions.STATUSTYPE[])Enum.GetValues(typeof(CharacterAfflictions.STATUSTYPE));
+        private static readonly int[] AnimFloatHashes = { Animator.StringToHash("Input X"), Animator.StringToHash("Input Y"), Animator.StringToHash("Velocity Y"), Animator.StringToHash("Velocity Z"), Animator.StringToHash("Look X"), Animator.StringToHash("Look Y") };
+        private static readonly int[] AnimBoolHashes = { Animator.StringToHash("Is Grounded"), Animator.StringToHash("Sprint"), Animator.StringToHash("Crouch"), Animator.StringToHash("Climb Surface"), Animator.StringToHash("Climb Rope"), Animator.StringToHash("Hang"), Animator.StringToHash("Is Sliding"), Animator.StringToHash("InWater") };
+
+        // 与 LiveFrame.SampleLocal(withGhostFields=true) 逐字段等价, 复用 LiveState 与临时缓冲实现零堆分配
+        private LiveState SampleLiveInto(uint elapsed, RaceInfo race, bool withPose)
+        {
+            LiveState s = _sampleState;
+            if (s == null)
+            {
+                s = _sampleState = new LiveState();
+                s.Belt = new ushort[3] { 0xFFFF, 0xFFFF, 0xFFFF };
+                s.Pack = new ushort[4] { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
+            }
+            s.TimeMs = elapsed;
+            s.Progress = (ushort)Mathf.Clamp(Mathf.RoundToInt(ReadProgress() * 65535f), 0, 65535);
+            s.State = LiveFrame.StateCode(ReadParticipantState(race));
+            s.Rank = (byte)Mathf.Clamp(ReadParticipantRank(race), 0, 255);
+
+            try
+            {
+                Character c = Character.localCharacter;
+                if (c != null)
+                {
+                    s.Stamina = ToBarByte(c.data != null ? c.data.currentStamina : 0f);
+                    s.ExtraStamina = ToBarByte(c.data != null ? c.data.extraStamina : 0f);
+                    CharacterAfflictions aff = c.refs != null ? c.refs.afflictions : null;
+                    int sc = GhostStateTrack.StatusCount;
+                    for (int i = 0; i < 15; i++)
+                    {
+                        float st = (aff != null && i < sc) ? aff.GetCurrentStatus((CharacterAfflictions.STATUSTYPE)i) : 0f;
+                        s.Status[i] = ToBarByte(st);
+                    }
+                    // 石化独立存于 CharacterData.petrifyAmount (0..100), currentStatuses[13] 恒为 0
+                    if (c.data != null)
+                        s.Status[13] = (byte)Mathf.Clamp(Mathf.RoundToInt((float)c.data.petrifyAmount * 2.55f), 0, 255);
+                    byte flags = 0;
+                    if (c.infiniteStam) flags |= 1;
+                    if (c.data != null && (_isInvincibleRef != null ? _isInvincibleRef(c.data) : ReadInvincible(c.data))) flags |= 2;
+                    if (aff != null && !aff.canGetHungry) flags |= 4;
+                    if (ReviveController.KnockedOut) flags |= 8;
+                    MountainProgressHandler mph = MountainProgressHandler.Instance;
+                    if (mph != null) flags |= (byte)(Mathf.Clamp(mph.maxProgressPointReached, 0, 15) << 4);
+                    s.Flags = flags;
+                    s.Item = c.data != null && c.data.currentItem != null ? c.data.currentItem.itemID : (ushort)0xFFFF;
+
+                    Player pl = c.player;
+                    for (int i = 0; i < 3; i++)
+                        s.Belt[i] = (pl != null && pl.itemSlots != null && i < pl.itemSlots.Length) ? SlotItemId(pl.itemSlots[i]) : (ushort)0xFFFF;
+                    BackpackSlot bp = pl != null ? pl.backpackSlot : null;
+                    s.BackpackType = bp != null ? (byte)(int)bp.backpackType : (byte)0;
+                    s.Pack[0] = s.Pack[1] = s.Pack[2] = s.Pack[3] = 0xFFFF;
+                    if (bp != null && (int)bp.backpackType != 0)
+                    {
+                        s.Pack[0] = SlotItemId(bp);
+                        s.BackpackSlots = ReadBackpackSlotCount(c, (int)bp.backpackType);
+                        BackpackData bd;
+                        if (bp.data != null && bp.data.TryGetDataEntry<BackpackData>(DataEntryKey.BackpackData, out bd) && bd != null && bd.itemSlots != null)
+                        {
+                            for (int i = 0; i < 4 && i < bd.itemSlots.Length; i++) s.Pack[i] = SlotItemId(bd.itemSlots[i]);
+                        }
+                    }
+                    else
+                    {
+                        s.BackpackSlots = 0;
+                    }
+
+                    Camera main = ResolveMainCamera();
+                    Vector3 camPos = main != null ? main.transform.position : Vector3.zero;
+                    s.Position = main != null ? camPos + Vector3.down * 0.8f : Vector3.zero;
+                    Vector2 look = c.data != null ? c.data.lookValues : Vector2.zero;
+                    s.LookYaw = (ushort)(Mathf.Repeat(look.x, 360f) / 360f * 65536f % 65536f);
+                    s.LookPitch = (short)Mathf.Clamp(Mathf.RoundToInt(look.y * 100f), -9000, 9000);
+
+                    if (withPose && main != null)
+                    {
+                        SamplePoseIntoZeroAlloc(s.Position, s.Pose);
+                        s.PoseUpdated = s.Pose != null && !GhostPose.IsEmpty(s.Pose);
+                    }
+                    else
+                    {
+                        if (_lastSentState != null && _lastSentState.Pose != null) Buffer.BlockCopy(_lastSentState.Pose, 0, s.Pose, 0, 74);
+                        s.PoseUpdated = _lastSentState != null && _lastSentState.PoseUpdated;
+                    }
+
+                    Vector3? hold = GhostItemHold.MeasureLocalHold();
+                    if (hold.HasValue)
+                    {
+                        s.HoldX = ToCm(hold.Value.x);
+                        s.HoldY = ToCm(hold.Value.y);
+                        s.HoldZ = ToCm(hold.Value.z);
+                    }
+
+                    Animator anim = c.refs != null ? c.refs.animator : null;
+                    if (anim != null)
+                    {
+                        if (_animScratch == null) _animScratch = new float[14];
+                        for (int i = 0; i < 6; i++) _animScratch[i] = anim.GetFloat(AnimFloatHashes[i]);
+                        for (int i = 0; i < 8; i++) _animScratch[6 + i] = anim.GetBool(AnimBoolHashes[i]) ? 1f : 0f;
+                        GhostAnimParams.EncodeSampleInto(_animScratch, s.Anim, 0);
+                    }
+                }
+            }
+            catch { }
+            return s;
+        }
+
+        private static bool ReadInvincible(CharacterData d)
+        {
+            if (_isInvincibleRef == null)
+            {
+                try { _isInvincibleRef = AccessTools.FieldRefAccess<CharacterData, bool>("isInvincible"); } catch { }
+                try { _isInvincibleMilkRef = AccessTools.FieldRefAccess<CharacterData, bool>("isInvincibleMilk"); } catch { }
+            }
+            return (_isInvincibleRef != null && _isInvincibleRef(d));
+        }
+
+        private static ushort SlotItemId(ItemSlot slot)
+        {
+            return slot != null && slot.prefab != null ? slot.prefab.itemID : (ushort)0xFFFF;
+        }
+
+        private static byte ToBarByte(float v)
+        {
+            return (byte)Mathf.Clamp(Mathf.RoundToInt(v * 255f), 0, 255);
+        }
+
+        private static byte ReadBackpackSlotCount(Character c, int type)
+        {
+            if (type == 4) return 0;
+            try
+            {
+                BackpackOnBackVisuals vis = c.refs != null && c.refs.backpackHandler != null ? c.refs.backpackHandler.activeBackpackVisuals : null;
+                if (vis != null && vis.slotCount > 0) return (byte)Mathf.Min(vis.slotCount, 4);
+            }
+            catch { }
+            return 4;
+        }
+
+        // 与 GhostPose.SampleLocal 压缩格式逐字节一致, 但不做 17 个 float[4] 分配
+        private static bool SamplePoseIntoZeroAlloc(Vector3 reference, byte[] target)
+        {
+            Character c = Character.localCharacter;
+            if (c == null || c.refs == null || c.refs.ragdoll == null || target == null || target.Length < 74) return false;
+            Dictionary<BodypartType, Bodypart> partDict = c.refs.ragdoll.partDict;
+            Bodypart hip;
+            if (partDict == null || !partDict.TryGetValue(BodypartType.Hip, out hip) || hip == null) return false;
+
+            Transform t = hip.transform;
+            Quaternion rot = t.rotation;
+            Vector3 delta = t.position - reference;
+            WriteShortLE(target, 0, (short)Mathf.Clamp(Mathf.RoundToInt(delta.x * 1000f), -32767, 32767));
+            WriteShortLE(target, 2, (short)Mathf.Clamp(Mathf.RoundToInt(delta.y * 1000f), -32767, 32767));
+            WriteShortLE(target, 4, (short)Mathf.Clamp(Mathf.RoundToInt(delta.z * 1000f), -32767, 32767));
+            WriteQuatPacked(target, 6, rot);
+            Quaternion inv = Quaternion.Inverse(rot);
+            for (int i = 1; i < GhostPose.Parts.Length; i++)
+            {
+                Bodypart bp;
+                Quaternion q = partDict.TryGetValue(GhostPose.Parts[i], out bp) && bp != null ? inv * bp.transform.rotation : Quaternion.identity;
+                WriteQuatPacked(target, 6 + 4 * i, q);
+            }
+            return true;
+        }
+
+        private static void WriteShortLE(byte[] dst, int off, short v)
+        {
+            dst[off] = (byte)(v & 0xFF);
+            dst[off + 1] = (byte)((v >> 8) & 0xFF);
+        }
+
+        private static void WriteQuatPacked(byte[] target, int offset, Quaternion q)
+        {
+            q = Quaternion.Normalize(q);
+            float a0 = q.x, a1 = q.y, a2 = q.z, a3 = q.w;
+            int maxIdx = 0;
+            if (Mathf.Abs(a1) > Mathf.Abs(a0)) maxIdx = 1;
+            if (Mathf.Abs(a2) > Mathf.Abs(maxIdx == 0 ? a0 : a1)) maxIdx = 2;
+            if (Mathf.Abs(a3) > Mathf.Abs(maxIdx == 0 ? a0 : (maxIdx == 1 ? a1 : a2))) maxIdx = 3;
+            float sign = (maxIdx == 0 ? a0 : (maxIdx == 1 ? a1 : (maxIdx == 2 ? a2 : a3))) < 0f ? -1f : 1f;
+            uint packed = (uint)(maxIdx << 30);
+            int shift = 20;
+            for (int j = 0; j < 4; j++)
+            {
+                if (j != maxIdx)
+                {
+                    float comp = j == 0 ? a0 : (j == 1 ? a1 : (j == 2 ? a2 : a3));
+                    uint n = (uint)Mathf.RoundToInt((Mathf.Clamp(comp * sign / 0.70710677f, -1f, 1f) + 1f) * 0.5f * 1023f);
+                    packed |= n << shift;
+                    shift -= 10;
+                }
+            }
+            target[offset] = (byte)(packed & 0xFF);
+            target[offset + 1] = (byte)((packed >> 8) & 0xFF);
+            target[offset + 2] = (byte)((packed >> 16) & 0xFF);
+            target[offset + 3] = (byte)((packed >> 24) & 0xFF);
+        }
+
         private void SampleLiveFrame(RaceTimer rt, RaceInfo race)
         {
             uint elapsed = (uint)CurrentElapsedMs(rt);
-            bool withPose = !_hasPoseSampled || (Time.unscaledTime - _lastPoseAt) >= PoseSampleIntervalSeconds;
-            LiveState s = LiveFrame.SampleLocal(elapsed, ReadProgress(), true, ReadParticipantState(race), ReadParticipantRank(race));
-
-            if (!withPose && _lastSentState != null && s.Pose != null && _lastSentState.Pose != null)
-            {
-                Buffer.BlockCopy(_lastSentState.Pose, 0, s.Pose, 0, 74);
-            }
-            else if (withPose)
-            {
-                _lastPoseAt = Time.unscaledTime;
-            }
+            // 骨骼关键帧保持 10Hz (与 PoseSampleIntervalSeconds=0.1f 一致), 若后续调大间隔则非骨骼帧走轻量分支
+            bool withPose = !_hasPoseSampled || (Time.unscaledTime - _lastPoseAt) >= PoseSampleIntervalSeconds - 0.01f;
+            LiveState s = SampleLiveInto(elapsed, race, withPose);
+            if (withPose) _lastPoseAt = Time.unscaledTime;
             _hasPoseSampled = true;
 
+            // DiffMask 不读取 PoseUpdated, 非骨骼帧强制清掉 Pose 差分位
             int mask = LiveFrame.DiffMask(_lastSentState, s);
-            // 首帧或无变化但跨秒时也落一条纯 Time 帧, 保证解码后的时间戳严格随时间递增
-            if (mask == 0 && (_states.Count == 0 || elapsed - _states[_states.Count - 1].TimeMs >= 1000u)) mask |= 1;
+            if (!withPose) mask &= ~0x2000;
+            if (mask == 0 && (_recordedFrameCount == 0 || elapsed - LastRecordedFrameMs >= 1000u)) mask |= 1;
             if (mask == 0) return;
 
             int recLen = LiveFrame.Write(_encodeScratch, 1, mask, s);
 
-            uint prevMs = _states.Count == 0 ? 0u : _states[_states.Count - 1].TimeMs;
-            uint dt = _states.Count == 0 ? elapsed : (s.TimeMs >= prevMs ? s.TimeMs - prevMs : 0u);
-            // 手写 varuint dt (1~3 字节), 全程 0 次 MemoryStream/前缀数组分配
+            uint prevMs = _recordedFrameCount == 0 ? 0u : LastRecordedFrameMs;
+            uint dt = _recordedFrameCount == 0 ? elapsed : (s.TimeMs >= prevMs ? s.TimeMs - prevMs : 0u);
             int p = 0;
             while (dt >= 0x80 && p < 4)
             {
@@ -441,18 +770,46 @@ namespace PeakCSR
             _varintScratch[p++] = (byte)dt;
 
             int bodyLen = recLen - 1;
-            byte[] outRec = new byte[p + bodyLen];
-            Buffer.BlockCopy(_varintScratch, 0, outRec, 0, p);
-            Buffer.BlockCopy(_encodeScratch, 1, outRec, p, bodyLen);
+            int totalRec = p + bodyLen;
+            if (_poolLength + totalRec > _rawPool.Length)
+            {
+                int newSize = Math.Max(_rawPool.Length * 2, _poolLength + totalRec + 16384);
+                Array.Resize(ref _rawPool, newSize);
+            }
+            int offset = _poolLength;
+            Buffer.BlockCopy(_varintScratch, 0, _rawPool, offset, p);
+            Buffer.BlockCopy(_encodeScratch, 1, _rawPool, offset + p, bodyLen);
+            _poolLength += totalRec;
+            _frameOffsets.Add(offset);
+            _frameMs.Add(elapsed);
 
-            LiveState snap = s.Copy();
-            snap.PoseUpdated = s.Pose != null && !GhostPose.IsEmpty(s.Pose);
-            _states.Add(snap);
-            _records.Add(outRec);
-            _lastSentState = s;
+            _recordedFrameCount++;
+            _lastRecordedState = s.State;
+            LastRecordedFrameMs = elapsed;
+            if (_lastSentState == null) _lastSentState = new LiveState();
+            CopyLiveState(s, _lastSentState);
         }
-        private readonly byte[] _encodeScratch = new byte[164];
-        private readonly byte[] _varintScratch = new byte[5];
+
+        private static void CopyLiveState(LiveState src, LiveState dst)
+        {
+            dst.TimeMs = src.TimeMs; dst.Progress = src.Progress; dst.Position = src.Position;
+            Buffer.BlockCopy(src.Anim, 0, dst.Anim, 0, 11);
+            dst.Stamina = src.Stamina; dst.ExtraStamina = src.ExtraStamina;
+            Buffer.BlockCopy(src.Status, 0, dst.Status, 0, 15);
+            dst.Flags = src.Flags; dst.Item = src.Item; dst.BackpackType = src.BackpackType; dst.BackpackSlots = src.BackpackSlots;
+            Array.Copy(src.Belt, dst.Belt, 3); Array.Copy(src.Pack, dst.Pack, 4);
+            dst.State = src.State; dst.Rank = src.Rank; dst.LookYaw = src.LookYaw; dst.LookPitch = src.LookPitch;
+            dst.HoldX = src.HoldX; dst.HoldY = src.HoldY; dst.HoldZ = src.HoldZ;
+            if (dst.Pose.Length < 74) dst.Pose = new byte[74];
+            Buffer.BlockCopy(src.Pose, 0, dst.Pose, 0, 74);
+            dst.PoseUpdated = src.PoseUpdated;
+        }
+
+        private static sbyte ToCm(float m)
+        {
+            int n = Mathf.Clamp(Mathf.RoundToInt(m * 100f), -127, 127);
+            return (sbyte)(n == 0 ? 1 : n);
+        }
 
         private static float ReadProgress()
         {
@@ -487,39 +844,23 @@ namespace PeakCSR
             return null;
         }
 
-        private void WriteCheckpointAsync()
+        private string CaptureLookCached()
         {
-            if (_meta == null || _states.Count < 2) return;
-            // 主线程构造不可变快照包, 序列化与文件 IO 交给后台线程
-            ReplayPackage snapshot;
-            try
+            if (string.IsNullOrEmpty(_cachedLookData))
             {
-                DrainCapturedWorldEvents();
-                snapshot = BuildPackage("recording");
+                try { _cachedLookData = GhostAppearance.CaptureLocal()?.Encode(); } catch { }
             }
-            catch { return; }
-
-            string dir = CheckpointDir();
-            string safeKey = SafeFileName(_meta.MatchKey);
-            Task.Run(() =>
-            {
-                try
-                {
-                    byte[] body = snapshot.SerializeBody();
-                    Directory.CreateDirectory(dir);
-                    string tmp = Path.Combine(dir, safeKey + ".ckpt.tmp");
-                    File.WriteAllBytes(tmp, body);
-                    string dst = Path.Combine(dir, safeKey + ".ckpt");
-                    if (File.Exists(dst)) File.Replace(tmp, dst, null);
-                    else File.Move(tmp, dst);
-                }
-                catch (Exception ex)
-                {
-                    if (DiagOnce.First("replay.rec.ckpt"))
-                        PcsrLog.LogWarning("[PeakCSR] 回放 checkpoint 后台写盘失败: " + ex.Message);
-                }
-            });
+            return _cachedLookData ?? "";
         }
+
+        private void FlushCheckpointIncremental()
+        {
+            if (!_recording || _checkpointWriter == null || _recordedFrameCount < 2) return;
+            DrainCapturedWorldEvents();
+            _checkpointWriter.FlushDelta(this, _rawPool, _poolLength, _frameOffsets, _frameMs, _worldEvents);
+        }
+
+        private uint LastRecordedFrameMs { get; set; }
 
         internal static string CheckpointDir()
         {
@@ -542,14 +883,15 @@ namespace PeakCSR
             return sb.ToString();
         }
 
-        private ReplayPackage BuildPackage(string endReason)
+        // 主线程只构造轻量快照: 一次精确长度的池拷贝 + 引用列表拷贝, 不在主线程压缩/编码
+        private ReplayPackage BuildPackage(string endReason, bool refreshLook = true, bool copyWorldEvents = true)
         {
             DrainCapturedWorldEvents();
             ReplayMeta metaSnap = _meta.Clone();
+            ApplySettledOutcomeToMeta(metaSnap);
             string myId = metaSnap.Player1SteamId;
             string myName = metaSnap.Player1Name;
-            string look = null;
-            try { look = GhostAppearance.CaptureLocal()?.Encode(); } catch { }
+            string look = refreshLook ? CaptureLookCached() : (_cachedLookData ?? "");
             bool summited = false;
 
             List<ReplaySplit> splits = new List<ReplaySplit>();
@@ -589,17 +931,18 @@ namespace PeakCSR
             }
             catch { }
 
-            List<LiveState> statesSnap = new List<LiveState>(_states);
-            List<byte[]> recordsSnap = new List<byte[]>(_records);
-            List<ReplayWorldEvent> worldSnap = new List<ReplayWorldEvent>(_worldEvents);
+            byte[] poolSnap = new byte[_poolLength];
+            if (_poolLength > 0) Buffer.BlockCopy(_rawPool, 0, poolSnap, 0, _poolLength);
+            int[] offsetsSnap = _frameOffsets.ToArray();
+            uint[] frameMsSnap = _frameMs.ToArray();
+            List<ReplayWorldEvent> worldSnap = new List<ReplayWorldEvent>(copyWorldEvents ? _worldEvents.Count : 0);
+            if (copyWorldEvents) worldSnap.AddRange(_worldEvents);
 
-            // 封顶 DurationMs 到最后一帧时间, 防止 DNF 死亡时长或误结算值虚增轨道总长
-            long lastFrameMs = statesSnap.Count > 0 ? statesSnap[statesSnap.Count - 1].TimeMs : 0;
+            long lastFrameMs = frameMsSnap.Length > 0 ? frameMsSnap[frameMsSnap.Length - 1] : 0;
             if (metaSnap.DurationMs <= 0 || metaSnap.DurationMs > lastFrameMs + 3000)
                 metaSnap.DurationMs = lastFrameMs;
 
-            // 真完赛判定: 会话 SelfPeakMs > 0, 或最后一帧服务端状态已是 finished(4); DNF/早退一律不标 summit
-            if (!summited && statesSnap.Count > 0 && statesSnap[statesSnap.Count - 1].State == 4) summited = true;
+            if (!summited && _recordedFrameCount > 0 && _lastRecordedState == LiveFrame.StateCode("finished")) summited = true;
             if (!summited && RaceService.Instance != null && RaceService.Instance.CurrentRace != null)
             {
                 RaceParticipant me = FindSelf(RaceService.Instance.CurrentRace);
@@ -612,18 +955,96 @@ namespace PeakCSR
             {
                 SteamId = myId,
                 PlayerName = myName,
-                LookData = look ?? "",
+                LookData = look,
                 EndReason = summited ? "summit" : (string.IsNullOrEmpty(endReason) ? "dnf" : endReason),
                 TotalMs = effectiveEndMs,
                 MatchStartAtUnixMs = metaSnap.MatchStartAtUnixMs,
                 Splits = splits,
                 WorldEvents = worldSnap
             };
-            track.SetRecordedFrames(statesSnap, recordsSnap);
+            track.SetRecordedPoolSnapshot(poolSnap, offsetsSnap, frameMsSnap, null);
 
             ReplayPackage pkg = new ReplayPackage { Meta = metaSnap };
             pkg.Tracks.Add(track);
             return pkg;
+        }
+
+        private void ApplySettledOutcomeToMeta(ReplayMeta metaSnap)
+        {
+            if (metaSnap == null) return;
+            try
+            {
+                MatchCoordinator mc = MatchCoordinator.Instance;
+                MatchSession session = mc != null ? mc.CurrentSession : null;
+                if (session != null && string.Equals(session.InviteCode ?? "", metaSnap.InviteCode ?? "", StringComparison.OrdinalIgnoreCase)
+                    && (session.State == CsMatchState.Finished || session.MatchVoided))
+                {
+                    if (session.MatchVoided || session.SettledEndReason == "void")
+                    {
+                        metaSnap.IsVoid = true;
+                        metaSnap.WinnerSteamId = "";
+                        return;
+                    }
+                    if (!string.IsNullOrEmpty(session.SettledWinnerSteamId))
+                    {
+                        metaSnap.IsVoid = false;
+                        metaSnap.WinnerSteamId = session.SettledWinnerSteamId;
+                        return;
+                    }
+                }
+
+                // 归档里已有本局最终战报时优先用归档 (覆盖重赛同房号旧结论的边界情况以 session 为准, 上面已先取 session)
+                if (LocalReportArchive.Instance != null && LocalReportArchive.Instance.EnsureLoaded())
+                {
+                    CsrReportLookup lookup = LocalReportArchive.Instance.TryFind(metaSnap.InviteCode, metaSnap.Seed);
+                    if (lookup.Found && lookup.Data != null)
+                    {
+                        if (lookup.Data.IsVoid)
+                        {
+                            metaSnap.IsVoid = true;
+                            metaSnap.WinnerSteamId = "";
+                        }
+                        else if (lookup.Data.IWon)
+                        {
+                            metaSnap.IsVoid = false;
+                            metaSnap.WinnerSteamId = metaSnap.Player1SteamId;
+                        }
+                        else if (session != null && !string.IsNullOrEmpty(session.OpponentSteamId))
+                        {
+                            metaSnap.IsVoid = false;
+                            metaSnap.WinnerSteamId = session.OpponentSteamId;
+                        }
+                        else if (lookup.Data != null)
+                        {
+                            string oppId = ResolveOpponentIdFromHistory(metaSnap.InviteCode, metaSnap.Seed);
+                            if (!string.IsNullOrEmpty(oppId))
+                            {
+                                metaSnap.IsVoid = false;
+                                metaSnap.WinnerSteamId = oppId;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static string ResolveOpponentIdFromHistory(string inviteCode, int seed)
+        {
+            try
+            {
+                LadderSyncService svc = LadderSyncService.Instance;
+                IReadOnlyList<CsrHistoryEntry> hist = svc != null ? svc.History : null;
+                if (hist != null)
+                {
+                    for (int i = 0; i < hist.Count; i++)
+                        if (hist[i] != null && string.Equals(hist[i].InviteCode, inviteCode, StringComparison.OrdinalIgnoreCase)
+                            && (hist[i].Seed == seed || hist[i].Seed == 0))
+                            return hist[i].OpponentSteamId ?? "";
+                }
+            }
+            catch { }
+            return "";
         }
 
         private void StopAndSeal(bool save, string reason)
@@ -631,17 +1052,29 @@ namespace PeakCSR
             if (!_recording) return;
             _recording = false;
             SpectatorWorldSender.LocalReplayCaptureEnabled = false;
+            ReplayIncrementalCheckpoint closePending = _checkpointWriter;
+            System.Threading.ManualResetEventSlim closeDone = closePending != null ? closePending.StopAsync(!save) : null;
+            _checkpointWriter = null;
+            _activeCheckpointPath = null;
+            ReplayHazardSampler.Reset();
+            if (_meta != null && !string.IsNullOrEmpty(_meta.MatchKey))
+                _lastSealedMatchKey = _meta.MatchKey;
 
             ReplayPackage pkg = null;
             string ckptDir = CheckpointDir();
             string matchKeyForCkpt = _meta != null ? _meta.MatchKey : "";
+            string existingLibPath = null;
 
             try
             {
                 DrainCapturedWorldEvents();
-                if (save && _states.Count >= 2 && _meta != null)
+                if (save && _recordedFrameCount >= 2 && _meta != null)
                 {
-                    pkg = BuildPackage(reason);
+                    CaptureLookCached();
+                    pkg = BuildPackage(reason, false);
+                    // 在主线程查索引拿到旧文件路径, 后台合并时无需访问 Entries
+                    ReplayLocalLibrary.Entry existing = ReplayLocalLibrary.Find(_meta.MatchKey);
+                    if (existing != null) existingLibPath = existing.FullPath;
                 }
             }
             catch (Exception ex)
@@ -650,8 +1083,11 @@ namespace PeakCSR
             }
             finally
             {
-                _states.Clear();
-                _records.Clear();
+                _recordedFrameCount = 0;
+                _lastRecordedState = 0xFF;
+                _poolLength = 0;
+                _frameOffsets.Clear();
+                _frameMs.Clear();
                 _worldEvents.Clear();
                 lock (CaptureLock) { _pendingCapturedWorld.Clear(); }
                 _finishedObservedAt = -1f;
@@ -659,24 +1095,37 @@ namespace PeakCSR
 
             if (pkg == null) return;
 
-            // 后台线程做 GZip 压缩、本地库合并落盘与上传队列落盘, 避免 25 分钟轨迹在主线程压缩造成数秒卡死
+            // 压缩/本地库合并/文件写入/上传队列落盘全部放后台; 主线程回调只做内存索引与索引 JSON 更新
             long trackEndMs = pkg.Meta != null ? pkg.Meta.DurationMs : 0;
             string sid = pkg.Meta != null ? pkg.Meta.Player1SteamId : "";
             string mk = pkg.Meta != null ? pkg.Meta.MatchKey : "";
+            int frameCount = pkg.Tracks.Count > 0 ? pkg.Tracks[0].FrameCount : 0;
+            string prevPath = existingLibPath;
+
             Task.Run(() =>
             {
                 try
                 {
+                    // 后台线程先等关闭指令执行完毕(此前所有增量已按 FIFO 落盘), 再合并/封装与清理临时文件
+                    closeDone?.Wait(3000);
                     byte[] fileBytes = pkg.SerializeToFileBytes();
-                    // 本地库落盘涉及共享静态索引, 通过主线程排队执行避免并发改 Entries
+                    ReplayLocalLibrary.PreparedLibrarySave prepared =
+                        ReplayLocalLibrary.PrepareOwnTrackOnBackground(pkg, fileBytes, prevPath);
+                    ReplayUploadQueue.EnqueueWithMeta(mk, sid, fileBytes, trackEndMs, frameCount);
+                    string ckpt = Path.Combine(ckptDir, SafeFileName(matchKeyForCkpt) + ".ckpt");
+                    try { if (File.Exists(ckpt)) File.Delete(ckpt); } catch { }
+
                     UnityMainThreadDispatcher.Enqueue(() =>
                     {
-                        try { ReplayLocalLibrary.SaveOwnTrackToLibrary(pkg); }
-                        catch (Exception ex) { PcsrLog.LogWarning("[PeakCSR] 保存本机回放到本地库失败: " + ex.Message); }
-                        ReplayUploadQueue.EnqueueWithMeta(mk, sid, fileBytes, trackEndMs);
-                        string ckpt = Path.Combine(ckptDir, SafeFileName(matchKeyForCkpt) + ".ckpt");
-                        try { if (File.Exists(ckpt)) File.Delete(ckpt); } catch { }
-                        PcsrLog.LogInfo("[PeakCSR] 本局回放已封装 (" + (fileBytes.Length / 1024) + " KB)，已保存并入上传队列。");
+                        try
+                        {
+                            ReplayLocalLibrary.CommitPreparedOwnTrackOnMainThread(prepared);
+                            PcsrLog.LogInfo("[PeakCSR] 本局回放已封装 (" + (fileBytes.Length / 1024) + " KB)，已保存并入上传队列。");
+                        }
+                        catch (Exception ex)
+                        {
+                            PcsrLog.LogWarning("[PeakCSR] 提交本地回放索引失败: " + ex.Message);
+                        }
                     });
                 }
                 catch (Exception ex)
@@ -688,27 +1137,21 @@ namespace PeakCSR
 
         private void OnApplicationQuit()
         {
-            // 退出游戏时后台线程可能来不及跑完, 这里同步走一次轻量封口 (无后台任务可依赖)
-            if (!_recording || _states.Count < 2 || _meta == null) { _recording = false; return; }
+            if (!_recording || _recordedFrameCount < 2 || _meta == null)
+            {
+                _recording = false;
+                if (_checkpointWriter != null) { _checkpointWriter.Stop(true); _checkpointWriter = null; }
+                return;
+            }
             _recording = false;
             SpectatorWorldSender.LocalReplayCaptureEnabled = false;
             try
             {
-                DrainCapturedWorldEvents();
-                WriteEmergencyQuitBody();
+                // 已持久化的增量流直接留给启动时 RecoverStaleCheckpoints 恢复, 不再主线程全量序列化写盘
+                FlushCheckpointIncremental();
+                if (_checkpointWriter != null) { _checkpointWriter.Stop(false); _checkpointWriter = null; }
             }
             catch { }
-        }
-
-        private void WriteEmergencyQuitBody()
-        {
-            // 退出时只写未压缩 body 到 checkpoint, 下次启动由 RecoverStaleCheckpoints 恢复, 零 GZip 耗时
-            ReplayPackage pkg = BuildPackage("quit");
-            byte[] body = pkg.SerializeBody();
-            string dir = CheckpointDir();
-            Directory.CreateDirectory(dir);
-            string dst = Path.Combine(dir, SafeFileName(_meta.MatchKey) + ".ckpt");
-            File.WriteAllBytes(dst, body);
         }
 
         private void OnDestroy()
@@ -716,7 +1159,6 @@ namespace PeakCSR
             SpectatorWorldSender.LocalReplayCaptureEnabled = false;
             StopAndSeal(true, "destroy");
         }
-
     }
 
     // 极轻量的主线程回调队列: 供后台压缩完成后回主线程安全改本地库索引/上传队列
@@ -725,7 +1167,6 @@ namespace PeakCSR
         private static readonly Queue<Action> Queue = new Queue<Action>();
         private static UnityMainThreadDispatcher _instance;
 
-        // 只能在主线程调用 (Plugin.Awake / ReplayRecorderDriver.OnEnable): 预先创建常驻 Dispatcher
         public static void EnsureCreatedOnMainThread()
         {
             if (_instance != null) return;
@@ -741,14 +1182,12 @@ namespace PeakCSR
             }
         }
 
-        // 线程安全入队: 绝不在这里 new GameObject / AddComponent (后台线程调用会抛 UnityException)
         public static void Enqueue(Action a)
         {
             if (a == null) return;
             lock (Queue) { Queue.Enqueue(a); }
         }
 
-        // 双保险主线程排空入口 (由常驻 ReplayRecorderDriver.Update 与自身 Update 调用, 幂等安全)
         public static void PumpOnMainThread()
         {
             while (true)
