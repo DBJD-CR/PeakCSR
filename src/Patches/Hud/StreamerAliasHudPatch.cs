@@ -51,10 +51,10 @@ namespace PeakCSR
             }
         }
 
-        // 参赛端与观战端都要脱敏: 观战是主播最常用的场景
+        // 参赛端与观战端都要脱敏: 观战是主播最常用的场景; 回放中不启用主播别名
         public static bool ShouldAlias()
         {
-            return Enabled && PcsrLiveRaceGate.IsPcsrRoom();
+            return Enabled && PcsrLiveRaceGate.IsPcsrRoom() && !ReplayPlaybackService.Active;
         }
 
         // 按选手身份取别名; 反查不到 SteamId 时退化为按名字做种子
@@ -144,7 +144,15 @@ namespace PeakCSR
         {
             if (string.IsNullOrEmpty(name)) return true;
             string self = SelfName();
-            return self.Length > 0 && string.Equals(name, self, StringComparison.Ordinal);
+            if (self.Length > 0 && string.Equals(name, self, StringComparison.Ordinal)) return true;
+            // 本机 PCSR 昵称也应视为本人名, 避免合成 RaceInfo 把参与者名字替换后失配
+            string myId = PcsrLiveRaceGate.SelfSteamId;
+            if (!string.IsNullOrEmpty(myId))
+            {
+                string myNick = PcsrDisplayName.Lookup(myId);
+                if (!string.IsNullOrEmpty(myNick) && string.Equals(name, myNick, StringComparison.Ordinal)) return true;
+            }
+            return false;
         }
 
         // 该名字是否属于本机玩家 (自己那一行不该被改成别名, 也不该被当成对手)
@@ -295,6 +303,13 @@ namespace PeakCSR
             if (string.IsNullOrEmpty(name)) return name;
             try
             {
+                // 本人名(Steam名或PCSR昵称)直接优先返回 PCSR 昵称
+                if (IsSelfName(name))
+                {
+                    string selfNick = SelfNickname();
+                    if (!string.IsNullOrEmpty(selfNick)) return selfNick;
+                }
+
                 RaceInfo race = PcsrLiveRaceGate.CurrentRace;
                 if (race == null) return name;
                 List<RaceParticipant> list = race.Participants;
@@ -302,16 +317,14 @@ namespace PeakCSR
                 {
                     RaceParticipant p = list[i];
                     if (p == null || p.IsSpectator) continue;
-                    if (IsSelfParticipant(p)) continue;
-
                     EnsureNickname(p.SteamId);
-                    string display = PreferredName(p);
-                    if (string.Equals(display, name, StringComparison.Ordinal)) return display;
-                    if (!string.IsNullOrEmpty(p.PlayerName)
-                        && string.Equals(p.PlayerName, name, StringComparison.Ordinal))
-                    {
-                        return display;
-                    }
+                    string nick = PcsrDisplayName.Lookup(p.SteamId);
+                    if (string.IsNullOrEmpty(nick)) continue;
+                    if (string.Equals(name, nick, StringComparison.Ordinal)) return nick;
+                    string rawSteam = RawSteamNameOf(p);
+                    if (!string.IsNullOrEmpty(rawSteam) && string.Equals(name, rawSteam, StringComparison.Ordinal))
+                        return nick;
+                    if (string.Equals(name, p.PlayerName, StringComparison.Ordinal)) return nick;
                 }
             }
             catch
@@ -357,6 +370,25 @@ namespace PeakCSR
             return name;
         }
 
+        // 取参与者原始 Steam 名 (回放时合成 Participant.PlayerName 可能被我们改成 PCSR 昵称)
+        public static string RawSteamNameOf(RaceParticipant p)
+        {
+            if (p == null) return "";
+            try
+            {
+                if (ReplayPlaybackService.Active && ReplayPlaybackService.Instance != null
+                    && ReplayPlaybackService.Instance.Tracks != null)
+                {
+                    var tracks = ReplayPlaybackService.Instance.Tracks;
+                    for (int i = 0; i < tracks.Count; i++)
+                        if (tracks[i] != null && string.Equals(tracks[i].SteamId, p.SteamId, StringComparison.Ordinal))
+                            return tracks[i].PlayerName ?? "";
+                }
+            }
+            catch { }
+            return p.PlayerName ?? "";
+        }
+
         // 把一段已拼好的文本里的对手真名换掉 (计时卡这类场景)
         //
         // 两步: 先把 Steam 名换成 PCSR 昵称, 再(主播模式下)把昵称换成别名
@@ -375,7 +407,7 @@ namespace PeakCSR
                     if (IsSelfParticipant(p))
                     {
                         // 自己的名字也要换成 PCSR 昵称, 只是不参与主播脱敏
-                        string selfSteamName = p.PlayerName;
+                        string selfSteamName = RawSteamNameOf(p);
                         string selfNick = SelfNickname();
                         if (!string.IsNullOrEmpty(selfSteamName) && selfSteamName.Length >= 2
                             && !string.IsNullOrEmpty(selfNick)
@@ -387,8 +419,9 @@ namespace PeakCSR
                     }
 
                     EnsureNickname(p.SteamId);
-                    string steamName = p.PlayerName;
-                    string display = PreferredName(p);
+                    string steamName = RawSteamNameOf(p);
+                    string nick = PcsrDisplayName.Lookup(p.SteamId);
+                    string display = !string.IsNullOrEmpty(nick) ? nick : steamName;
 
                     // 昵称替换: 文本里出现的是 Steam 名
                     if (!string.IsNullOrEmpty(steamName) && steamName.Length >= 2
@@ -420,8 +453,8 @@ namespace PeakCSR
         {
             try
             {
-                if (!PcsrLiveRaceGate.IsPcsrRoom()) return;
-                // 先做昵称替换 (PCSR 房内所有玩家, 包含自己), 主播模式别名在此之上再覆盖
+                if (!PcsrLiveRaceGate.IsPcsrRoom() && !ReplayPlaybackService.Active) return;
+                // 先做昵称替换 (PCSR 房内与回放中所有玩家, 包含自己), 主播模式别名在此之上再覆盖
                 bool self = HudAlias.IsSelfName(name);
                 if (self)
                 {
@@ -456,7 +489,7 @@ namespace PeakCSR
         {
             try
             {
-                if (!PcsrLiveRaceGate.IsPcsrRoom()) return;
+                if (!PcsrLiveRaceGate.IsPcsrRoom() && !ReplayPlaybackService.Active) return;
                 bool self = HudAlias.IsSelfName(name);
                 if (self)
                 {
@@ -497,7 +530,7 @@ namespace PeakCSR
             try
             {
                 if (__instance == null) return;
-                if (!PcsrLiveRaceGate.IsPcsrRoom()) return;
+                if (!PcsrLiveRaceGate.IsPcsrRoom() && !ReplayPlaybackService.Active) return;
 
                 if (_rowsField == null)
                 {
@@ -561,12 +594,31 @@ namespace PeakCSR
             catch { }
 
             string steamName = p != null ? (p.PlayerName ?? "") : "";
-            if (steamName.Length == 0) return null;
-            if (!raw.StartsWith(steamName, StringComparison.Ordinal)) return null;
+            if (!string.IsNullOrEmpty(steamName) && !raw.StartsWith(steamName, StringComparison.Ordinal))
+                steamName = "";
+            if (string.IsNullOrEmpty(steamName))
+            {
+                // p.PlayerName 可能已被替换为 PCSR 昵称, 而 UI 行里是缓存的 Steam 名: 按 Track/缓存里的 Steam 名兜底比对
+                string steamRaw = FindRawSteamNameById(steamId);
+                if (!string.IsNullOrEmpty(steamRaw) && raw.StartsWith(steamRaw, StringComparison.Ordinal))
+                    steamName = steamRaw;
+                else return null;
+            }
 
             string display = HudAlias.DisplayNameFor(steamName, steamId);
             if (string.IsNullOrEmpty(display) || string.Equals(display, steamName, StringComparison.Ordinal))
             {
+                // p.PlayerName 已是昵称时, 仍要检查当前行里写的是不是原始 Steam 名
+                string nick = p != null ? PcsrDisplayName.Lookup(steamId) : "";
+                if (p != null && string.Equals(steamName, nick, StringComparison.Ordinal))
+                {
+                    string rawSteam = FindRawSteamNameById(steamId);
+                    if (!string.IsNullOrEmpty(rawSteam) && !string.Equals(rawSteam, steamName, StringComparison.Ordinal)
+                        && raw.StartsWith(rawSteam, StringComparison.Ordinal))
+                    {
+                        return nick + raw.Substring(rawSteam.Length);
+                    }
+                }
                 return null;
             }
 
@@ -577,6 +629,22 @@ namespace PeakCSR
             }
 
             return display + raw.Substring(steamName.Length);
+        }
+
+        private static string FindRawSteamNameById(string steamId)
+        {
+            try
+            {
+                if (ReplayPlaybackService.Active && ReplayPlaybackService.Instance != null && ReplayPlaybackService.Instance.Tracks != null)
+                {
+                    var tracks = ReplayPlaybackService.Instance.Tracks;
+                    for (int i = 0; i < tracks.Count; i++)
+                        if (tracks[i] != null && string.Equals(tracks[i].SteamId, steamId, StringComparison.Ordinal))
+                            return tracks[i].PlayerName;
+                }
+            }
+            catch { }
+            return "";
         }
     }
 
@@ -657,8 +725,8 @@ namespace PeakCSR
             try
             {
                 if (__instance == null) return;
-                // 昵称替换与主播别名都要做, 所以判据是"在 PCSR 房内"而不是"开了主播模式"
-                if (!PcsrLiveRaceGate.IsPcsrRoom()) return;
+                // 昵称替换在 PCSR 房内与回放中都生效; 主播别名由 HudAlias.ShouldAlias() 自行排除回放
+                if (!PcsrLiveRaceGate.IsPcsrRoom() && !ReplayPlaybackService.Active) return;
 
                 RaceInfo race = PcsrLiveRaceGate.CurrentRace;
                 if (race == null) return;
