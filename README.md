@@ -323,6 +323,7 @@ PCSR 采用与原版 `PEAK RANKED` 完全一致的原生视觉语言（蓝白标
 | 观战设置 | `[Spectator]` | `PlacementShowAll` | `false` | 同时显示全部选手的放置物：开启后全场显示并按选手轻微混色区分 |
 | 观战设置 | `[Spectator]` | `NumbHudMask` | `true` | 同步麻木状态屏蔽：被跟随选手处于麻木时隐藏原生体力条并显示蘑菇幻觉层 |
 | 观战设置 | `[Spectator]` | `BlindWhiteout` | `false` | 同步致盲白光效果：被跟随选手被致盲时在第一人称附着视角显示白光遮罩（自动受游戏光敏保护减弱） |
+| 回放设置 | `[Replay]` | `DefogEnabled` | `true` | 回放去雾：回放期间持续清除遮挡远景的浓雾与远山幻影；关闭可保留原生雾效 |
 | 全服聊天室 | `[ChatRoom]` | `EnableGlobalChat` | `true` | 连接全服公共聊天室，在主菜单或对局中均可与全服玩家实时聊天 |
 | 全服聊天室 | `[ChatRoom]` | `EnableGlobalChatSfx` | `true` | 大厅他人发言和高光播报播放提示音 |
 | 全服聊天室 | `[ChatRoom]` | `EnableGlobalHighlightDisplay` | `true` | 在全服频道显示高光播报 |

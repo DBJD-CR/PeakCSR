@@ -323,6 +323,7 @@ Common options are built directly into the in-game **`PCSR Manual → Mod Settin
 | Spectator Settings | `[Spectator]` | `PlacementShowAll` | `false` | Show All Racers' Placements: shows both racers' placements with slight per-slot tinting |
 | Spectator Settings | `[Spectator]` | `NumbHudMask` | `true` | Sync Numb HUD Mask: hides the native stamina bar and shows the mushroom hallucination overlay when the followed racer is Numb |
 | Spectator Settings | `[Spectator]` | `BlindWhiteout` | `false` | Sync Blind Whiteout: shows a whiteout overlay in attached first-person view when the followed racer is blinded (reduced by photosensitivity mode) |
+| Replay Settings | `[Replay]` | `DefogEnabled` | `true` | Replay Defog (Anti-Flicker): continuously clears distance fog and the fake mountain during replays; disabling it keeps native fog |
 | Global Chat | `[ChatRoom]` | `EnableGlobalChat` | `true` | Connect to the global public lobby chat channel to chat live in menus or matches |
 | Global Chat | `[ChatRoom]` | `EnableGlobalChatSfx` | `true` | Play notification sounds for other players' global messages and highlights |
 | Global Chat | `[ChatRoom]` | `EnableGlobalHighlightDisplay` | `true` | Show highlight broadcasts in the Global channel |
