@@ -44,6 +44,12 @@ namespace PeakCSR
             public string NoticeLang;
             public string FormatCache;
             public string FormatKey;
+            // 缓存命中判定的字段级快照 (避免每帧 string.Concat 拼比较键产生垃圾)
+            public int CacheKind = -1;
+            public long CacheLong;
+            public string F_SteamId, F_Name, F_Body, F_Extra, F_Lang;
+            public int F_Elo = -1;
+            public bool F_Flags, F_Hl;
         }
 
         private static readonly ConditionalWeakTable<ChatEntry, EntryMeta> Metas
@@ -531,11 +537,13 @@ namespace PeakCSR
             if (entry == null) return true;
             EntryMeta meta = GetOrCreateMeta(entry);
 
+            CsrLanguage curLang = CsrLoc.Current;
+
             if (meta.IsDivider)
             {
                 long dms = meta.HasUnixMs ? meta.UnixMs : ResolveUnixMs(entry);
-                string divKey = dms + "|" + CsrLoc.Current;
-                if (meta.FormatCache != null && meta.FormatKey == divKey)
+                if (meta.FormatCache != null && meta.CacheKind == 0
+                    && meta.CacheLong == dms && meta.F_Lang == curLang.ToString())
                 {
                     result = meta.FormatCache;
                     return false;
@@ -543,24 +551,31 @@ namespace PeakCSR
                 DateTime ddt = DateTimeOffset.FromUnixTimeMilliseconds(dms).LocalDateTime;
                 string label = CsrLoc.T("chat.date.divider",
                     ddt.Year, ddt.Month.ToString("00", CultureInfo.InvariantCulture), ddt.Day.ToString("00", CultureInfo.InvariantCulture));
-                meta.FormatKey = divKey;
+                meta.CacheKind = 0;
+                meta.CacheLong = dms;
+                meta.F_Lang = curLang.ToString();
                 meta.FormatCache = result = "<color=#8A93A5>" + Escape(label) + "</color>";
                 return false;
             }
-
-            long unixMs = ResolveUnixMs(entry);
-            string stamp = CachedStamp(unixMs);
 
             if (entry.Kind == ChatEntryKind.Player)
             {
                 string rawName = entry.Name ?? "";
                 string body = entry.Body ?? "";
-                string key = string.Concat(entry.SteamId, "|", rawName, "|", body, "|", meta.Elo, "|", meta.FromSpectator, "|", CsrLoc.Current, "|", HudAlias.Enabled);
-                if (meta.FormatCache != null && meta.FormatKey == key)
+                if (meta.FormatCache != null && meta.CacheKind == 1
+                    && meta.F_Elo == meta.Elo && meta.F_Flags == meta.FromSpectator
+                    && meta.F_Lang == curLang.ToString()
+                    && meta.F_Extra == (HudAlias.Enabled ? "1" : "0")
+                    && string.Equals(meta.F_SteamId, entry.SteamId, StringComparison.Ordinal)
+                    && string.Equals(meta.F_Name, rawName, StringComparison.Ordinal)
+                    && string.Equals(meta.F_Body, body, StringComparison.Ordinal))
                 {
                     result = meta.FormatCache;
                     return false;
                 }
+
+                long unixMs = ResolveUnixMs(entry);
+                string stamp = CachedStamp(unixMs);
 
                 string displayName = rawName;
                 try
@@ -591,19 +606,33 @@ namespace PeakCSR
                 {
                     formatted = stamp + " <color=#" + nameHex + ">" + Escape(displayName) + "</color>  <color=#" + BodyColor + ">" + body + "</color>";
                 }
-                meta.FormatKey = key;
+                meta.CacheKind = 1;
+                meta.F_Elo = meta.Elo;
+                meta.F_Flags = meta.FromSpectator;
+                meta.F_Lang = curLang.ToString();
+                meta.F_Extra = HudAlias.Enabled ? "1" : "0";
+                meta.F_SteamId = entry.SteamId;
+                meta.F_Name = rawName;
+                meta.F_Body = body;
+                meta.FormatKey = null;
                 meta.FormatCache = result = formatted;
                 return false;
             }
 
             // 系统/本地消息: 高光与公告保留自身配色, 普通系统文本里的玩家昵称再按段位色点亮
-            string lang = CsrLoc.Current.ToString();
-            string sysKey = string.Concat(entry.Body, "|", lang, "|", meta.HighlightEv != null ? 1 : 0, "|", meta.NoticeBody);
-            if (meta.FormatCache != null && meta.FormatKey == sysKey)
+            string langKey = curLang.ToString();
+            if (meta.FormatCache != null && meta.CacheKind == 2
+                && string.Equals(meta.F_Body, entry.Body, StringComparison.Ordinal)
+                && string.Equals(meta.F_Lang, langKey, StringComparison.Ordinal)
+                && string.Equals(meta.F_Extra, meta.NoticeBody, StringComparison.Ordinal)
+                && meta.F_Hl == (meta.HighlightEv != null))
             {
                 result = meta.FormatCache;
                 return false;
             }
+
+            long sysUnixMs = ResolveUnixMs(entry);
+            string sysStamp = CachedStamp(sysUnixMs);
 
             string sysBody = entry.Body ?? "";
             if (meta.HighlightEv != null)
@@ -622,8 +651,13 @@ namespace PeakCSR
             }
             // 服务端/本地系统播报一律不加粗 (圆体字体加粗后笔画粘连看不清): 统一剥除残留的 <b> 标签
             sysBody = StripBoldTags(sysBody);
-            meta.FormatKey = sysKey;
-            meta.FormatCache = result = stamp + " <color=#" + SystemColor + ">" + sysBody + "</color>";
+            meta.CacheKind = 2;
+            meta.F_Body = entry.Body;
+            meta.F_Lang = langKey;
+            meta.F_Extra = meta.NoticeBody;
+            meta.F_Hl = meta.HighlightEv != null;
+            meta.FormatKey = null;
+            meta.FormatCache = result = sysStamp + " <color=#" + SystemColor + ">" + sysBody + "</color>";
             return false;
         }
 
