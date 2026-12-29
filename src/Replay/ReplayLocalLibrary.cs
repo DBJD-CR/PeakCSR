@@ -32,6 +32,8 @@ namespace PeakCSR
             [JsonProperty("keep")] public bool Favorite;
             [JsonProperty("own")] public bool OwnRecording;
             [JsonProperty("tracks")] public int TrackCount = 1;
+            [JsonProperty("win")] public string WinnerSteamId = "";
+            [JsonProperty("void")] public bool IsVoid;
 
             [JsonIgnore] public string FullPath = "";
 
@@ -79,12 +81,16 @@ namespace PeakCSR
             get { EnsureLoaded(); return Entries; }
         }
 
+        // 供回放库 UI 闲时预热使用, 提前把本地索引与目录文件状态读进内存
+        public static void EnsureLoadedForUi() { EnsureLoaded(); }
+
         private static void EnsureLoaded()
         {
             string sid = PcsrLiveRaceGate.SelfSteamId ?? "";
             if (_loaded && string.Equals(sid, _ownerSteamId, StringComparison.Ordinal)) return;
             _ownerSteamId = sid;
             _loaded = true;
+            _byMatchKeyDirty = true;
             Entries.Clear();
             try
             {
@@ -128,28 +134,33 @@ namespace PeakCSR
             }
         }
 
-        public static Entry Find(string matchKey)
+        private static readonly Dictionary<string, Entry> ByMatchKey = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+        private static bool _byMatchKeyDirty = true;
+
+        private static void EnsureIndexMap()
         {
-            EnsureLoaded();
-            for (int i = 0; i < Entries.Count; i++)
-                if (string.Equals(Entries[i].MatchKey, matchKey, StringComparison.OrdinalIgnoreCase))
-                    return Entries[i];
-            return null;
+            if (!_byMatchKeyDirty) return;
+            _byMatchKeyDirty = false;
+            ByMatchKey.Clear();
+            for (int i = Entries.Count - 1; i >= 0; i--)
+                if (Entries[i] != null && !string.IsNullOrEmpty(Entries[i].MatchKey))
+                    ByMatchKey[Entries[i].MatchKey] = Entries[i];
         }
 
-        // 本地是否有该场完整双人包 (供远端列表一键决定是否还需下载)
+        public static Entry Find(string matchKey)
+        {
+            if (string.IsNullOrEmpty(matchKey)) return null;
+            EnsureLoaded();
+            EnsureIndexMap();
+            Entry e;
+            return ByMatchKey.TryGetValue(matchKey, out e) ? e : null;
+        }
+
+        // 本地是否有该场完整双人包: 直接读索引里的 TrackCount (Save/Merge/Load 均已维护), 滚动调用零磁盘 IO
         public static bool HasCompleteLocal(string matchKey)
         {
             Entry e = Find(matchKey);
-            if (e == null) return false;
-            if (e.TrackCount >= 2) return true;
-            try
-            {
-                if (!File.Exists(e.FullPath)) return false;
-                ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(File.ReadAllBytes(e.FullPath));
-                return pkg.Tracks.Count >= 2;
-            }
-            catch { return e.TrackCount >= 2; }
+            return e != null && e.TrackCount >= 2;
         }
 
         public static Entry SavePackage(ReplayPackage pkg, string fileNameHint, bool favorite, bool ownRecording)
@@ -221,6 +232,7 @@ namespace PeakCSR
                 FillEntry(ne, pkg, fileName, fullPath, bytes.Length, ownRecording);
                 Entries.Insert(0, ne);
             }
+            _byMatchKeyDirty = true;
 
             EnforceLimits(DefaultMaxCacheBytes);
             SaveIndex();
@@ -247,8 +259,11 @@ namespace PeakCSR
             e.DurationMs = pkg.Meta.DurationMs;
             e.MatchStartAtUnixMs = pkg.Meta.MatchStartAtUnixMs;
             e.SavedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (e.MatchStartAtUnixMs < 0) e.MatchStartAtUnixMs = 0;
             e.OwnRecording = e.OwnRecording || own;
             e.TrackCount = pkg.Tracks.Count;
+            if (!string.IsNullOrEmpty(pkg.Meta.WinnerSteamId)) e.WinnerSteamId = pkg.Meta.WinnerSteamId;
+            if (pkg.Meta.IsVoid) { e.IsVoid = true; e.WinnerSteamId = ""; }
             e.Player1SteamId = pkg.Meta.Player1SteamId;
             e.Player1Name = pkg.Meta.Player1Name;
             e.Player2SteamId = pkg.Meta.Player2SteamId;
@@ -270,6 +285,124 @@ namespace PeakCSR
             catch (Exception ex)
             {
                 PcsrLog.LogWarning("[PeakCSR] 保存本机录制回放到本地库失败: " + ex.Message);
+            }
+        }
+
+        public sealed class PreparedLibrarySave
+        {
+            public ReplayPackage Package;
+            public string MatchKey;
+            public string FullPath;
+            public string FileName;
+            public string PreviousFullPath;
+            public long SizeBytes;
+            public bool Success;
+        }
+
+        // 后台线程执行: 只做读旧档/合并/GZip压缩/原子写文件, 绝不触碰 Entries/Unity API
+        public static PreparedLibrarySave PrepareOwnTrackOnBackground(ReplayPackage pkg, byte[] compressedBytes, string existingFullPath)
+        {
+            var res = new PreparedLibrarySave { Package = pkg };
+            try
+            {
+                string matchKey = ResolveMatchKey(pkg.Meta);
+                pkg.Meta.MatchKey = matchKey;
+                if (string.IsNullOrEmpty(pkg.Meta.InviteCode) && matchKey.Contains("|"))
+                    pkg.Meta.InviteCode = matchKey.Split('|')[0];
+
+                ReplayPackage merged = pkg;
+                if (!string.IsNullOrEmpty(existingFullPath) && File.Exists(existingFullPath))
+                {
+                    try
+                    {
+                        ReplayPackage old = ReplayPackage.DeserializeFileBytes(File.ReadAllBytes(existingFullPath));
+                        merged = ReplayPackage.Merge(new[] { old, pkg });
+                        merged.Meta.MatchKey = matchKey;
+                    }
+                    catch { }
+                }
+
+                byte[] bytes = ReferenceEquals(merged, pkg) && compressedBytes != null && compressedBytes.Length > 0
+                    ? compressedBytes
+                    : merged.SerializeToFileBytes();
+
+                string packagesDir = PackagesDir;
+                string libraryDir = LibraryDir;
+                Directory.CreateDirectory(packagesDir);
+
+                string cleanName = ReplayRecorderDriver.SafeFileName(matchKey);
+                string fileName = cleanName + ".pcrep";
+                string fullPath = Path.Combine(packagesDir, fileName);
+                res.MatchKey = matchKey;
+                res.FullPath = fullPath;
+                res.FileName = fileName;
+                res.PreviousFullPath = existingFullPath;
+                res.Package = merged;
+                res.SizeBytes = bytes.Length;
+
+                string tmpPath = fullPath + ".ckptsave.tmp";
+                File.WriteAllBytes(tmpPath, bytes);
+                if (File.Exists(fullPath)) File.Replace(tmpPath, fullPath, null);
+                else File.Move(tmpPath, fullPath);
+
+                // 若旧文件路径与目标不同, 旧文件删除留到主线程索引更新时统一做 (避免误删其他条目指向的文件)
+                res.Success = true;
+            }
+            catch (Exception ex)
+            {
+                PcsrLog.LogWarning("[PeakCSR] 后台保存本机回放到本地库失败: " + ex.Message);
+            }
+            return res;
+        }
+
+        // 主线程执行: 只更新内存索引与 index.json, 零 GZip/大文件读写
+        public static void CommitPreparedOwnTrackOnMainThread(PreparedLibrarySave prepared)
+        {
+            if (prepared == null || !prepared.Success) return;
+            lock (SaveLock)
+            {
+                EnsureLoaded();
+                Entry existing = Find(prepared.MatchKey);
+                string fullPath = prepared.FullPath;
+                if (existing == null)
+                {
+                    // 同名文件属于其他 matchKey 时加哈希后缀 (与 SavePackage 行为一致)
+                    for (int i = 0; i < Entries.Count; i++)
+                    {
+                        if (string.Equals(Entries[i].FullPath, fullPath, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(Entries[i].MatchKey, prepared.MatchKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string altName = Path.GetFileNameWithoutExtension(prepared.FileName)
+                                + "_" + CloudLadderClient.ComputeSha256Hex16(prepared.MatchKey).Substring(0, 6) + ".pcrep";
+                            string altPath = Path.Combine(PackagesDir, altName);
+                            try { if (!File.Exists(altPath)) File.Move(fullPath, altPath); } catch { }
+                            fullPath = altPath;
+                            prepared.FileName = altName;
+                            break;
+                        }
+                    }
+                    var ne = new Entry();
+                    FillEntry(ne, prepared.Package, prepared.FileName, fullPath, prepared.SizeBytes, true);
+                    Entries.Insert(0, ne);
+                }
+                else
+                {
+                    FillEntry(existing, prepared.Package, prepared.FileName, fullPath, prepared.SizeBytes, true);
+                }
+
+                if (!string.IsNullOrEmpty(prepared.PreviousFullPath)
+                    && !string.Equals(prepared.PreviousFullPath, fullPath, StringComparison.OrdinalIgnoreCase)
+                    && File.Exists(prepared.PreviousFullPath))
+                {
+                    bool stillUsed = false;
+                    for (int i = 0; i < Entries.Count; i++)
+                        if (string.Equals(Entries[i].FullPath, prepared.PreviousFullPath, StringComparison.OrdinalIgnoreCase)) { stillUsed = true; break; }
+                    if (!stillUsed) { try { File.Delete(prepared.PreviousFullPath); } catch { } }
+                }
+
+                _byMatchKeyDirty = true;
+                EnforceLimits(DefaultMaxCacheBytes);
+                SaveIndex();
             }
         }
 
@@ -333,11 +466,53 @@ namespace PeakCSR
             return count;
         }
 
+        // 本地战报归档在回放封口之后才出结论时, 回填本地回放包与本地索引里的赛果 (保证本机色条与后续补传一致)
+        public static void BackfillSettledOutcome(string matchKey, string winnerSteamId, bool isVoid)
+        {
+            if (string.IsNullOrEmpty(matchKey)) return;
+            if (!isVoid && string.IsNullOrEmpty(winnerSteamId)) return;
+            EnsureLoaded();
+            string winner = isVoid ? "" : (winnerSteamId ?? "");
+            for (int i = 0; i < Entries.Count; i++)
+            {
+                Entry e = Entries[i];
+                if (!string.Equals(e.MatchKey, matchKey, StringComparison.OrdinalIgnoreCase)) continue;
+                if (e.IsVoid == isVoid && string.Equals(e.WinnerSteamId ?? "", winner, StringComparison.Ordinal)) continue;
+                e.IsVoid = isVoid;
+                e.WinnerSteamId = winner;
+                try
+                {
+                    if (!string.IsNullOrEmpty(e.FullPath) && File.Exists(e.FullPath))
+                    {
+                        ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(File.ReadAllBytes(e.FullPath));
+                        if (pkg != null && pkg.Meta != null)
+                        {
+                            pkg.Meta.IsVoid = isVoid;
+                            pkg.Meta.WinnerSteamId = winner;
+                            byte[] bytes = pkg.SerializeToFileBytes();
+                            string tmp = e.FullPath + ".outcome.tmp";
+                            File.WriteAllBytes(tmp, bytes);
+                            if (File.Exists(e.FullPath)) File.Replace(tmp, e.FullPath, null);
+                            else File.Move(tmp, e.FullPath);
+                            e.SizeBytes = bytes.Length;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 回填本地回放赛果失败: " + ex.Message);
+                }
+                SaveIndex();
+                return;
+            }
+        }
+
         public static void Delete(Entry entry)
         {
             if (entry == null) return;
             EnsureLoaded();
             Entries.Remove(entry);
+            _byMatchKeyDirty = true;
             try { if (File.Exists(entry.FullPath)) File.Delete(entry.FullPath); } catch { }
             SaveIndex();
         }
@@ -367,8 +542,8 @@ namespace PeakCSR
                 {
                     try
                     {
-                        byte[] body = File.ReadAllBytes(files[i]);
-                        ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(body);
+                        ReplayPackage pkg = ReplayIncrementalCheckpoint.ReadCheckpointFile(files[i]);
+                        if (pkg == null || pkg.Meta == null) { try { File.Delete(files[i]); } catch { } continue; }
                         if (pkg.Tracks.Count > 0 && pkg.Tracks[0].FrameCount >= 20)
                         {
                             SaveOwnTrackToLibrary(pkg);
