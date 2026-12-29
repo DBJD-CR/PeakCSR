@@ -2,7 +2,9 @@ using System;
 using System.Reflection;
 using System.Text;
 using HarmonyLib;
+using RankedPeak.Localization;
 using RankedPeak.Ui;
+using RankedPeak.Ui.Native;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -20,8 +22,9 @@ namespace PeakCSR
             public int Index = -1;
             public float LeftRepeatAt;
             public float RightRepeatAt;
-            public string LastCaretPrefix;
+            public float KeepSolidUntil;
             public string LastMeasuredKey = "";
+            public float LastInputH = 26f;
         }
 
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiveChatOverlay, CursorState> States
@@ -32,7 +35,9 @@ namespace PeakCSR
         private static AccessTools.FieldRef<LiveChatOverlay, int> _rWritingSinceFrame;
         private static AccessTools.FieldRef<LiveChatOverlay, string> _rLastComposition;
         private static AccessTools.FieldRef<LiveChatOverlay, TextMeshProUGUI> _rInputLabel;
+        private static AccessTools.FieldRef<LiveChatOverlay, TextMeshProUGUI> _rHintLabel;
         private static AccessTools.FieldRef<LiveChatOverlay, Image> _rInputFill;
+        private static AccessTools.FieldRef<LiveChatOverlay, RectTransform> _rPanel;
         private static FieldInfo _fCancelRequested;
         private static FieldInfo _fSwallowPauseUntil;
         private static MethodInfo _mSubmit;
@@ -48,7 +53,9 @@ namespace PeakCSR
             try { _rWritingSinceFrame = AccessTools.FieldRefAccess<LiveChatOverlay, int>("_writingSinceFrame"); } catch { }
             try { _rLastComposition = AccessTools.FieldRefAccess<LiveChatOverlay, string>("_lastComposition"); } catch { }
             try { _rInputLabel = AccessTools.FieldRefAccess<LiveChatOverlay, TextMeshProUGUI>("_inputLabel"); } catch { }
+            try { _rHintLabel = AccessTools.FieldRefAccess<LiveChatOverlay, TextMeshProUGUI>("_hintLabel"); } catch { }
             try { _rInputFill = AccessTools.FieldRefAccess<LiveChatOverlay, Image>("_inputFill"); } catch { }
+            try { _rPanel = AccessTools.FieldRefAccess<LiveChatOverlay, RectTransform>("_panel"); } catch { }
 
             const BindingFlags bf = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Static;
             _fCancelRequested = t.GetField("_cancelRequested", bf);
@@ -101,6 +108,7 @@ namespace PeakCSR
 
                 if (cs.Index < 0 || cs.Index > sb.Length) cs.Index = sb.Length;
 
+                float now = Time.realtimeSinceStartup;
                 bool compChanged = false;
                 string comp = "";
                 try { comp = Input.compositionString ?? ""; } catch { }
@@ -109,17 +117,20 @@ namespace PeakCSR
                 if (_rLastComposition != null) _rLastComposition(__instance) = comp;
 
                 // 方向键: 长按支持连发 (首次 0.35s 后每 0.06s 一次); IME 组合期间左右键让给候选选词不移动文本光标
-                float now = Time.realtimeSinceStartup;
                 if (!compChanged && string.IsNullOrEmpty(comp))
                 {
+                    bool moved = false;
                     if (IsRepeatKeyDown(KeyCode.LeftArrow, ref cs.LeftRepeatAt, now))
                     {
-                        cs.Index = Mathf.Max(0, cs.Index - 1);
+                        cs.Index = Mathf.Max(0, cs.Index - CharLengthBefore(sb, cs.Index));
+                        moved = true;
                     }
                     if (IsRepeatKeyDown(KeyCode.RightArrow, ref cs.RightRepeatAt, now))
                     {
-                        cs.Index = Mathf.Min(sb.Length, cs.Index + 1);
+                        cs.Index = Mathf.Min(sb.Length, cs.Index + CharLengthAt(sb, cs.Index));
+                        moved = true;
                     }
+                    if (moved) cs.KeepSolidUntil = now + 0.53f;
                 }
                 else
                 {
@@ -127,13 +138,14 @@ namespace PeakCSR
                     cs.RightRepeatAt = 0f;
                 }
 
-                if (Input.GetKeyDown(KeyCode.Home)) cs.Index = 0;
-                if (Input.GetKeyDown(KeyCode.End)) cs.Index = sb.Length;
+                if (Input.GetKeyDown(KeyCode.Home)) { cs.Index = 0; cs.KeepSolidUntil = now + 0.53f; }
+                if (Input.GetKeyDown(KeyCode.End)) { cs.Index = sb.Length; cs.KeepSolidUntil = now + 0.53f; }
 
                 if (Input.GetKeyDown(KeyCode.Delete) && cs.Index < sb.Length)
                 {
                     int charLen = CharLengthAt(sb, cs.Index);
                     sb.Remove(cs.Index, charLen);
+                    cs.KeepSolidUntil = now + 0.53f;
                 }
 
                 string typed = Input.inputString ?? "";
@@ -184,17 +196,9 @@ namespace PeakCSR
                     }
                     else if (c >= ' ' && c != '\u007f' && sb.Length < 200)
                     {
-                        if (!compChanged || !string.IsNullOrEmpty(comp))
-                        {
-                            // IME 组合中忽略未上屏的零散字符, 由 Unity 上屏后再插入
-                            sb.Insert(cs.Index, c);
-                            cs.Index++;
-                        }
-                        else
-                        {
-                            sb.Insert(cs.Index, c);
-                            cs.Index++;
-                        }
+                        sb.Insert(cs.Index, c);
+                        cs.Index++;
+                        cs.KeepSolidUntil = now + 0.53f;
                     }
                 }
                 return false;
@@ -244,70 +248,110 @@ namespace PeakCSR
             ResetCursor(inst);
         }
 
-        // RenderInput 原版把光标永远画在末尾, 这里在渲染后把光标文本移到 Index 位置
+        // 打字态完整接管 RenderInput: 原版每帧都会把末尾带 "|" 的文本写进 _inputLabel,
+        // 若只事后改 label.text 又做 key 缓存跳过, 就会出现一帧末尾光标一帧目标光标的交替闪烁
         [HarmonyPatch(typeof(LiveChatOverlay), "RenderInput")]
         public static class LiveChatCursorRenderPatch
         {
-            public static void Postfix(LiveChatOverlay __instance, float now, float inner)
+            public static bool Prefix(LiveChatOverlay __instance, float now, float inner)
             {
+                if (!ShouldTakeOver(__instance)) return true;
                 ApplyCursorVisual(__instance, now, inner);
+                return false;
             }
 
-            // 供 HistoryPatch 在委托直调原版 RenderInput 后显式调用 (委托调用不走 Harmony Postfix)
+            private static bool ShouldTakeOver(LiveChatOverlay inst)
+            {
+                try
+                {
+                    if (inst == null || LiveChatOverlay.PreviewMode) return false;
+                    EnsureReflection();
+                    return _ready && _rWriting(inst);
+                }
+                catch { return false; }
+            }
+
+            // 供 HistoryPatch 在委托直调原版 RenderInput 后显式调用 (委托调用不走 Harmony)
             public static void ApplyCursorVisual(LiveChatOverlay __instance, float now, float inner)
             {
                 try
                 {
-                    if (__instance == null || LiveChatOverlay.PreviewMode) return;
-                    EnsureReflection();
-                    if (!_ready) return;
-                    if (!_rWriting(__instance)) return;
+                    if (!ShouldTakeOver(__instance)) return;
                     StringBuilder sb = _rComposing(__instance);
-                    if (sb == null) return;
+                    TextMeshProUGUI label = _rInputLabel != null ? _rInputLabel(__instance) : null;
+                    if (sb == null || label == null) return;
 
                     CursorState cs = States.GetOrCreateValue(__instance);
-                    int idx = cs.Index < 0 || cs.Index > sb.Length ? sb.Length : cs.Index;
-                    if (idx == sb.Length) return;
-
-                    TextMeshProUGUI label = _rInputLabel != null ? _rInputLabel(__instance) : null;
-                    if (label == null) return;
+                    int idx = Mathf.Clamp(cs.Index < 0 ? sb.Length : cs.Index, 0, sb.Length);
+                    // 输入期间若外部改短了文本导致光标未归位, 同步收敛索引
+                    if (cs.Index >= 0) cs.Index = idx;
 
                     string comp = "";
                     try { comp = Input.compositionString ?? ""; } catch { }
-                    bool blink = Mathf.Repeat(now, 1.06f) < 0.53f;
-                    string key = idx + "|" + blink + "|" + comp + "|" + sb.ToString();
-                    if (!string.Equals(cs.LastCaretPrefix, key, StringComparison.Ordinal))
+                    bool blink = now >= cs.KeepSolidUntil && Mathf.Repeat(now, 1.06f) >= 0.53f;
+                    string caret = blink ? " " : "|";
+                    string before = "<noparse>" + sb.ToString(0, idx) + "</noparse>";
+                    string after = "<noparse>" + sb.ToString(idx, sb.Length - idx) + "</noparse>";
+                    string compPart = comp.Length > 0 ? ("<u><noparse>" + comp + "</noparse></u>") : "";
+                    string desiredText = "> " + before + caret + compPart + after;
+
+                    // 直接核对 label.text 真值, 任何外部覆盖都会被本帧纠正, 不会闪回末尾
+                    if (!string.Equals(label.text, desiredText, StringComparison.Ordinal))
                     {
-                        cs.LastCaretPrefix = key;
-                        string compPart = comp.Length > 0 ? ("<u><noparse>" + comp + "</noparse></u>") : "";
-                        string caret = blink ? "|" : " ";
-                        string before = "<noparse>" + sb.ToString(0, idx) + "</noparse>";
-                        string after = "<noparse>" + sb.ToString(idx, sb.Length - idx) + "</noparse>";
-                        label.text = "> " + before + caret + compPart + after;
+                        label.text = desiredText;
                     }
 
-                    string contentKey = idx + "|" + comp + "|" + sb.ToString();
-                    if (cs.LastMeasuredKey != contentKey)
+                    float textW = inner - 150f - 16f;
+                    float inputH = cs.LastInputH;
+                    string measureKey = inner + "|" + comp + "|" + sb.ToString();
+                    if (!string.Equals(cs.LastMeasuredKey, measureKey, StringComparison.Ordinal))
                     {
-                        cs.LastMeasuredKey = contentKey;
-                        float textW = inner - 150f - 16f;
-                        string plainPrefix = "<noparse>" + sb.ToString(0, idx) + "</noparse>";
-                        string plainAfter = "<noparse>" + sb.ToString(idx, sb.Length - idx) + "</noparse>";
-                        string compPart = comp.Length > 0 ? ("<u><noparse>" + comp + "</noparse></u>") : "";
-                        float prefH = label.GetPreferredValues("> " + plainPrefix + compPart + plainAfter + "|", textW, 0f).y;
-                        Image fill = _rInputFill != null ? _rInputFill(__instance) : null;
-                        if (prefH + 8f > label.rectTransform.rect.height)
-                        {
-                            if (fill != null)
-                            {
-                                RectTransform frt = fill.rectTransform;
-                                if (frt.sizeDelta.y < prefH + 8f)
-                                    frt.sizeDelta = new Vector2(frt.sizeDelta.x, prefH + 8f);
-                            }
-                            if (label.rectTransform.sizeDelta.y < prefH)
-                                label.rectTransform.sizeDelta = new Vector2(label.rectTransform.sizeDelta.x, prefH);
-                        }
+                        cs.LastMeasuredKey = measureKey;
+                        string plainCaret = "> " + before + compPart + after + "|";
+                        float prefH = label.GetPreferredValues(plainCaret, textW, 0f).y;
+                        inputH = Mathf.Max(26f, prefH + 8f);
+                        cs.LastInputH = inputH;
                     }
+
+                    float labelH = Mathf.Max(18f, inputH - 8f);
+                    Image fill = _rInputFill != null ? _rInputFill(__instance) : null;
+                    if (fill != null)
+                    {
+                        fill.gameObject.SetActive(true);
+                        NativeUiFactory.Place(fill.rectTransform, 10f, 176f, inner, inputH);
+                    }
+                    label.gameObject.SetActive(true);
+                    NativeUiFactory.Place(label.rectTransform, 18f, 180f, textW, labelH);
+
+                    TextMeshProUGUI hint = _rHintLabel != null ? _rHintLabel(__instance) : null;
+                    if (hint != null)
+                    {
+                        hint.gameObject.SetActive(true);
+                        NativeUiFactory.Place(hint.rectTransform, 292f, 180f, 150f, 18f);
+                        string hintText = Loc.T("chat.hint");
+                        if (!string.Equals(hint.text, hintText, StringComparison.Ordinal)) hint.text = hintText;
+                    }
+
+                    RectTransform panel = _rPanel != null ? _rPanel(__instance) : null;
+                    if (panel != null) panel.sizeDelta = new Vector2(460f, 176f + inputH + 10f);
+
+                    PlaceImeAtFill(__instance, fill);
+                }
+                catch { }
+            }
+
+            private static void PlaceImeAtFill(LiveChatOverlay inst, Image fill)
+            {
+                if (fill == null) return;
+                try
+                {
+                    Vector3[] corners = new Vector3[4];
+                    fill.rectTransform.GetWorldCorners(corners);
+                    Canvas canvas = inst.GetComponentInParent<Canvas>();
+                    Vector2 screen = RectTransformUtility.WorldToScreenPoint(
+                        canvas != null && canvas.renderMode != RenderMode.ScreenSpaceOverlay ? canvas.worldCamera : null,
+                        corners[0]);
+                    Input.compositionCursorPos = new Vector2(screen.x, Screen.height - screen.y);
                 }
                 catch { }
             }
