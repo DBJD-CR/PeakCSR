@@ -123,6 +123,11 @@ namespace PeakCSR
 
         public static void EnqueueWithMeta(string matchKey, string steamId, byte[] fileBytes, long trackEndMs)
         {
+            EnqueueWithMeta(matchKey, steamId, fileBytes, trackEndMs, 0);
+        }
+
+        public static void EnqueueWithMeta(string matchKey, string steamId, byte[] fileBytes, long trackEndMs, int knownFrameCount)
+        {
             if (!ReplayConfigFlags.UploadEnabled) return;
             if (string.IsNullOrEmpty(matchKey) || string.IsNullOrEmpty(steamId) || fileBytes == null || fileBytes.Length == 0) return;
             EnsureLoaded();
@@ -142,6 +147,12 @@ namespace PeakCSR
             string fileName = id + ".pcrep";
             string full = Path.Combine(QueueDir, fileName);
 
+            long incomingEnd = trackEndMs;
+            int incomingFrames = knownFrameCount;
+            if (incomingEnd <= 0 || incomingFrames <= 0)
+                TryExtractTrackStats(fileBytes, out incomingEnd, out incomingFrames);
+            if (incomingEnd <= 0) incomingEnd = trackEndMs;
+
             // 同一场对局重开/分段补传时, 绝不用更短的碎片覆盖队列里更长的完整半轨
             for (int i = Items.Count - 1; i >= 0; i--)
             {
@@ -149,8 +160,15 @@ namespace PeakCSR
                 if (string.Equals(it.MatchKey, matchKey, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(it.SteamId, steamId, StringComparison.Ordinal))
                 {
-                    long existingEnd = ExtractTrackEndMsFromFile(it.FullPath);
-                    if (existingEnd > trackEndMs + 5000L && File.Exists(it.FullPath))
+                    long existingEnd = 0;
+                    int existingFrames = 0;
+                    if (File.Exists(it.FullPath))
+                        TryExtractTrackStats(File.ReadAllBytes(it.FullPath), out existingEnd, out existingFrames);
+                    bool shorterTime = existingEnd > incomingEnd + 5000L;
+                    // 完赛静止碎片共享同一冻结 TimeMs, 仅靠时间戳无法区分, 必须同时比较帧数
+                    bool fewerFrames = existingFrames >= 100 && incomingFrames * 2 < existingFrames
+                        && existingEnd >= incomingEnd - 5000L;
+                    if ((shorterTime || fewerFrames) && File.Exists(it.FullPath))
                     {
                         return;
                     }
@@ -188,19 +206,31 @@ namespace PeakCSR
 
         private static long ExtractTrackEndMs(byte[] fileBytes)
         {
+            long maxMs;
+            int frames;
+            TryExtractTrackStats(fileBytes, out maxMs, out frames);
+            return maxMs;
+        }
+
+        private static void TryExtractTrackStats(byte[] fileBytes, out long maxMs, out int maxFrames)
+        {
+            maxMs = 0;
+            maxFrames = 0;
             try
             {
                 ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(fileBytes);
-                long maxMs = 0;
                 for (int i = 0; i < pkg.Tracks.Count; i++)
                 {
-                    pkg.Tracks[i].EnsureDecoded();
-                    List<LiveState> f = pkg.Tracks[i].DecodedFrames;
-                    if (f != null && f.Count > 0 && f[f.Count - 1].TimeMs > maxMs) maxMs = f[f.Count - 1].TimeMs;
+                    long tMs;
+                    int fCount;
+                    if (pkg.Tracks[i].TryGetLastFrameTime(out tMs, out fCount))
+                    {
+                        if (tMs > maxMs) maxMs = tMs;
+                    }
+                    if (fCount > maxFrames) maxFrames = fCount;
                 }
-                return maxMs;
             }
-            catch { return 0; }
+            catch { }
         }
 
         private static void TryDeleteQuiet(string path)
@@ -263,6 +293,7 @@ namespace PeakCSR
 
                     byte[] body = null;
                     try { body = File.ReadAllBytes(due.FullPath); } catch { RemoveItem(due); continue; }
+                    body = InjectSettledOutcomeIfAvailable(due, body);
                     string sha256 = Sha256Hex(body);
                     string sig = CloudLadderClient.ComputeSha256Hex16(due.SteamId + "|" + due.MatchKey + "|" + sha256 + "|" + SharedCloudSalt);
 
@@ -325,6 +356,99 @@ namespace PeakCSR
             {
                 _uploading = false;
             }
+        }
+
+        // 上传前若本地战报归档/会话已有最终胜负, 而队列里的半轨文件尚未带赛果字段, 现场注入 meta 再上传
+        private static byte[] InjectSettledOutcomeIfAvailable(Item due, byte[] body)
+        {
+            try
+            {
+                if (body == null || due == null || string.IsNullOrEmpty(due.MatchKey)) return body;
+                string winner = "";
+                bool isVoid = false, found = false;
+
+                string[] parts = due.MatchKey.Split('|');
+                if (parts.Length == 2 && int.TryParse(parts[1], out int seed) && LocalReportArchive.Instance != null)
+                {
+                    CsrReportLookup lookup = LocalReportArchive.Instance.TryFind(parts[0], seed);
+                    if (lookup.Found && lookup.Data != null)
+                    {
+                        isVoid = lookup.Data.IsVoid;
+                        if (!isVoid)
+                        {
+                            string selfId = due.SteamId ?? "";
+                            winner = lookup.Data.IWon ? selfId : ResolveOpponentSteamId(due.MatchKey, selfId, body);
+                        }
+                        if (isVoid || !string.IsNullOrEmpty(winner)) found = true;
+                    }
+                }
+
+                if (!found || (!isVoid && string.IsNullOrEmpty(winner))) return body;
+
+                ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(body);
+                if (pkg == null || pkg.Meta == null) return body;
+                if (pkg.Meta.IsVoid == isVoid && string.Equals(pkg.Meta.WinnerSteamId ?? "", winner, StringComparison.Ordinal))
+                    return body;
+                pkg.Meta.IsVoid = isVoid;
+                pkg.Meta.WinnerSteamId = winner;
+                byte[] updated = pkg.SerializeToFileBytes();
+                try { File.WriteAllBytes(due.FullPath, updated); } catch { }
+                return updated;
+            }
+            catch { return body; }
+        }
+
+        private static string ResolveOpponentSteamId(string matchKey, string selfSteamId, byte[] body)
+        {
+            try
+            {
+                MatchCoordinator mc = MatchCoordinator.Instance;
+                MatchSession session = mc != null ? mc.CurrentSession : null;
+                if (session != null && string.Equals(
+                    (session.InviteCode ?? "") + "|" + session.Seed, matchKey, StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrEmpty(session.OpponentSteamId))
+                    return session.OpponentSteamId;
+            }
+            catch { }
+
+            try
+            {
+                LadderSyncService svc = LadderSyncService.Instance;
+                IReadOnlyList<CsrHistoryEntry> hist = svc != null ? svc.History : null;
+                if (hist != null)
+                {
+                    for (int i = 0; i < hist.Count; i++)
+                        if (hist[i] != null && string.Equals(hist[i].MatchKey, matchKey, StringComparison.OrdinalIgnoreCase)
+                            && !string.IsNullOrEmpty(hist[i].OpponentSteamId))
+                            return hist[i].OpponentSteamId;
+                }
+            }
+            catch { }
+
+            return OpponentIdInPackage(body, selfSteamId);
+        }
+
+        private static string OpponentIdInPackage(byte[] body, string selfSteamId)
+        {
+            try
+            {
+                ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(body);
+                if (pkg != null)
+                {
+                    for (int i = 0; i < pkg.Tracks.Count; i++)
+                        if (pkg.Tracks[i] != null && !string.IsNullOrEmpty(pkg.Tracks[i].SteamId)
+                            && !string.Equals(pkg.Tracks[i].SteamId, selfSteamId, StringComparison.Ordinal))
+                            return pkg.Tracks[i].SteamId;
+                    if (!string.IsNullOrEmpty(pkg.Meta.Player2SteamId)
+                        && !string.Equals(pkg.Meta.Player2SteamId, selfSteamId, StringComparison.Ordinal))
+                        return pkg.Meta.Player2SteamId;
+                    if (!string.IsNullOrEmpty(pkg.Meta.Player1SteamId)
+                        && !string.Equals(pkg.Meta.Player1SteamId, selfSteamId, StringComparison.Ordinal))
+                        return pkg.Meta.Player1SteamId;
+                }
+            }
+            catch { }
+            return "";
         }
 
         private static void RemoveItem(Item due)
