@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -149,6 +150,101 @@ func TestReplayUploadPairListAndDownloadBudget(t *testing.T) {
 	}
 }
 
+func buildTestPcrepWithTrack(t *testing.T, steamID, playerName, matchKey string, seed int, totalMs int64, frameCount int, endReason string) []byte {
+	t.Helper()
+	code := matchKey
+	for i := 0; i < len(matchKey); i++ {
+		if matchKey[i] == '|' {
+			code = matchKey[:i]
+			break
+		}
+	}
+	meta := map[string]any{
+		"mk": matchKey, "code": code, "seed": seed, "lv": 3, "asc": 2,
+		"fmt": 0, "ps": 0, "dur": totalMs, "startAt": 1770000000000,
+	}
+	metaBytes, _ := json.Marshal(meta)
+
+	var body bytes.Buffer
+	writeBinStr(&body, string(metaBytes))
+	body.WriteByte(1)
+	writeBinStr(&body, steamID)
+	writeBinStr(&body, playerName)
+	writeBinStr(&body, "look")
+	writeBinStr(&body, endReason)
+	var b8 [8]byte
+	binary.LittleEndian.PutUint64(b8[:], uint64(totalMs))
+	body.Write(b8[:])
+	binary.LittleEndian.PutUint64(b8[:], 1770000000000)
+	body.Write(b8[:])
+	binary.Write(&body, binary.LittleEndian, int32(0))
+	binary.Write(&body, binary.LittleEndian, int32(frameCount))
+	if frameCount > 0 {
+		pool := make([]byte, frameCount*4)
+		binary.Write(&body, binary.LittleEndian, int32(len(pool)))
+		body.Write(pool)
+		for i := 0; i < frameCount; i++ {
+			binary.Write(&body, binary.LittleEndian, int32(i*4))
+		}
+	}
+	binary.Write(&body, binary.LittleEndian, int32(0))
+
+	var out bytes.Buffer
+	out.WriteString("PCREP")
+	out.WriteByte(1)
+	gz := gzip.NewWriter(&out)
+	_, _ = gz.Write(body.Bytes())
+	_ = gz.Close()
+	return out.Bytes()
+}
+
+func TestReplayUploadRejectsShorterFragmentOverwrite(t *testing.T) {
+	s, _ := testServer(t)
+	s.cfg.ReplayDir = filepath.Join(t.TempDir(), "replays")
+	s.replays = newReplayStore(s.cfg.ReplayDir, 6, 60)
+
+	mk := "FRG123|777"
+	steamID := "76561198000000001"
+	full := buildTestPcrepWithTrack(t, steamID, "Alice", mk, 777, 1439211, 2000, "summit")
+	frag := buildTestPcrepWithTrack(t, steamID, "Alice", mk, 777, 1439211, 20, "left_room")
+	longer := buildTestPcrepWithTrack(t, steamID, "Alice", mk, 777, 1500000, 3000, "summit")
+
+	upload := func(data []byte) *httptest.ResponseRecorder {
+		sha := sha256Hex(data)
+		sig := replaySign(steamID, mk, sha)
+		u := "/dl/replays/upload?matchKey=" + url.QueryEscape(mk) + "&steamId=" + steamID + "&sha256=" + sha + "&sig=" + sig
+		r := httptest.NewRequest(http.MethodPost, u, bytes.NewReader(data))
+		r.RemoteAddr = "203.0.113.60:1234"
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, r)
+		return w
+	}
+
+	if w := upload(full); w.Code != http.StatusOK {
+		t.Fatalf("full upload failed: %d %s", w.Code, w.Body.String())
+	}
+	wFrag := upload(frag)
+	if wFrag.Code != http.StatusOK || !bytes.Contains(wFrag.Body.Bytes(), []byte(`"skipped":true`)) {
+		t.Fatalf("expected fragment skip with 200, got %d %s", wFrag.Code, wFrag.Body.String())
+	}
+
+	// 下载回来的仍应是完整轨迹
+	dl := doReq(s, http.MethodGet, "/dl/replays/download?matchKey="+url.QueryEscape(mk), nil)
+	if dl.Code != http.StatusOK || !bytes.Equal(dl.Body.Bytes(), full) {
+		t.Fatalf("stored track was overwritten by fragment: code=%d len=%d want=%d", dl.Code, dl.Body.Len(), len(full))
+	}
+
+	// 更长的新版本必须允许覆盖
+	wLonger := upload(longer)
+	if wLonger.Code != http.StatusOK || bytes.Contains(wLonger.Body.Bytes(), []byte(`"skipped":true`)) {
+		t.Fatalf("longer upload unexpectedly skipped: %d %s", wLonger.Code, wLonger.Body.String())
+	}
+	dl2 := doReq(s, http.MethodGet, "/dl/replays/download?matchKey="+url.QueryEscape(mk), nil)
+	if !bytes.Equal(dl2.Body.Bytes(), longer) {
+		t.Fatalf("longer track did not replace existing: len=%d want=%d", dl2.Body.Len(), len(longer))
+	}
+}
+
 func TestReplayStatusValidJSONAndMetaMatchKeyCheck(t *testing.T) {
 	s, _ := testServer(t)
 	s.cfg.ReplayDir = filepath.Join(t.TempDir(), "replays")
@@ -178,6 +274,70 @@ func TestReplayStatusValidJSONAndMetaMatchKeyCheck(t *testing.T) {
 	}
 	if parsed["ok"] != true || parsed["item"] == nil {
 		t.Fatalf("unexpected status payload: %v", parsed)
+	}
+
+	// 上传携带胜者/作废元数据时, /list 与 /status 必须原样返回, 且作废优先清空胜者
+	withOutcome := func(winner string, isVoid bool) []byte {
+		code := "ABC123"
+		meta := map[string]any{
+			"mk": mk, "code": code, "seed": 424242, "lv": 3, "asc": 2, "dur": 900000,
+			"winnerId": winner, "void": isVoid,
+		}
+		mb, _ := json.Marshal(meta)
+		var body bytes.Buffer
+		writeBinStr(&body, string(mb))
+		body.WriteByte(1)
+		writeBinStr(&body, "76561198000000001")
+		writeBinStr(&body, "Alice")
+		writeBinStr(&body, "look")
+		writeBinStr(&body, "summit")
+		var b8 [8]byte
+		binary.LittleEndian.PutUint64(b8[:], 900000)
+		body.Write(b8[:])
+		binary.LittleEndian.PutUint64(b8[:], 1770000000000)
+		body.Write(b8[:])
+		binary.Write(&body, binary.LittleEndian, int32(0))
+		binary.Write(&body, binary.LittleEndian, int32(2))
+		pool := []byte{1, 2, 3, 4}
+		binary.Write(&body, binary.LittleEndian, int32(len(pool)))
+		body.Write(pool)
+		binary.Write(&body, binary.LittleEndian, int32(0))
+		binary.Write(&body, binary.LittleEndian, int32(2))
+		binary.Write(&body, binary.LittleEndian, int32(0))
+		var out bytes.Buffer
+		out.WriteString("PCREP")
+		out.WriteByte(1)
+		gz := gzip.NewWriter(&out)
+		_, _ = gz.Write(body.Bytes())
+		_ = gz.Close()
+		return out.Bytes()
+	}
+	data := withOutcome("76561198000000002", false)
+	sha = sha256Hex(data)
+	sig = replaySign("76561198000000001", mk, sha)
+	u = "/dl/replays/upload?matchKey=" + url.QueryEscape(mk) + "&steamId=76561198000000001&sha256=" + sha + "&sig=" + sig
+	w2 := httptest.NewRecorder()
+	s.routes().ServeHTTP(w2, httptest.NewRequest(http.MethodPost, u, bytes.NewReader(data)))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("upload with outcome failed: %d %s", w2.Code, w2.Body.String())
+	}
+	listOut := doReq(s, http.MethodGet, "/dl/replays/list", nil).Body.String()
+	if !strings.Contains(listOut, `"winnerSteamId":"76561198000000002"`) {
+		t.Fatalf("list missing winnerSteamId: %s", listOut)
+	}
+
+	voidData := withOutcome("", true)
+	sha2 := sha256Hex(voidData)
+	sig2 := replaySign("76561198000000001", mk, sha2)
+	u2 := "/dl/replays/upload?matchKey=" + url.QueryEscape(mk) + "&steamId=76561198000000001&sha256=" + sha2 + "&sig=" + sig2
+	w3 := httptest.NewRecorder()
+	s.routes().ServeHTTP(w3, httptest.NewRequest(http.MethodPost, u2, bytes.NewReader(voidData)))
+	if w3.Code != http.StatusOK {
+		t.Fatalf("upload with void failed: %d %s", w3.Code, w3.Body.String())
+	}
+	listOut2 := doReq(s, http.MethodGet, "/dl/replays/list", nil).Body.String()
+	if !strings.Contains(listOut2, `"isVoid":true`) || !strings.Contains(listOut2, `"winnerSteamId":""`) {
+		t.Fatalf("list missing void outcome: %s", listOut2)
 	}
 
 	// matchKey 与 body 内部 code 不一致应 400 拒绝
