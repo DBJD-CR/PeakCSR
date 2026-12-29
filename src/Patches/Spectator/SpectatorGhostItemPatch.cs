@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using HarmonyLib;
 using RankedPeak.Live;
 using RankedPeak.Tracking;
@@ -34,6 +35,7 @@ namespace PeakCSR
             public readonly List<Renderer> HiddenSourceRenderers = new List<Renderer>();
             public float AppliedOpacity = -1f;
             public int AppliedCook = -1;
+            public int SourceRendererScanAt = -1;
         }
 
         private static readonly Dictionary<byte, OverrideEntry> Entries = new Dictionary<byte, OverrideEntry>();
@@ -168,23 +170,32 @@ namespace PeakCSR
                     Entries[targetSlot] = entry;
                 }
 
-                // 隐藏原 ItemObject 的所有 Renderer, 但保留 GameObject active, 让 RANKED 继续跑 IK 位姿
-                Renderer[] srcRends = source.GetComponentsInChildren<Renderer>(true);
-                for (int i = 0; i < srcRends.Length; i++)
+                // 源道具 Renderer 只在换新道具时枚举一次并隐藏; 保留缓存列表防新激活部件
+                if (entry.HiddenSourceRenderers.Count == 0 || entry.SourceRendererScanAt != entry.ItemId)
                 {
-                    Renderer r = srcRends[i];
-                    if (r != null && r.enabled)
+                    Renderer[] srcRends = source.GetComponentsInChildren<Renderer>(true);
+                    for (int i = 0; i < srcRends.Length; i++)
                     {
-                        r.enabled = false;
-                        if (!entry.HiddenSourceRenderers.Contains(r)) entry.HiddenSourceRenderers.Add(r);
+                        Renderer r = srcRends[i];
+                        if (r != null && !entry.HiddenSourceRenderers.Contains(r))
+                            entry.HiddenSourceRenderers.Add(r);
                     }
+                    entry.SourceRendererScanAt = entry.ItemId;
+                }
+                for (int i = 0; i < entry.HiddenSourceRenderers.Count; i++)
+                {
+                    Renderer r = entry.HiddenSourceRenderers[i];
+                    if (r != null && r.enabled) r.enabled = false;
                 }
 
                 Transform srcT = source.transform;
                 Transform dstT = entry.Clone.transform;
-                dstT.position = srcT.position;
-                dstT.rotation = srcT.rotation;
-                dstT.localScale = srcT.lossyScale;
+                Vector3 sp = srcT.position, ss = srcT.lossyScale;
+                Quaternion sr = srcT.rotation;
+                if ((dstT.position - sp).sqrMagnitude > 0.0000001f || Quaternion.Angle(dstT.rotation, sr) > 0.05f)
+                    dstT.SetPositionAndRotation(sp, sr);
+                if ((dstT.localScale - ss).sqrMagnitude > 0.000001f)
+                    dstT.localScale = ss;
 
                 bool wantActive = visible && source.activeInHierarchy && model.Root.activeInHierarchy;
                 if (entry.Clone.activeSelf != wantActive) entry.Clone.SetActive(wantActive);
@@ -372,18 +383,30 @@ namespace PeakCSR
         }
 
         // 把 50m 外被关掉的 ItemObject 点亮, 供 LateUpdateCore 正常计算持物位姿
+        private static FieldInfo _ghostsDictFi, _itemObjFiCached;
+        private static System.Collections.IDictionary _dictCache;
+        private static LiveGhostManager _dictOwner;
+
         private static void GameObjects(LiveGhostManager mgr)
         {
-            object ghosts = Traverse.Create(mgr).Field("_ghosts").GetValue();
-            IDictionary dict = ghosts as IDictionary;
+            if (_ghostsDictFi == null)
+                _ghostsDictFi = typeof(LiveGhostManager).GetField("_ghosts", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            if (_dictOwner != mgr)
+            {
+                _dictOwner = mgr;
+                _dictCache = _ghostsDictFi != null ? _ghostsDictFi.GetValue(mgr) as System.Collections.IDictionary : null;
+            }
+            System.Collections.IDictionary dict = _dictCache;
             if (dict == null) return;
 
             foreach (DictionaryEntry pair in dict)
             {
                 object ghost = pair.Value;
                 if (ghost == null) continue;
-
-                GameObject item = Traverse.Create(ghost).Field("ItemObject").GetValue<GameObject>();
+                if (_itemObjFiCached == null || _itemObjFiCached.DeclaringType != ghost.GetType())
+                    _itemObjFiCached = ghost.GetType().GetField("ItemObject", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                if (_itemObjFiCached == null) continue;
+                GameObject item = _itemObjFiCached.GetValue(ghost) as GameObject;
                 if (item == null || item.activeSelf) continue;
                 item.SetActive(true);
                 if (!_logged)
