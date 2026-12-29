@@ -110,6 +110,17 @@ namespace PeakCSR
             if (!PeakCsrPrompt.IsOpen && Input.GetKeyDown(KeyCode.Escape)) Close();
         }
 
+        internal void PrewarmUi()
+        {
+            if (_root == null) BuildUi();
+            if (_list != null)
+            {
+                // 只填本地已缓存的通知, 不触发 RefreshNow 云端拉取
+                Refresh();
+            }
+            if (_root != null && _root.gameObject.activeSelf) _root.gameObject.SetActive(false);
+        }
+
         private void BuildUi()
         {
             Canvas canvas = NativeUiFactory.GetCanvas();
