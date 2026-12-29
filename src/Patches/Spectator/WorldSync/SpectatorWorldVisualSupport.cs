@@ -18,20 +18,20 @@ namespace PeakCSR
         {
             public Luggage Lug;
             public Animator Anim;
-            public bool WasOpenAtFirstTouch;     // PCSR 首次触碰前本地是否已经真开过
-            public bool ActivateWasActive;       // activateOnOpen 原始激活态
-            public bool EverDrivenOpen;          // 本轮是否确实由 PCSR 打开过
+            public bool WasOpenAtFirstTouch;
+            public bool ActivateWasActive;
+            public bool EverDrivenOpen;
+            public bool OpenVisualApplied;
         }
 
-        // 记录所有被 PCSR 改过纯视觉状态的箱子 (long key -> 引用), 切人时未开的干净回关
         private static readonly Dictionary<long, Entry> Entries = new Dictionary<long, Entry>();
-        private static FieldInfo _stateFi;
+        private static readonly HashSet<long> _seenOpenScratch = new HashSet<long>();
+        private static readonly List<long> _toCloseScratch = new List<long>();
         private static Luggage[] CachedAllLuggage;
         private static float _nextLuggageCacheAt;
 
         public static void Apply(HashSet<long> openKeys)
         {
-            if (_stateFi == null) _stateFi = typeof(Luggage).GetField("state", BindingFlags.Instance | BindingFlags.NonPublic);
             float now = Time.unscaledTime;
             if (CachedAllLuggage == null || now >= _nextLuggageCacheAt)
             {
@@ -39,7 +39,8 @@ namespace PeakCSR
                 CachedAllLuggage = UnityEngine.Object.FindObjectsByType<Luggage>(FindObjectsSortMode.None);
             }
             Luggage[] all = CachedAllLuggage;
-            HashSet<long> seenOpen = new HashSet<long>();
+            HashSet<long> seenOpen = _seenOpenScratch;
+            seenOpen.Clear();
             for (int i = 0; i < all.Length; i++)
             {
                 Luggage lug = all[i];
@@ -54,20 +55,19 @@ namespace PeakCSR
                 }
                 else if (lug.IsOpen && Entries.ContainsKey(lkey))
                 {
-                    // 本地真实开启的箱子: 不覆盖也不回关, 立即移出 PCSR 跟踪表
                     Entries.Remove(lkey);
                 }
             }
-            // 切人时把此前由 PCSR 打开、但新焦点未开过的箱子恢复关闭
-            List<long> toClose = null;
+            _toCloseScratch.Clear();
             foreach (KeyValuePair<long, Entry> kv in Entries)
             {
                 if (seenOpen.Contains(kv.Key)) continue;
                 ClosePureVisual(kv.Value);
-                if (toClose == null) toClose = new List<long>();
-                toClose.Add(kv.Key);
+                _toCloseScratch.Add(kv.Key);
             }
-            if (toClose != null) for (int i = 0; i < toClose.Count; i++) Entries.Remove(toClose[i]);
+            for (int i = 0; i < _toCloseScratch.Count; i++) Entries.Remove(_toCloseScratch[i]);
+            _toCloseScratch.Clear();
+            seenOpen.Clear();
         }
 
         private static void ForcePureVisualOpen(Luggage lug, long key)
@@ -80,24 +80,32 @@ namespace PeakCSR
                     entry = new Entry
                     {
                         Lug = lug,
-                        Anim = lug.GetComponent<Animator>(),
+                        Anim = lug.GetComponent<Animator>() ?? lug.GetComponentInChildren<Animator>(true),
                         WasOpenAtFirstTouch = lug.IsOpen,
                         ActivateWasActive = lug.activateOnOpen != null && lug.activateOnOpen.activeSelf
                     };
+                    // 防止离屏时 Animator 被裁剪而停在起始帧, 导致镜头转过来看到盖子仍关着
+                    if (entry.Anim != null)
+                    {
+                        entry.Anim.enabled = true;
+                        entry.Anim.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+                    }
                     Entries[key] = entry;
                 }
+                if (entry.OpenVisualApplied) return;
                 if (lug.IsOpen && !entry.EverDrivenOpen)
                 {
-                    // 本地真开过的箱子无需重播动画, 只标记并保证 activateOnOpen 亮着
                     entry.WasOpenAtFirstTouch = true;
-                    if (lug.activateOnOpen != null && !entry.ActivateWasActive) lug.activateOnOpen.SetActive(true);
+                    if (lug.activateOnOpen != null && !lug.activateOnOpen.activeSelf) lug.activateOnOpen.SetActive(true);
+                    entry.OpenVisualApplied = true;
                     return;
                 }
+                if (lug.gameObject == null || !lug.gameObject.activeInHierarchy) return;
                 entry.EverDrivenOpen = true;
-                // 绝不修改私有 state 字段 (否则玩家之后自己开箱时 Luggage.IsInteractible / OpenLuggageRPC 会因 state==Open 提前返回而不掉落物品!)
-                // 纯视觉只需驱动 Animator 盖子弹开与 activateOnOpen 亮灯, 也不触碰任何 Collider
-                if (entry.Anim != null) entry.Anim.Play("Luggage_Open", 0, 1f);
-                if (lug.activateOnOpen != null) lug.activateOnOpen.SetActive(true);
+                // 从片段开头播放一次; 非循环开盖片段结束后自然停在开盖末帧, 后续心跳直接跳过避免重启动画
+                if (entry.Anim != null) entry.Anim.Play("Luggage_Open", 0, 0f);
+                if (lug.activateOnOpen != null && !lug.activateOnOpen.activeSelf) lug.activateOnOpen.SetActive(true);
+                entry.OpenVisualApplied = true;
             }
             catch { }
         }
@@ -108,11 +116,10 @@ namespace PeakCSR
             Luggage lug = e.Lug;
             try
             {
-                if (!e.EverDrivenOpen) return;
-                // 只要本地真实 state 是 Open (玩家自己真开过), 一律保留真实开盖外观不强行回关
+                if (!e.EverDrivenOpen && !e.OpenVisualApplied) return;
+                e.OpenVisualApplied = false;
                 if (lug.IsOpen) return;
-                e.Anim?.Rebind();
-                if (e.Anim != null) e.Anim.Update(0f);
+                if (e.Anim != null) { e.Anim.Rebind(); e.Anim.Update(0f); }
                 if (lug.activateOnOpen != null) lug.activateOnOpen.SetActive(e.ActivateWasActive);
             }
             catch { }
@@ -131,10 +138,11 @@ namespace PeakCSR
         private static readonly Dictionary<Item, bool[]> Saved = new Dictionary<Item, bool[]>();
         private static readonly HashSet<Item> _visited = new HashSet<Item>();
 
+        private static readonly Dictionary<Item, Renderer[]> RenderersCache = new Dictionary<Item, Renderer[]>();
+
         public static void HideResidual(Item it)
         {
             if (it == null) return;
-            _visited.Add(it);
             bool[] mask;
             if (!Saved.TryGetValue(it, out mask))
             {
@@ -142,8 +150,10 @@ namespace PeakCSR
                 mask = new bool[rs.Length];
                 for (int i = 0; i < rs.Length; i++) mask[i] = rs[i] != null && rs[i].enabled;
                 Saved[it] = mask;
+                if (RenderersCache.Count < 512) RenderersCache[it] = rs;
             }
-            Renderer[] all = it.GetComponentsInChildren<Renderer>(true);
+            Renderer[] all;
+            if (!RenderersCache.TryGetValue(it, out all) || all == null) all = it.GetComponentsInChildren<Renderer>(true);
             for (int i = 0; i < all.Length; i++)
             {
                 if (all[i] != null && all[i].enabled) all[i].enabled = false;
@@ -161,27 +171,30 @@ namespace PeakCSR
             // 重新隐藏刚掉出来的地面物 (新掉出来的会被下一次扫描抓到)
         }
 
+        private static readonly List<Item> _toRestoreScratch = new List<Item>();
+
         public static void RestoreExcept(HashSet<Item> keep)
         {
             if (Saved.Count == 0) return;
-            List<Item> toRestore = null;
+            _toRestoreScratch.Clear();
             foreach (KeyValuePair<Item, bool[]> kv in Saved)
             {
                 Item it = kv.Key;
                 if (it == null || keep == null || !keep.Contains(it))
                 {
-                    if (toRestore == null) toRestore = new List<Item>();
-                    toRestore.Add(it);
+                    _toRestoreScratch.Add(it);
                     RestoreOne(it, kv.Value);
                 }
             }
-            if (toRestore != null) for (int i = 0; i < toRestore.Count; i++) Saved.Remove(toRestore[i]);
+            for (int i = 0; i < _toRestoreScratch.Count; i++) Saved.Remove(_toRestoreScratch[i]);
+            _toRestoreScratch.Clear();
         }
 
         private static void RestoreOne(Item it, bool[] mask)
         {
             if (it == null) return;
-            Renderer[] rs = it.GetComponentsInChildren<Renderer>(true);
+            Renderer[] rs;
+            if (!RenderersCache.TryGetValue(it, out rs) || rs == null) rs = it.GetComponentsInChildren<Renderer>(true);
             for (int i = 0; i < rs.Length && i < mask.Length; i++)
                 if (rs[i] != null) rs[i].enabled = mask[i];
         }
@@ -229,6 +242,15 @@ namespace PeakCSR
             ApplyPlayerScreenEffects(now, dt);
         }
 
+        private sealed class GlowRootCache
+        {
+            public GameObject Root;
+            public Renderer[] Renderers;
+            public float CachedAt = -999f;
+        }
+
+        private static readonly Dictionary<byte, GlowRootCache> RootCacheBySlot = new Dictionary<byte, GlowRootCache>();
+
         private static void ApplyGhostGoldOutline(float now)
         {
             try
@@ -241,28 +263,39 @@ namespace PeakCSR
                     byte slot = kv.Key;
                     LiveState s = kv.Value;
                     bool invincible = s != null && (s.Flags & 2) != 0;
-                    GameObject root = FindGhostRoot(mgr, slot);
-                    if (root == null || !root.activeInHierarchy) continue;
+                    GlowStates.TryGetValue(slot, out GhostGlowState gs);
+                    if (!invincible && (gs == null || !gs.LastInvincible)) continue;
 
-                    GhostGlowState gs;
-                    if (!GlowStates.TryGetValue(slot, out gs))
+                    if (gs == null)
                     {
                         gs = new GhostGlowState();
                         GlowStates[slot] = gs;
                     }
+
+                    GlowRootCache rc;
+                    if (!RootCacheBySlot.TryGetValue(slot, out rc) || rc == null || rc.Root == null
+                        || now - rc.CachedAt > 1f)
+                    {
+                        if (rc == null) { rc = new GlowRootCache(); RootCacheBySlot[slot] = rc; }
+                        rc.Root = FindGhostRoot(mgr, slot);
+                        rc.CachedAt = now;
+                        rc.Renderers = rc.Root != null ? rc.Root.GetComponentsInChildren<Renderer>(true) : null;
+                    }
+                    GameObject root = rc.Root;
+                    if (root == null || !root.activeInHierarchy) continue;
+
                     if (invincible)
                     {
-                        // 脉冲重推频率 0.2s, 避免每帧材质实例化和补间重绑
                         if (now - gs.LastAppliedTime >= 0.25f)
                         {
                             gs.LastAppliedTime = now;
-                            PulseRenderers(root, GoldColor, 1f, preserveOpacity: true);
+                            PulseRenderers(rc.Renderers, GoldColor, 1f);
                         }
                     }
                     else if (gs.LastInvincible)
                     {
                         gs.LastAppliedTime = -1f;
-                        ClearGlowOnRenderers(root);
+                        ClearGlowOnRenderers(root, rc.Renderers);
                     }
                     gs.LastInvincible = invincible;
                 }
@@ -273,41 +306,56 @@ namespace PeakCSR
         private static FieldInfo _ghostsFiCache;
         private static FieldInfo _ghostModelFiCache;
         private static FieldInfo _modelRootFiCache;
+        private static IDictionary _ghostsDictCache;
+        private static LiveGhostManager _ghostsDictOwner;
 
         private static GameObject FindGhostRoot(LiveGhostManager mgr, byte slot)
         {
             try
             {
                 if (_ghostsFiCache == null) _ghostsFiCache = typeof(LiveGhostManager).GetField("_ghosts", BindingFlags.Instance | BindingFlags.NonPublic);
-                IDictionary dict = _ghostsFiCache != null ? _ghostsFiCache.GetValue(mgr) as IDictionary : null;
+                if (_ghostsDictOwner != mgr)
+                {
+                    _ghostsDictOwner = mgr;
+                    _ghostsDictCache = _ghostsFiCache != null ? _ghostsFiCache.GetValue(mgr) as IDictionary : null;
+                }
+                IDictionary dict = _ghostsDictCache;
                 if (dict == null || !dict.Contains(slot)) return null;
                 object ghost = dict[slot];
                 if (ghost == null) return null;
-                if (_ghostModelFiCache == null) _ghostModelFiCache = ghost.GetType().GetField("Model", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                Type gt = ghost.GetType();
+                if (_ghostModelFiCache == null || _ghostModelFiCache.DeclaringType != gt)
+                {
+                    _ghostModelFiCache = gt.GetField("Model", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    Type modelType = _ghostModelFiCache != null ? _ghostModelFiCache.FieldType : null;
+                    _modelRootFiCache = modelType != null ? modelType.GetField("Root", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic) : null;
+                }
                 object model = _ghostModelFiCache != null ? _ghostModelFiCache.GetValue(ghost) : null;
-                if (model == null) return null;
-                if (_modelRootFiCache == null) _modelRootFiCache = model.GetType().GetField("Root", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                return _modelRootFiCache != null ? _modelRootFiCache.GetValue(model) as GameObject : null;
+                if (model == null || _modelRootFiCache == null) return null;
+                return _modelRootFiCache.GetValue(model) as GameObject;
             }
             catch { return null; }
         }
 
         private static readonly MaterialPropertyBlock SharedGlowMpb = new MaterialPropertyBlock();
+        private static readonly Dictionary<Renderer, bool> SupportsGlowCache = new Dictionary<Renderer, bool>();
 
-        private static void PulseRenderers(GameObject root, Color color, float glow, bool preserveOpacity)
+        private static void PulseRenderers(Renderer[] renderers, Color color, float glow)
         {
-            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
+            if (renderers == null) return;
             for (int i = 0; i < renderers.Length; i++)
             {
                 Renderer r = renderers[i];
                 if (r == null || !r.enabled || r is LineRenderer || r is ParticleSystemRenderer) continue;
-                // 幽灵默认材质为 URP Unlit 不支持 _StatusGlow, 对支持 _StatusGlow 的材质走描边发光;
-                // 不支持时改用 _BaseColor 向金色偏移做金色幽灵染色 (与 RANKED GhostModelFactory 的 Unlit 材质兼容)
-                Material[] mats = r.sharedMaterials;
-                bool supportsGlow = false;
-                for (int m = 0; m < mats.Length; m++)
-                    if (mats[m] != null && mats[m].HasProperty(StatusGlowId)) { supportsGlow = true; break; }
-                // 首次发光前必须先缓存原始 PropertyBlock (内含 RANKED 写入的 _Opacity), 否则退出无敌会抹掉透明度
+                bool supportsGlow;
+                if (!SupportsGlowCache.TryGetValue(r, out supportsGlow))
+                {
+                    Material[] mats = r.sharedMaterials;
+                    for (int m = 0; m < mats.Length; m++)
+                        if (mats[m] != null && mats[m].HasProperty(StatusGlowId)) { supportsGlow = true; break; }
+                    if (SupportsGlowCache.Count > 512) SupportsGlowCache.Clear();
+                    SupportsGlowCache[r] = supportsGlow;
+                }
                 SaveOriginalMpb(r);
                 r.GetPropertyBlock(SharedGlowMpb);
                 if (supportsGlow)
@@ -317,13 +365,13 @@ namespace PeakCSR
                 }
                 else
                 {
+                    Material[] mats = r.sharedMaterials;
                     Color bc = new Color(1f, 1f, 1f, 1f);
-                    if (mats.Length > 0 && mats[0] != null && mats[0].HasProperty("_BaseColor"))
-                        bc = mats[0].GetColor("_BaseColor");
-                    // 往金色方向混色 65% 保留原色相层次, alpha 严格沿用原 _BaseColor.a (不改变透明度)
+                    if (mats.Length > 0 && mats[0] != null && mats[0].HasProperty(BaseColorId))
+                        bc = mats[0].GetColor(BaseColorId);
                     Color gold = Color.Lerp(bc, color, 0.65f);
                     gold.a = bc.a;
-                    SharedGlowMpb.SetColor("_BaseColor", gold);
+                    SharedGlowMpb.SetColor(BaseColorId, gold);
                 }
                 r.SetPropertyBlock(SharedGlowMpb);
             }
@@ -339,10 +387,10 @@ namespace PeakCSR
             SavedMpb[r] = snap;
         }
 
-        private static void ClearGlowOnRenderers(GameObject root)
+        private static void ClearGlowOnRenderers(GameObject root, Renderer[] cachedRenderers = null)
         {
-            // 把首次发光前缓存的 PropertyBlock 原样写回, 保留幽灵自身的 _Opacity 等覆盖
-            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
+            if (root == null) return;
+            Renderer[] renderers = cachedRenderers ?? root.GetComponentsInChildren<Renderer>(true);
             for (int i = 0; i < renderers.Length; i++)
             {
                 Renderer r = renderers[i];
@@ -353,24 +401,43 @@ namespace PeakCSR
                     r.SetPropertyBlock(snap);
                     SavedMpb.Remove(r);
                 }
-                // 不在 SavedMpb 里的说明 PCSR 从未改过它的 PropertyBlock, 绝不置 null 破坏原状态
             }
         }
 
+        private static LiveState _replayFxState;
+
         private static void ApplyPlayerScreenEffects(float now, float dt)
         {
+            bool replayMode = SpectatorWorldView.ReplayModeActive;
             byte focusSlot = SpectatorWorldView.ResolveFocusSlot(out bool found);
-            // 获取焦点选手的 LiveState (用于反重力等, 同时支持无世界帧时的基础显示)
             LiveState focusState = null;
-            try
+            if (replayMode)
             {
-                RaceLiveConnection conn = RaceLiveConnection.Instance;
-                if (found && conn != null && conn.Peers != null) conn.Peers.TryGetValue(focusSlot, out focusState);
+                try
+                {
+                    ReplayPlaybackService rp = ReplayPlaybackService.Instance;
+                    if (rp != null && found && rp.Tracks != null && rp.Tracks.Count > 0)
+                    {
+                        int idx = Mathf.Clamp(rp.FocusIndex, 0, rp.Tracks.Count - 1);
+                        if (_replayFxState == null) _replayFxState = new LiveState();
+                        if (rp.Tracks[idx].TrySampleInto(rp.ElapsedMs, _replayFxState)) focusState = _replayFxState;
+                    }
+                }
+                catch { }
             }
-            catch { }
+            else
+            {
+                try
+                {
+                    RaceLiveConnection conn = RaceLiveConnection.Instance;
+                    if (found && conn != null && conn.Peers != null) conn.Peers.TryGetValue(focusSlot, out focusState);
+                }
+                catch { }
+            }
 
             SpectatorWorldView.TryGetFocusFx(focusSlot, out byte fxFlags, out float blindRemain, out float fxAge);
-            bool dataFresh = fxAge < 4f;
+            // 回放按回放时间轴判断新鲜度; 非回放用实时未缩放时间防本地顿卡误判过期
+            bool dataFresh = fxAge < 4f || (replayMode && (fxFlags & 3) != 0 && fxAge < 15f);
 
             // 1. 麻木屏蔽: 隐藏左下体力条, 显示蘑菇幻觉层 (可配置开关)
             bool numbingWanted = dataFresh && (fxFlags & 1) != 0 && Plugin.Instance != null
@@ -382,9 +449,8 @@ namespace PeakCSR
                 && Plugin.Instance.SpectatorBlindWhiteout != null && Plugin.Instance.SpectatorBlindWhiteout.Value;
             ApplyBlindOverlay(blindWanted ? blindRemain : 0f, focusState, now);
 
-            // 3. 无限体力已有彩虹条, 补充糖分冲刺后处理即便在自由视角也能看 (仍在 SyncNativeHud 投影中处理则不重复)
-            // 这里只负责反重力球内 antiSVFX 跟随
-            bool insideAnti = dataFresh && IsFocusInsideSyncedAntiSphere(focusState);
+            // 3. 反重力球内 antiSVFX 跟随: 进入球体特效只依赖球体几何与跟随选手位置, 不与麻木帧新鲜度挂钩
+            bool insideAnti = IsFocusInsideSyncedAntiSphere(focusState);
             ApplyAntiSphereFx(insideAnti);
         }
 
@@ -395,6 +461,7 @@ namespace PeakCSR
             if (gui == null) return;
             try
             {
+                float dt = Mathf.Max(0.001f, Time.unscaledDeltaTime);
                 if (want)
                 {
                     if (!_numbManaged)
@@ -403,29 +470,85 @@ namespace PeakCSR
                         if (gui.staminaCanvasGroup != null) DOTween.Kill(gui.staminaCanvasGroup, false);
                         if (gui.mushroomsCanvasGroup != null) DOTween.Kill(gui.mushroomsCanvasGroup, false);
                     }
-                    if (gui.staminaCanvasGroup != null) gui.staminaCanvasGroup.alpha = Mathf.MoveTowards(gui.staminaCanvasGroup.alpha, 0f, Time.unscaledDeltaTime);
+                    // 体力条平滑隐藏期间保证父物体处于激活态, 否则切回非麻木选手时 CanvasGroup 所在物体可能处于关闭态
+                    if (gui.staminaCanvasGroup != null)
+                    {
+                        if (!gui.staminaCanvasGroup.gameObject.activeSelf) gui.staminaCanvasGroup.gameObject.SetActive(true);
+                        gui.staminaCanvasGroup.alpha = Mathf.MoveTowards(gui.staminaCanvasGroup.alpha, 0f, dt);
+                    }
                     if (gui.mushroomsCanvasGroup != null)
                     {
-                        gui.mushroomsCanvasGroup.alpha = Mathf.MoveTowards(gui.mushroomsCanvasGroup.alpha, 1f, Time.unscaledDeltaTime);
-                        gui.mushroomsCanvasGroup.gameObject.SetActive(true);
+                        gui.mushroomsCanvasGroup.alpha = Mathf.MoveTowards(gui.mushroomsCanvasGroup.alpha, 1f, dt);
+                        if (!gui.mushroomsCanvasGroup.gameObject.activeSelf) gui.mushroomsCanvasGroup.gameObject.SetActive(true);
                     }
                 }
-                else if (_numbManaged)
+                else
                 {
-                    _numbManaged = false;
-                    // 非原生 HUD 投影或关闭麻木开关时恢复体力条; 若 SpectatorNativeHud 正在投影则由它接管 (alpha 由原版 Numb 驱动 0)
-                    if (gui.staminaCanvasGroup != null) { DOTween.Kill(gui.staminaCanvasGroup, false); gui.staminaCanvasGroup.alpha = 1f; }
-                    if (gui.mushroomsCanvasGroup != null) { DOTween.Kill(gui.mushroomsCanvasGroup, false); gui.mushroomsCanvasGroup.alpha = 0f; gui.mushroomsCanvasGroup.gameObject.SetActive(false); }
+                    // 体力条与蘑菇层对称平滑恢复; staminaCanvasGroup 在原版中只在 StartNumb/StopNumb 改 alpha, 必须主动恢复
+                    float stamAlpha = gui.staminaCanvasGroup != null
+                        ? Mathf.MoveTowards(gui.staminaCanvasGroup.alpha, 1f, dt * 2f) : 1f;
+                    float mushAlpha = gui.mushroomsCanvasGroup != null
+                        ? Mathf.MoveTowards(gui.mushroomsCanvasGroup.alpha, 0f, dt * 2f) : 0f;
+                    if (gui.staminaCanvasGroup != null)
+                    {
+                        if (!gui.staminaCanvasGroup.gameObject.activeSelf) gui.staminaCanvasGroup.gameObject.SetActive(true);
+                        gui.staminaCanvasGroup.alpha = stamAlpha;
+                    }
+                    if (gui.mushroomsCanvasGroup != null)
+                    {
+                        gui.mushroomsCanvasGroup.alpha = mushAlpha;
+                        if (mushAlpha <= 0.001f && gui.mushroomsCanvasGroup.gameObject.activeSelf)
+                            gui.mushroomsCanvasGroup.gameObject.SetActive(false);
+                    }
+                    if (stamAlpha >= 0.999f && mushAlpha <= 0.001f)
+                    {
+                        _numbManaged = false;
+                        if (gui.staminaCanvasGroup != null) gui.staminaCanvasGroup.alpha = 1f;
+                        if (gui.mushroomsCanvasGroup != null) gui.mushroomsCanvasGroup.alpha = 0f;
+                    }
                 }
             }
             catch { }
         }
 
+        // 投影/回放激活期间屏蔽本地躯壳的 StartNumb/StopNumb (它的 DOFade.OnComplete 会把蘑菇层关掉、体力条拉回 1)
+        private static bool IsNumbProjectionManaged => SpectatorWorldView.ReplayModeActive
+            || SpectatorWorldView.IsActive()
+            || SpectatorNativeHud.IsProjectionActive();
+
+        [HarmonyPatch(typeof(GUIManager), "StartNumb")]
+        public static class SpectatorNumbStartGuardPatch
+        {
+            public static bool Prefix()
+            {
+                return !IsNumbProjectionManaged;
+            }
+        }
+
+        [HarmonyPatch(typeof(GUIManager), "StopNumb")]
+        public static class SpectatorNumbStopGuardPatch
+        {
+            public static bool Prefix()
+            {
+                if (!IsNumbProjectionManaged) return true;
+                // 已被屏蔽期间若 _numbManaged 正由 PCSR 接管, 交给 ApplyNumbMask 自己驱动恢复, 不走本地 StopNumb
+                return !_numbManaged;
+            }
+        }
+
         private static void ApplyBlindOverlay(float remainSeconds, LiveState state, float now)
         {
-            // 只在附着第一人称或跟随状态时显示, 自由飞行不糊屏幕; 可在手册单独关
-            SpectatorService spec = SpectatorService.Instance;
-            bool attached = spec != null && spec.Active && spec.Attached;
+            bool attached;
+            if (SpectatorWorldView.ReplayModeActive)
+            {
+                ReplayPlaybackService rp = ReplayPlaybackService.Instance;
+                attached = rp != null && rp.Attached;
+            }
+            else
+            {
+                SpectatorService spec = SpectatorService.Instance;
+                attached = spec != null && spec.Active && spec.Attached;
+            }
             bool active = remainSeconds > 0.05f && attached && state != null;
             // 排除死亡/完全昏迷时不挡屏幕, 与原版 IllegalScreenEffect 一致
             if (active && (state.Flags & 8) != 0) active = false;
@@ -473,19 +596,38 @@ namespace PeakCSR
 
         private static bool IsFocusInsideSyncedAntiSphere(LiveState state)
         {
-            if (state == null) return false;
-            Vector3 head = Vector3.zero;
-            bool hasHead = false;
             byte slot = SpectatorWorldView.ResolveFocusSlot(out bool found);
             if (!found) return false;
+            // 回放优先用回放轨道采样位置 (不依赖 LiveGhostManager); 自由视角下看相机是否处于力场内
+            if (SpectatorWorldView.ReplayModeActive)
+            {
+                ReplayPlaybackService rp = ReplayPlaybackService.Instance;
+                Vector3 head;
+                bool ok = false;
+                if (!rp.Attached)
+                {
+                    Camera cam = Camera.main;
+                    if (cam != null) { head = cam.transform.position; ok = true; }
+                    else return false;
+                }
+                else
+                {
+                    int fi = rp.Tracks.Count > 0 ? Mathf.Clamp(rp.FocusIndex, 0, rp.Tracks.Count - 1) : 0;
+                    ok = rp.TryGetSlotHeadPos((byte)fi, out head);
+                }
+                return ok && SpectatorWorldView.IsPointInAntiSphere(slot, head);
+            }
+            Vector3 headLive = Vector3.zero;
+            bool hasHead = false;
             try
             {
                 LiveGhostManager mgr = LiveGhostManager.Instance;
-                if (mgr != null) hasHead = mgr.TryGetHeadPosition(slot, out head);
+                if (mgr != null) hasHead = mgr.TryGetHeadPosition(slot, out headLive);
             }
             catch { }
+            if (!hasHead && state != null) { headLive = state.Position + Vector3.up * 0.8f; hasHead = headLive.sqrMagnitude > 0.01f; }
             if (!hasHead) return false;
-            return SpectatorWorldView.IsPointInAntiSphere(slot, head);
+            return SpectatorWorldView.IsPointInAntiSphere(slot, headLive);
         }
 
         private static void ApplyAntiSphereFx(bool inside)
@@ -517,6 +659,8 @@ namespace PeakCSR
             // 恢复幽灵材质 PropertyBlock (置 null 会清掉 GhostModelFactory 的其他属性, 因此只把 StatusGlow 清零)
             foreach (KeyValuePair<byte, GhostGlowState> kv in GlowStates) kv.Value.LastAppliedTime = -1f;
             GlowStates.Clear();
+            RootCacheBySlot.Clear();
+            SupportsGlowCache.Clear();
             try
             {
                 LiveGhostManager mgr = LiveGhostManager.Instance;
@@ -548,23 +692,6 @@ namespace PeakCSR
         }
     }
 
-    // ---------- GhostPlacements 80m 距离参照修正 + 视觉补丁接管 ----------
-
-    // 原生 GhostPlacements 用 localCharacter.Center (海滩躯壳) 判定 80m 显隐, 导致山上放置物全被关;
-    // GhostPlacements 原生只有 Update 驱动 UpdateCore -> AnimateVisuals, 没有 LateUpdate; 挂在 Update 后缀确保在其显隐判定后执行
-    [HarmonyPatch(typeof(GhostPlacements), "Update")]
-    public static class GhostPlacementsCameraAnchorPatch
-    {
-        public static void Postfix(GhostPlacements __instance)
-        {
-            try
-            {
-                if (__instance == null || !PcsrLiveRaceGate.IsWatchingOthers()) return;
-                SpectatorWorldPlacementsBridge.PatchVisibility(__instance);
-            }
-            catch { }
-        }
-    }
 
     // 驾驶脚本组件: 由 Plugin.Awake 挂载, 每帧驱动发送与观战渲染
     public sealed class SpectatorWorldDriver : MonoBehaviour
