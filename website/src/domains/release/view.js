@@ -140,13 +140,13 @@ const TRAFFIC_MODE_META = {
 };
 
 const TRAFFIC_MODE_HINT = {
-  normal: "流量充足，所有功能满速运行。用超 75% 后会优先给直播和下载限速，不影响打排位。",
-  eco: "已进入节能模式：网页直播和安装包下载已自动降速，排位对局保持满速。",
-  lowpower: "已进入限速保护：直播与下载进一步压缩，全力保障房间连接与分数结算。",
-  protected: "已进入深度保护：网页直播暂改为每 30 秒刷新一次画面，排位与结算完全不受影响。"
+  normal: "流量充足，所有功能满速运行。用超 75% 后会优先给直播、安装包和回放下载限速，不影响打排位。",
+  eco: "已进入节能模式：网页直播、安装包与回放下载已自动降速，排位对局保持满速。",
+  lowpower: "已进入限速保护：直播、安装包与回放下载进一步压缩，全力保障房间连接与分数结算。",
+  protected: "已进入深度保护：网页直播暂改为每 30 秒刷新一次画面，安装包与回放下载受限，排位与结算完全不受影响。"
 };
 
-// 右侧上下两张卡: 上栏整机 VPS 流量开销, 下栏安装包镜像额度
+// 右侧上下两张卡: 上栏整机 VPS 流量开销, 下栏安装包与回放包下载共享的月度镜像额度
 function trafficDashboardHtml(mirrorStatus, trafficStatus) {
   const vps = trafficStatus || mirrorStatus?.vpsTraffic || null;
   const mode = vps ? (TRAFFIC_MODE_META[vps.mode] || TRAFFIC_MODE_META.normal) : null;
@@ -210,7 +210,7 @@ let vpsBody = "";
     ? `
       <div class="tp-main-row">
         <div class="tp-big"><strong class="mono">${dlUsedGb.toFixed(2)}</strong><span class="tp-unit mono">/ ${dlBudgetGb.toFixed(0)} GB</span></div>
-        <span class="tp-badge ${dlExhausted ? "is-protected" : "is-normal"}"><i></i>${dlExhausted ? "已转 GitHub" : "直连正常"}</span>
+        <span class="tp-badge ${dlExhausted ? "is-protected" : "is-normal"}"><i></i>${dlExhausted ? "额度已用尽" : "直连正常"}</span>
       </div>
       <div class="tp-meter-block">
         <div class="tp-meter-track">
@@ -221,7 +221,7 @@ let vpsBody = "";
         <span>正在下载 <strong class="mono">${active} / ${globalMax} 人</strong></span>
         <span>单线限速 <strong class="mono">${speedText}</strong></span>
       </div>
-      <p class="tp-hint">${dlExhausted ? "镜像额度已满或处于保护期，点击 VPS 镜像下载会自动改用 GitHub 线路。" : "只有下载 zip 安装包才会用这里的额度；额度用完后会自动改用 GitHub 下载。"}</p>
+      <p class="tp-hint">${dlExhausted ? "下载额度已用尽或处于流量保护期：模组 zip 已自动转 GitHub 下载，回放包下载暂时受限。" : "模组 zip 安装包与回放包下载共用这里的月度额度；额度用完后 zip 自动转 GitHub，回放下载暂停。"}</p>
     `
     : `<p class="tp-offline">镜像线路状态暂未返回，可以直接走 GitHub Releases 下载，不受影响。</p>`;
 
@@ -235,7 +235,7 @@ let vpsBody = "";
     </section>
     <section class="traffic-panel-card">
       <header class="tp-card-head">
-        <h3>安装包镜像额度 <span class="tp-sub-inline">仅统计 zip 包下载</span></h3>
+        <h3>下载镜像额度 <span class="tp-sub-inline">安装包 zip 与回放包下载共用</span></h3>
         <span class="tp-live-tag">30 秒自动刷新</span>
       </header>
       <div class="tp-card-body">${dlBody}</div>
