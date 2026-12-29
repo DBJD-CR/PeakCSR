@@ -127,6 +127,7 @@ namespace PeakCSR
 
         private void OnLanguageChanged()
         {
+            // 未构建的页在下次切到时会按新语言直接建好
             if (_profileBiomeDropdown != null)
             {
                 _profileBiomeDropdown.SetOptions(PcsrBiomes.ColoredLabels(CsrLoc.Current == CsrLanguage.ZhCn));
@@ -223,6 +224,8 @@ namespace PeakCSR
             try { mySteamId = SteamIdentity.GetSteamId64(); } catch { }
             bool isSelf = !string.IsNullOrEmpty(mySteamId) && steamId == mySteamId;
             _profileIsSelf = isSelf;
+            EnsurePageBuilt(0);
+            EnsurePageBuilt((int)_tab);
             ShowSelfEditors(isSelf);
             if (isSelf && _profileNickInput != null && !_profileNickInput.isFocused)
             {
@@ -748,15 +751,64 @@ namespace PeakCSR
             UiKit.TintOnBar(close);
             close.onClick.AddListener(new UnityAction(CloseProfileCard));
 
-            RectTransform body = _profileWindow.Body;
-            float inner = w - 52f;
-
-            // 三个页面容器
-            _tabPages[0] = BuildOverviewPage(body, inner, h, titleH);
-            _tabPages[1] = BuildBestsPage(body, inner, h, titleH);
-            _tabPages[2] = BuildPrefsPage(body, inner, h, titleH);
-
+            // 页面按需构建: 首次打开只建当前页 (默认概览), 其余切到或闲时预热再建
+            EnsurePageBuilt((int)_tab);
             _profileRoot.gameObject.SetActive(false);
+        }
+
+        private void EnsurePageBuilt(int index)
+        {
+            if (_profileWindow == null || index < 0 || index >= _tabPages.Length) return;
+            if (_tabPages[index] != null) return;
+            float w = 840f, h = 760f, titleH = 74f;
+            float inner = w - 52f;
+            RectTransform body = _profileWindow.Body;
+            if (index == 0) _tabPages[index] = BuildOverviewPage(body, inner, h, titleH);
+            else if (index == 1) _tabPages[index] = BuildBestsPage(body, inner, h, titleH);
+            else _tabPages[index] = BuildPrefsPage(body, inner, h, titleH);
+        }
+
+        // 供闲时预热: 只建壳或指定页, 不触发网络/音效/状态位
+        public void PrewarmShell()
+        {
+            if (_profileRoot == null) BuildProfileUi();
+        }
+
+        public void PrewarmPage(int index)
+        {
+            if (_profileRoot == null) BuildProfileUi();
+            EnsurePageBuilt(index);
+        }
+
+        public void PrewarmDropdownRows()
+        {
+            if (_profileBiomeDropdown != null) _profileBiomeDropdown.PrewarmRows();
+            if (_profileDislikedDropdown != null) _profileDislikedDropdown.PrewarmRows();
+            if (_profileCountryDropdown != null) _profileCountryDropdown.PrewarmRows();
+        }
+
+        public System.Collections.IEnumerator PrewarmRenderPages()
+        {
+            PrewarmShell();
+            if (_profileRoot == null || _profileWindow == null) yield break;
+            for (int i = 0; i < _tabPages.Length; i++) EnsurePageBuilt(i);
+
+            CanvasGroup cg = UiPrewarmService.BeginHiddenActivation(_profileRoot.gameObject, out bool addedCg);
+            for (int i = 0; i < _tabPages.Length; i++)
+            {
+                if (_profileRoot != null && !_profileRoot.gameObject.activeSelf) _profileRoot.gameObject.SetActive(true);
+                for (int j = 0; j < _tabPages.Length; j++)
+                {
+                    if (_tabPages[j] != null) _tabPages[j].SetActive(j == i);
+                }
+                UiPrewarmService.FlushLabelsUnder(_profileRoot);
+                yield return null;
+            }
+            UiPrewarmService.EndHiddenActivation(_profileRoot.gameObject, cg, addedCg);
+            for (int j = 0; j < _tabPages.Length; j++)
+            {
+                if (_tabPages[j] != null) _tabPages[j].SetActive(j == (int)_tab);
+            }
         }
 
         private GameObject BuildOverviewPage(RectTransform body, float inner, float w, float titleH)
@@ -1006,6 +1058,7 @@ namespace PeakCSR
         private void SetTab(Tab tab)
         {
             _tab = tab;
+            EnsurePageBuilt((int)tab);
             for (int i = 0; i < _tabPages.Length; i++)
             {
                 if (_tabPages[i] != null) _tabPages[i].SetActive(i == (int)tab);
