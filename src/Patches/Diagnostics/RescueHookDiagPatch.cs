@@ -38,10 +38,21 @@ namespace PeakCSR
             public string Branch = "";
 
             public bool Active = true;
+            public readonly List<string> Lines = new List<string>();
         }
 
         private static readonly Dictionary<RescueHook, Session> Sessions = new Dictionary<RescueHook, Session>();
+        private static readonly Dictionary<RescueHook, string> PendingFireLogs = new Dictionary<RescueHook, string>();
         private static int _nextId;
+
+        private static void FlushSession(Session s, string summary, bool warning)
+        {
+            s.Lines.Add(summary);
+            string block = string.Join("\n", s.Lines.ToArray());
+            s.Lines.Clear();
+            if (warning) PcsrLog.LogWarning(block);
+            else PcsrLog.LogInfo(block);
+        }
 
         private static string Fmt(Vector3 v)
         {
@@ -196,7 +207,7 @@ namespace PeakCSR
                     + " belowMin=" + (Vector3.Distance(ray.origin, best.point) < hook.minRaycastDistance)
                 : "EMPTY endFireDist=" + Vector3.Distance(ray.origin, endFire).ToString("F2");
 
-            PcsrLog.LogInfo("[PeakCSR] 钩爪发射 item=" + item.itemID
+            PendingFireLogs[hook] = "[PeakCSR] 钩爪发射 item=" + item.itemID
                 + " range=" + range.ToString("F1") + " minRay=" + hook.minRaycastDistance.ToString("F1")
                 + " camPos=" + Fmt(ray.origin) + " fwd=" + Fmt(ray.direction)
                 + "\n  原版射线结果={" + bestStr + "}"
@@ -204,7 +215,7 @@ namespace PeakCSR
                 + "\n  含Default层首个命中={" + (onAllPhys.Length > 0 ? DescribeHit(onAllPhys[0]) : "none") + "}"
                 + "\n  纯地形层首个命中={" + (onTerrainOnly.Length > 0 ? DescribeHit(onTerrainOnly[0]) : "none") + "}"
                 + "\n  玩家位置=" + Fmt(holder.Center) + " 射线判定角色=" + item.raycastingCharacter
-                + " 攀爬状态=[" + DescribeClimb(holder) + "]");
+                + " 攀爬状态=[" + DescribeClimb(holder) + "]";
         }
 
         public static void OnRescueWallRpc(RescueHook hook, bool hitNothing, Vector3 targetPos)
@@ -223,6 +234,12 @@ namespace PeakCSR
                 StartTime = Time.time
             };
             Sessions[hook] = s;
+            string fireLog;
+            if (PendingFireLogs.TryGetValue(hook, out fireLog))
+            {
+                s.Lines.Add(fireLog);
+                PendingFireLogs.Remove(hook);
+            }
 
             float dist = Vector3.Distance(s.StartCenter, targetPos);
             Vector3 toTarget = targetPos - s.StartCenter;
@@ -230,7 +247,7 @@ namespace PeakCSR
             if (camFwd.sqrMagnitude < 0.0001f) camFwd = Vector3.forward;
             float align = toTarget.sqrMagnitude > 0.0001f ? Vector3.Dot(camFwd, toTarget.normalized) : 0f;
 
-            PcsrLog.LogInfo("[PeakCSR] 钩爪墙牵引开始 次数=" + s.Id + " hitNothing=" + hitNothing
+            s.Lines.Add("[PeakCSR] 钩爪墙牵引开始 次数=" + s.Id + " hitNothing=" + hitNothing
                 + " 起点=" + Fmt(s.StartCenter) + " 髋部=" + Fmt(GetHipPos(GetHip(holder), holder))
                 + " 目标点=" + Fmt(targetPos) + " 目标距离=" + dist.ToString("F2")
                 + " 与视线夹角余弦=" + align.ToString("F3")
@@ -247,11 +264,18 @@ namespace PeakCSR
             if (holder == null || !holder.IsLocal) return;
 
             Character target = characterView != null ? characterView.GetComponent<Character>() : null;
-            PcsrLog.LogInfo("[PeakCSR] 钩爪命中角色 次数=" + (++_nextId)
+            string msg = "[PeakCSR] 钩爪命中角色 次数=" + (++_nextId)
                 + " 目标=" + SafeCharName(target)
                 + " 目标位置=" + (target != null ? Fmt(target.Center) : "null")
                 + " 目标是自己吗=" + (target == holder)
-                + " 注意此分支只拉队友不拉自己 初始攀爬状态=[" + DescribeClimb(holder) + "]");
+                + " 注意此分支只拉队友不拉自己 初始攀爬状态=[" + DescribeClimb(holder) + "]";
+            string fireLog;
+            if (PendingFireLogs.TryGetValue(hook, out fireLog))
+            {
+                msg = fireLog + "\n" + msg;
+                PendingFireLogs.Remove(hook);
+            }
+            PcsrLog.LogInfo(msg);
         }
 
         public static void OnLetGo(RescueHook hook)
@@ -269,7 +293,7 @@ namespace PeakCSR
 
             string verdict = s.SuspectedStuck ? "判定卡原地" : (elapsed > 0.4f && horiz < 2f ? "位移偏小" : "正常移动");
 
-            PcsrLog.LogInfo("[PeakCSR] 钩爪松手 次数=" + s.Id
+            string summary = "[PeakCSR] 钩爪松手 次数=" + s.Id
                 + " 类型=" + s.Kind + " hitNothing=" + s.HitNothing
                 + " 持续=" + elapsed.ToString("F2") + "秒"
                 + " 总位移=" + Fmt(disp) + " 水平位移=" + horiz.ToString("F2") + " 垂直位移=" + disp.y.ToString("F2")
@@ -279,10 +303,14 @@ namespace PeakCSR
                 + " 失控总时长=" + s.ZeroRagdollControlTimeInWindow.ToString("F2")
                 + " 窗口内粘地累计=" + s.StuckSeconds.ToString("F2")
                 + " 结果=" + verdict
-                + " 结束攀爬状态=[" + DescribeClimb(holder) + "]");
+                + " 结束攀爬状态=[" + DescribeClimb(holder) + "]";
+
+            if (verdict != "正常移动")
+                FlushSession(s, summary, true);
 
             s.Active = false;
             Sessions.Remove(hook);
+            PendingFireLogs.Remove(hook);
         }
 
         public static void OnFixedUpdatePostfix(RescueHook hook)
@@ -299,8 +327,8 @@ namespace PeakCSR
             bool isPulling = _rIsPulling != null ? _rIsPulling(hook) : (FIsPulling != null && (bool)FIsPulling.GetValue(hook));
             if (!isPulling)
             {
-                PcsrLog.LogInfo("[PeakCSR] 钩爪牵引异常提前消失 次数=" + s.Id
-                    + " 当前位置=" + Fmt(holder.Center) + " 未走正常松手流程");
+                FlushSession(s, "[PeakCSR] 钩爪牵引异常提前消失 次数=" + s.Id
+                    + " 当前位置=" + Fmt(holder.Center) + " 未走正常松手流程", true);
                 s.Active = false;
                 Sessions.Remove(hook);
                 return;
@@ -340,7 +368,7 @@ namespace PeakCSR
             if (inWindow && !s.WindowSnapshotLogged)
             {
                 s.WindowSnapshotLogged = true;
-                PcsrLog.LogInfo("[PeakCSR] 钩爪进入拉力窗口 次数=" + s.Id
+                s.Lines.Add("[PeakCSR] 钩爪进入拉力窗口 次数=" + s.Id
                     + " sinceFire=" + sinceFire.ToString("F2") + " hitNothing=" + hitNothing
                     + " 分支=" + s.Branch + " 位移=" + Fmt(disp) + " 剩余距离=" + distNow.ToString("F2")
                     + " 髋部速度=" + Fmt(hipVel) + " 朝目标速度=" + towardSpeed.ToString("F2")
@@ -356,7 +384,7 @@ namespace PeakCSR
                 && (d.isClimbing || d.isRopeClimbing || d.isVineClimbing || d.currentClimbHandle != null))
             {
                 s.ClimbRegrabLogged = true;
-                PcsrLog.LogWarning("[PeakCSR] 钩爪牵引途中进入攀爬状态 次数=" + s.Id
+                s.Lines.Add("[PeakCSR] 钩爪牵引途中进入攀爬状态 次数=" + s.Id
                     + " sinceFire=" + sinceFire.ToString("F2") + " 状态=[" + DescribeClimb(holder) + "]");
             }
 
@@ -370,7 +398,7 @@ namespace PeakCSR
                     s.IsStuckNow = true;
                     s.SuspectedStuck = true;
                     s.StuckSeconds = s.SlowDuration;
-                    PcsrLog.LogWarning("[PeakCSR] 钩爪疑似卡原地 次数=" + s.Id
+                    s.Lines.Add("[PeakCSR] 钩爪疑似卡原地 次数=" + s.Id
                         + " sinceFire=" + sinceFire.ToString("F2") + " hitNothing=" + hitNothing
                         + " 分支=" + s.Branch + " 髋部刚体速度=" + Fmt(hipVel) + " 朝目标速度=" + towardSpeed.ToString("F2")
                         + " 控制权重=" + (d != null ? d.currentRagdollControll.ToString("F2") : "n/a")
@@ -385,7 +413,7 @@ namespace PeakCSR
             {
                 if (s.IsStuckNow && hipVel.magnitude >= 3f)
                 {
-                    PcsrLog.LogInfo("[PeakCSR] 钩爪脱离粘滞恢复移动 次数=" + s.Id
+                    s.Lines.Add("[PeakCSR] 钩爪脱离粘滞恢复移动 次数=" + s.Id
                         + " sinceFire=" + sinceFire.ToString("F2") + " 髋部速度=" + Fmt(hipVel)
                         + " 朝目标速度=" + towardSpeed.ToString("F2"));
                 }
@@ -400,9 +428,10 @@ namespace PeakCSR
             Session s;
             if (Sessions.TryGetValue(hook, out s) && s != null && s.Active)
             {
-                PcsrLog.LogInfo("[PeakCSR] 钩爪组件在牵引期间被销毁 次数=" + s.Id);
+                FlushSession(s, "[PeakCSR] 钩爪组件在牵引期间被销毁 次数=" + s.Id, true);
             }
             Sessions.Remove(hook);
+            PendingFireLogs.Remove(hook);
         }
 
         private static bool GetBool(FieldInfo f, object o)
