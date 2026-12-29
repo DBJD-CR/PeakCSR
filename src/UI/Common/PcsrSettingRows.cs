@@ -627,6 +627,7 @@ namespace PeakCSR
         // 旧实现每段都新建一个临时文本再 SetParent 进卡片, 手册一次要建上千个
         // 临时 GameObject 并触发两次布局, 是打开卡顿的另一半原因。
         private TextMeshProUGUI _measureProbe;
+        private static readonly Dictionary<string, float> _measureCache = new Dictionary<string, float>(StringComparer.Ordinal);
 
         private float MeasureText(string text, float fontSize, float width,
             float lineSpacing = 6f, float paragraphSpacing = 8f)
@@ -634,6 +635,10 @@ namespace PeakCSR
             float fallback = fontSize * 1.5f;
             if (string.IsNullOrEmpty(text)) return fallback;
             float w = Mathf.Max(40f, width);
+            string key = fontSize + "|" + w.ToString("F1") + "|" + lineSpacing + "|" + paragraphSpacing + "|" + text;
+            float cached;
+            if (_measureCache.TryGetValue(key, out cached)) return cached;
+
             if (_measureProbe == null)
             {
                 // 探针放在内容最上方之外, 被 RectMask2D 裁掉, 只用于测量
@@ -648,7 +653,13 @@ namespace PeakCSR
                 RectTransform rt = (RectTransform)_measureProbe.transform;
                 rt.sizeDelta = new Vector2(w, fontSize * 1.4f);
                 Vector2 pref = _measureProbe.GetPreferredValues(text, w, 0f);
-                if (pref.y > 0f) return Mathf.Max(pref.y, fontSize * 1.4f);
+                if (pref.y > 0f)
+                {
+                    float result = Mathf.Max(pref.y, fontSize * 1.4f);
+                    if (_measureCache.Count >= 8192) _measureCache.Clear();
+                    _measureCache[key] = result;
+                    return result;
+                }
             }
             catch (Exception ex)
             {
