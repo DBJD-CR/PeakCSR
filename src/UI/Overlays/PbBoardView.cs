@@ -192,6 +192,13 @@ namespace PeakCSR
             if (Input.GetKeyDown(KeyCode.Escape)) Close();
         }
 
+        internal void PrewarmUi()
+        {
+            if (_root == null) BuildUi();
+            Refresh();
+            if (_root != null && _root.gameObject.activeSelf) _root.gameObject.SetActive(false);
+        }
+
         private void BuildUi()
         {
             Canvas canvas = NativeUiFactory.GetCanvas();
