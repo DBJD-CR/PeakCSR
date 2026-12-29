@@ -35,6 +35,8 @@ namespace PeakCSR
 
         private string[] _options = new string[0];
         private int _value = -1;
+        private int _styledValue = int.MinValue;
+        private float _fontSize = 17f;
         private bool _open;
         // 已滚过的像素: 越大表示内容越往上移
         private float _scrollY;
@@ -72,6 +74,7 @@ namespace PeakCSR
         private void Build(string[] options, int initialValue, float fontSize)
         {
             _options = options ?? new string[0];
+            _fontSize = fontSize;
 
             // 闭合态的按钮本体
             GameObject btnGo = new GameObject("Field", typeof(RectTransform), typeof(Image), typeof(Button));
@@ -138,9 +141,22 @@ namespace PeakCSR
             _content.pivot = new Vector2(0f, 1f);
             _content.anchoredPosition = Vector2.zero;
 
-            BuildRows(this, fontSize);
             SetValue(initialValue, false);
             _listRoot.gameObject.SetActive(false);
+        }
+
+        // 下拉行惰性构建: 窗口预热/打开时不再一次铺出上百个隐藏按钮, 首次展开或闲时预热再建
+        public void PrewarmRows()
+        {
+            EnsureRowsBuilt();
+        }
+
+        private void EnsureRowsBuilt()
+        {
+            if (_options.Length == 0 || _rows.Count == _options.Length) return;
+            BuildRows(this, _fontSize);
+            _styledValue = int.MinValue;
+            ApplyRowStyles();
         }
 
         private static void BuildRows(PcsrDropdown dd, float fontSize)
@@ -223,8 +239,24 @@ namespace PeakCSR
             if (!changed) return;
 
             _options = options ?? new string[0];
-            BuildRows(this, _label != null ? _label.fontSize : 17f);
-            ApplyLayout();
+            if (_rows.Count > 0)
+            {
+                if (_rows.Count != _options.Length)
+                {
+                    BuildRows(this, _fontSize);
+                }
+                else
+                {
+                    for (int i = 0; i < _rowLabels.Count; i++)
+                    {
+                        if (_rowLabels[i] != null) _rowLabels[i].text = _options[i] ?? "";
+                    }
+                    if (_content != null) _content.sizeDelta = new Vector2(0f, OptionsContentHeight);
+                }
+                _styledValue = int.MinValue;
+                ApplyRowStyles();
+            }
+            if (_open) ApplyLayout();
             SetValue(_value, false);
         }
 
@@ -240,13 +272,21 @@ namespace PeakCSR
                 // 有选中项才用高亮色, 空值保持灰一点, 视觉上像"未选择"
                 _label.color = _value >= 0 ? PeakWindowStyle.TextOnBar : new Color(1f, 1f, 1f, 0.65f);
             }
+            ApplyRowStyles();
+
+            if (notify && changed && OnValueChanged != null) OnValueChanged(_value);
+        }
+
+        private void ApplyRowStyles()
+        {
+            if (_rows.Count == 0 || _styledValue == _value) return;
+            _styledValue = _value;
             for (int i = 0; i < _rowLabels.Count; i++)
             {
+                if (_rowLabels[i] == null) continue;
                 _rowLabels[i].color = i == _value ? PeakWindowStyle.Heading : PeakWindowStyle.TextPrimary;
                 _rowLabels[i].fontStyle = i == _value ? FontStyles.Bold : FontStyles.Normal;
             }
-
-            if (notify && changed && OnValueChanged != null) OnValueChanged(_value);
         }
 
         private void Pick(int index)
@@ -268,6 +308,7 @@ namespace PeakCSR
         public void Open()
         {
             if (_listRoot == null || _options.Length == 0) return;
+            EnsureRowsBuilt();
             _open = true;
             _listRoot.gameObject.SetActive(true);
             _listRoot.SetAsLastSibling();
