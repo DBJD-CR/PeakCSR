@@ -49,6 +49,7 @@ namespace PeakCSR
         public BepInEx.Configuration.ConfigEntry<bool> SpectatorPlacementShowAll;
         public BepInEx.Configuration.ConfigEntry<bool> SpectatorNumbHudMask;
         public BepInEx.Configuration.ConfigEntry<bool> SpectatorBlindWhiteout;
+        public BepInEx.Configuration.ConfigEntry<bool> ReplayDefogEnabled;
 
 #if PCSR_DEV
         // 日志窗口: 启动游戏时自动拉一个独立终端实时 tail BepInEx/LogOutput.log
@@ -91,6 +92,7 @@ namespace PeakCSR
             SpectatorPlacementShowAll = _config.SpectatorPlacementShowAll;
             SpectatorNumbHudMask = _config.SpectatorNumbHudMask;
             SpectatorBlindWhiteout = _config.SpectatorBlindWhiteout;
+            ReplayDefogEnabled = _config.ReplayDefogEnabled;
 #if PCSR_DEV
             LogWindowAutoOpen = _config.LogWindowAutoOpen;
             LogWindowFilterPeakCsr = _config.LogWindowFilterPeakCsr;
@@ -427,6 +429,9 @@ namespace PeakCSR
         {
             // 启动时恢复上次异常退出遗留的回放 checkpoint
             try { ReplayLocalLibrary.RecoverStaleCheckpoints(); } catch { }
+
+            // 进入主菜单后闲时分帧预热各窗口 UI 树、字形图集与贴图/Shader, 消除首次打开卡顿
+            UiPrewarmService.StartIfNeeded();
         }
 
         private void OnDestroy()
