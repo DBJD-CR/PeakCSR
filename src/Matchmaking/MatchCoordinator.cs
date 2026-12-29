@@ -94,7 +94,17 @@ namespace PeakCSR
         }
 
         // 实时协议消息派发 (委托 MatchPacketRouter)
-        private void OnLiveChatReceived(ChatEntry entry) { Router.OnLiveChatReceived(entry); }
+        // 必须 try-catch 兜底: RaceLiveConnection.ChatEntryReceived 是多播事件, 这里抛异常会掐断后续订阅者
+        // (SpectatorSplitLedger / SpectatorFuelSync / 聊天 UI 全部收不到包)
+        private void OnLiveChatReceived(ChatEntry entry)
+        {
+            try { Router.OnLiveChatReceived(entry); }
+            catch (Exception ex)
+            {
+                if (DiagOnce.First("match.packet.router"))
+                    PcsrLog.LogWarning("[PeakCSR] 实时协议派发异常 (已隔离, 不影响观战台账): " + DiagOnce.Describe(ex, "match.packet.router"));
+            }
+        }
 
         public void Dispose()
         {
