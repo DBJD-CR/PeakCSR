@@ -361,16 +361,28 @@ namespace PeakCSR
                 LadderSyncService svc = LadderSyncService.Instance;
                 int count = svc != null && svc.History != null ? svc.History.Count : 0;
                 bool loading = svc != null && svc.HistoryLoading;
+                bool pageLoading = svc != null && svc.HistoryPageLoading;
                 CsrLanguage lang = CsrLoc.Current;
 
                 // 空缓存兜底
                 if (count == 0 && svc != null) svc.EnsureHistoryLoaded();
 
+                // 触底后停住滚轮不会再触发滚动回调, 这里随 0.2s 面板刷新持续补翻
+                if (svc != null && _list != null && _list.IsNearBottom(3) && svc.TryFetchMoreHistory())
+                    pageLoading = true;
+
+                long newestAt = count > 0 && svc.History[0] != null ? svc.History[0].SettledAtMs : 0L;
+                long oldestAt = count > 0 && svc.History[count - 1] != null ? svc.History[count - 1].SettledAtMs : 0L;
+
                 // 面板被 0.2s 高频拉起: 指纹没变就不重排富文本
-                if (count == _boundCount && loading == _boundLoading && lang == _boundLang) return;
+                if (count == _boundCount && loading == _boundLoading && pageLoading == _boundPageLoading
+                    && lang == _boundLang && newestAt == _boundNewestAt && oldestAt == _boundOldestAt) return;
                 _boundCount = count;
                 _boundLoading = loading;
+                _boundPageLoading = pageLoading;
                 _boundLang = lang;
+                _boundNewestAt = newestAt;
+                _boundOldestAt = oldestAt;
                 ApplyHeaderText();
                 ApplyChipStates();
 
@@ -379,8 +391,10 @@ namespace PeakCSR
                 if (_lblMeta != null)
                 {
                     if (loading) _lblMeta.text = CsrLoc.T("win.history.loading");
-                    else if (_visible.Count == count) _lblMeta.text = CsrLoc.T("win.history.count_scroll", count);
-                    else _lblMeta.text = CsrLoc.T("win.history.count_filtered", _visible.Count, count);
+                    else if (pageLoading) _lblMeta.text = CsrLoc.T("win.history.loading_more");
+                    else if (_visible.Count != count) _lblMeta.text = CsrLoc.T("win.history.count_filtered", _visible.Count, count);
+                    else if (svc != null && svc.HasMoreHistory) _lblMeta.text = CsrLoc.T("win.history.count_more", count);
+                    else _lblMeta.text = CsrLoc.T("win.history.count_scroll", count);
                 }
                 if (_list == null) return;
 
@@ -390,18 +404,22 @@ namespace PeakCSR
             });
         }
 
-        // 上次绘制时的数据指纹: 条数 + 加载态 + 语言
+        // 上次绘制时的数据指纹: 条数 + 加载态 + 语言 + 首尾时间戳
         private int _boundCount = -1;
         private bool _boundLoading;
+        private bool _boundPageLoading;
         private CsrLanguage _boundLang = CsrLanguage.ZhCn;
+        private long _boundNewestAt = -1L;
+        private long _boundOldestAt = -1L;
 
         // 滚动后按当前可视起点重绘 (数据源用最新缓存), 滚到底附近时自动加载下一页
         private void RefillFromCurrentScroll()
         {
             LadderSyncService svc = LadderSyncService.Instance;
-            if (svc != null && _list != null && _list.IsNearBottom(3) && svc.TryFetchMoreHistory())
+            if (svc != null && _list != null && _list.IsNearBottom(3))
             {
-                _boundCount = -1;
+                svc.TryFetchMoreHistory();
+                _boundPageLoading = svc.HistoryPageLoading;
             }
             FillRows(svc);
         }
