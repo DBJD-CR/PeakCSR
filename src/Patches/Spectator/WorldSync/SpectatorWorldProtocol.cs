@@ -25,6 +25,10 @@ namespace PeakCSR
         public const byte KindAntiSphere = 0x06;  // C 类: 反重力炮打出的反重力球
         public const byte KindLuggage = 0x07;     // 原生设施: 该选手世界里已开启的行李箱 (id = 场景 PhotonView ViewID)
         public const byte KindPlayerFx = 0x08;    // 选手级状态: 致盲/麻木/护符光环 (id 固定 0)
+        public const byte KindProp = 0x09;        // 静态放置设施: 绳锚 (RopeAnchor) / 锤入岩钉等纯外观 prefab
+        public const byte KindHook = 0x0A;        // 救援钩爪 (RescueHook) 拉拽中的钩爪链 (startPos + endPos)
+        public const byte KindBalloon = 0x0B;     // 选手身上绑的气球 (TiedBalloon 位置 + 颜色索引)
+        public const byte KindCampfire = 0x0C;    // 场景中已点燃的篝火 (位置匹配本地地图篝火做纯视觉点燃)
 
         // Event 子类型
         public const byte EvtCloneShot = 0x01;    // 复制枪光束与成功/失败粒子
@@ -96,21 +100,68 @@ namespace PeakCSR
             return UnityEngine.Quaternion.Normalize(q);
         }
 
+        private static readonly Dictionary<string, byte[]> Utf8Cache = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        private static readonly byte[] EmptyBytes = new byte[0];
+
         public static void WriteString(BinaryWriter w, string s)
         {
-            byte[] bytes = string.IsNullOrEmpty(s) ? new byte[0] : Encoding.UTF8.GetBytes(s);
+            byte[] bytes;
+            if (string.IsNullOrEmpty(s))
+            {
+                bytes = EmptyBytes;
+            }
+            else if (!Utf8Cache.TryGetValue(s, out bytes))
+            {
+                byte[] encoded = Encoding.UTF8.GetBytes(s);
+                bytes = encoded.Length > 48 ? SlicePrefix(encoded, 48) : encoded;
+                if (Utf8Cache.Count >= 1024) Utf8Cache.Clear();
+                Utf8Cache[s] = bytes;
+            }
             int len = bytes.Length > 48 ? 48 : bytes.Length;
             w.Write((byte)len);
             if (len > 0) w.Write(bytes, 0, len);
+        }
+
+        private static byte[] SlicePrefix(byte[] src, int len)
+        {
+            byte[] dst = new byte[len];
+            Array.Copy(src, dst, len);
+            return dst;
         }
 
         public static string ReadString(BinaryReader r)
         {
             int len = r.ReadByte();
             if (len == 0) return "";
-            byte[] b = r.ReadBytes(len);
-            if (b.Length != len) throw new EndOfStreamException();
-            return Encoding.UTF8.GetString(b);
+            return Encoding.UTF8.GetString(r.ReadBytes(len), 0, len);
+        }
+
+        // 零中间字节数组读取: 直接从原始帧按偏移解码 UTF8
+        public static string ReadStringFromSpan(byte[] buf, int offset, int len, ref int pos)
+        {
+            if (pos >= offset + len) throw new EndOfStreamException();
+            int slen = buf[pos++];
+            if (slen == 0) return "";
+            if (slen > 48 || pos + slen > offset + len) throw new EndOfStreamException();
+            string s = Encoding.UTF8.GetString(buf, pos, slen);
+            pos += slen;
+            return s;
+        }
+
+        public static void WriteStringToSpan(byte[] dst, ref int pos, string s)
+        {
+            byte[] bytes;
+            if (string.IsNullOrEmpty(s)) bytes = EmptyBytes;
+            else if (!Utf8Cache.TryGetValue(s, out bytes))
+            {
+                byte[] encoded = Encoding.UTF8.GetBytes(s);
+                bytes = encoded.Length > 48 ? SlicePrefix(encoded, 48) : encoded;
+                if (Utf8Cache.Count >= 1024) Utf8Cache.Clear();
+                Utf8Cache[s] = bytes;
+            }
+            int n = bytes.Length > 48 ? 48 : bytes.Length;
+            dst[pos++] = (byte)n;
+            if (n > 0) { Array.Copy(bytes, 0, dst, pos, n); pos += n; }
         }
 
         public static string CultureInv(float v) => v.ToString(CultureInfo.InvariantCulture);
