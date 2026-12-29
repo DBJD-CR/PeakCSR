@@ -105,6 +105,8 @@ namespace PeakCSR
         public readonly ConfigEntry<bool> SpectatorNumbHudMask;
         // 致盲白光效果投影 (默认关闭, 避免部分玩家不适; 自动受光敏模式减弱)
         public readonly ConfigEntry<bool> SpectatorBlindWhiteout;
+        // 回放去雾与假山隐藏 (消除远景雾/山影周期闪烁, 默认开启)
+        public readonly ConfigEntry<bool> ReplayDefogEnabled;
 
         public ModConfig(ConfigFile file)
         {
@@ -230,15 +232,17 @@ namespace PeakCSR
                 PcsrLog.LogWarning("[PeakCSR] 观战默认参数迁移失败: " + ex.Message);
             }
             SpectatorHudStaminaSfx = file.Bind("Spectator", "HudStaminaSfx", true,
-                "true = 同步原生 HUD 时播放被观战选手的低体力提示音 (增强沉浸感)");
+                "true = 同步原生 HUD 时播放被观战选手的低体力提示音");
             SpectatorWorldSyncEnabled = file.Bind("Spectator", "WorldSyncEnabled", true,
-                "true = 观战时同步显示选手放置/投掷的物品与场景改造 (地面散落物/绳索/锁链/魔豆藤/大炮/反重力球/箱子开盖/复制枪特效)");
+                "true = 观战时同步显示选手放置/投掷的物品与场景改造");
             SpectatorPlacementShowAll = file.Bind("Spectator", "PlacementShowAll", false,
-                "false = 世界里只显示当前跟随选手的放置物与已开箱子 (默认, 干净防重叠); true = 同时显示两名选手的放置物并轻微分色区分");
+                "false = 世界里只显示当前跟随选手的放置物与已开箱子; true = 同时显示两名选手的放置物并轻微分色区分");
             SpectatorNumbHudMask = file.Bind("Spectator", "NumbHudMask", true,
-                "true = 被跟随选手处于麻木 (Numb) 状态时, 投影隐藏左下体力条并显示幻觉蘑菇特效");
+                "true = 被跟随选手处于麻木状态时, 投影隐藏左下体力条并显示幻觉蘑菇特效");
             SpectatorBlindWhiteout = file.Bind("Spectator", "BlindWhiteout", false,
                 "true = 被跟随选手被致盲时, 第一人称观战视角显示白光致盲效果 (默认关闭, 自动受光敏保护减弱)");
+            ReplayDefogEnabled = file.Bind("Replay", "DefogEnabled", true,
+                "true = 回放期间持续清除遮挡视线的浓雾与远山幻影; false = 保留地图原生雾效");
         }
     }
 }
