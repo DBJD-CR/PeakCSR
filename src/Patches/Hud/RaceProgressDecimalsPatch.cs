@@ -20,8 +20,8 @@ namespace PeakCSR
         {
             get
             {
-                try { return PcsrLiveRaceGate.IsPcsrRoom(); }
-                catch { return false; }
+                try { return ReplayPlaybackService.Active || PcsrLiveRaceGate.IsPcsrRoom(); }
+                catch { return ReplayPlaybackService.Active; }
             }
         }
 
@@ -177,8 +177,8 @@ namespace PeakCSR
                 TextMeshProUGUI sob = _sobLabel(__instance);
                 if (sob == null || !sob.gameObject.activeSelf || string.IsNullOrEmpty(sob.text)) return;
                 if (sob.text.IndexOf(" %", StringComparison.Ordinal) < 0) return;
-                // 已带一位小数则跳过
-                if (System.Text.RegularExpressions.Regex.IsMatch(sob.text, @"\d+\.\d\s%")) return;
+                // 已带一位小数则跳过 (纯字符扫描, 避免每帧跑正则引擎)
+                if (HasDecimalPercent(sob.text)) return;
 
                 RaceParticipant target = SpectatorTimerHelper.ResolveTarget(SpectatorService.Instance, RaceService.Instance?.CurrentRace);
                 if (target == null) return;
@@ -195,6 +195,17 @@ namespace PeakCSR
                     PcsrLog.LogWarning("[PeakCSR] 观战进度小数补丁异常: " + DiagOnce.Describe(ex, "hud.decimals.sob"));
                 }
             }
+        }
+
+        private static bool HasDecimalPercent(string s)
+        {
+            int len = s.Length;
+            for (int i = 0; i + 3 < len; i++)
+            {
+                if (s[i] < '0' || s[i] > '9') continue;
+                if (s[i + 1] == '.' && s[i + 2] >= '0' && s[i + 2] <= '9' && s[i + 3] == '%') return true;
+            }
+            return false;
         }
     }
 }
