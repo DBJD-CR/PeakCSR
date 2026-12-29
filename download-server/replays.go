@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -26,8 +27,8 @@ import (
 //   <ReplayDir>/meta.json                               全量元数据索引 (内存 map + 原子写盘)
 
 const (
-	replaySalt           = "PEAKCSR_CLOUD_V1_2026"
-	replayMaxUploadBytes = 16 * 1024 * 1024 // 放宽至 16MB 以兼容超长对局高世界事件密度 (测试仍兼容小文件)
+	replaySalt            = "PEAKCSR_CLOUD_V1_2026"
+	replayMaxUploadBytes  = 16 * 1024 * 1024 // 放宽至 16MB 以兼容超长对局高世界事件密度 (测试仍兼容小文件)
 	replayMaxIndexEntries = 20000
 )
 
@@ -57,6 +58,8 @@ type replayEntryMeta struct {
 	UpdatedAt  int64                      `json:"updatedAt"`
 	CreatedAt  int64                      `json:"createdAt"`
 	Keep       bool                       `json:"keep"`
+	WinnerID   string                     `json:"winnerSteamId,omitempty"`
+	IsVoid     bool                       `json:"isVoid"`
 	Tracks     map[string]replayTrackMeta `json:"tracks"`
 	TrackNames map[string]string          `json:"trackNames"`
 	TrackCount int                        `json:"tracksCount"`
@@ -171,7 +174,7 @@ func replaySign(steamID, matchKey, sha string) string {
 	return full[:16]
 }
 
-func parseReplayHeader(data []byte) (steamID, playerName, inviteCode string, seed, levelIndex, ascent, format int64, dur, startAt int64, err error) {
+func parseReplayHeader(data []byte) (steamID, playerName, inviteCode, winnerID string, isVoid bool, seed, levelIndex, ascent, format int64, dur, startAt int64, err error) {
 	if len(data) < 7 || string(data[:5]) != "PCREP" || data[5] != 1 {
 		err = fmt.Errorf("missing PCREP magic or unsupported version")
 		return
@@ -203,6 +206,13 @@ func parseReplayHeader(data []byte) (steamID, playerName, inviteCode string, see
 		format = int64FromAny(metaMap["fmt"])
 		dur = int64FromAny(metaMap["dur"])
 		startAt = int64FromAny(metaMap["startAt"])
+		winnerID, _ = metaMap["winnerId"].(string)
+		if v, okV := metaMap["void"].(bool); okV {
+			isVoid = v
+		}
+		if isVoid {
+			winnerID = ""
+		}
 	}
 	if len(raw) <= p {
 		err = fmt.Errorf("missing track count")
@@ -238,6 +248,69 @@ func int64FromAny(v any) int64 {
 		return n
 	}
 	return 0
+}
+
+type replayTrackStats struct {
+	endReason  string
+	totalMs    int64
+	frameCount int
+}
+
+// parseReplayTrackStats 读取包内第一条轨道的 endReason / totalMs / frameCount (不做全量解码)
+func parseReplayTrackStats(data []byte) (replayTrackStats, error) {
+	var st replayTrackStats
+	if len(data) < 7 || string(data[:5]) != "PCREP" || data[5] != 1 {
+		return st, fmt.Errorf("bad magic")
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(data[6:]))
+	if err != nil {
+		return st, err
+	}
+	defer gz.Close()
+	raw, err := io.ReadAll(io.LimitReader(gz, 32*1024*1024))
+	if err != nil {
+		return st, err
+	}
+	_, p, ok := readBinStr(raw, 0)
+	if !ok || p >= len(raw) {
+		return st, fmt.Errorf("bad meta")
+	}
+	p++                      // trackCount
+	for i := 0; i < 4; i++ { // steamId, playerName, lookData, endReason
+		s, np, okStr := readBinStr(raw, p)
+		if !okStr {
+			return st, fmt.Errorf("bad track string %d", i)
+		}
+		p = np
+		if i == 3 {
+			st.endReason = s
+		}
+	}
+	if p+16+4 > len(raw) {
+		return st, fmt.Errorf("short track header")
+	}
+	st.totalMs = int64(binary.LittleEndian.Uint64(raw[p:]))
+	p += 16 // totalMs + matchStartAtUnixMs
+	splitCount := int(binary.LittleEndian.Uint32(raw[p:]))
+	p += 4
+	if splitCount < 0 || splitCount > 200 {
+		return st, fmt.Errorf("bad split count")
+	}
+	for i := 0; i < splitCount; i++ {
+		_, np, okS := readBinStr(raw, p)
+		if !okS || np+8 > len(raw) {
+			return st, fmt.Errorf("bad split")
+		}
+		p = np + 8
+	}
+	if p+4 > len(raw) {
+		return st, fmt.Errorf("missing frameCount")
+	}
+	st.frameCount = int(int32(binary.LittleEndian.Uint32(raw[p:])))
+	if st.frameCount < 0 {
+		return st, fmt.Errorf("negative frameCount")
+	}
+	return st, nil
 }
 
 func readBinStr(b []byte, pos int) (string, int, bool) {
@@ -339,7 +412,7 @@ func (s *replayStore) handleUpload(w http.ResponseWriter, r *http.Request, srv *
 		return
 	}
 
-	sidFromBody, pname, code, seed, lv, asc, fmtV, dur, startAt, perr := parseReplayHeader(body)
+	sidFromBody, pname, code, winnerID, isVoid, seed, lv, asc, fmtV, dur, startAt, perr := parseReplayHeader(body)
 	if perr != nil || sidFromBody != steamID {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid .pcrep payload or steamId mismatch"})
 		return
@@ -372,6 +445,25 @@ func (s *replayStore) handleUpload(w http.ResponseWriter, r *http.Request, srv *
 
 	relPath := filepath.ToSlash(filepath.Join("tracks", safeKeyDir(matchKey), steamID+".pcrep"))
 	fullPath := filepath.Join(s.dir, filepath.FromSlash(relPath))
+
+	// 防碎片覆盖: 完赛静止碎片与完整轨迹的 totalMs 可能完全相同 (计时器冻结),
+	// 只有完整轨迹已有大量帧、而本次上传帧数骤降时才拦截覆盖, 正常重录/补传更长版本仍放行
+	if existingBody, rerr := os.ReadFile(fullPath); rerr == nil {
+		exSt, exErr := parseReplayTrackStats(existingBody)
+		inSt, inErr := parseReplayTrackStats(body)
+		if exErr == nil && inErr == nil && exSt.frameCount >= 100 {
+			fragmentDrop := inSt.frameCount*2 < exSt.frameCount && inSt.totalMs <= exSt.totalMs+10000
+			summitDowngrade := exSt.endReason == "summit" && inSt.endReason != "summit" && inSt.frameCount < exSt.frameCount
+			if fragmentDrop || summitDowngrade {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok": true, "skipped": true, "reason": "kept_longer_existing_track",
+					"existingFrames": exSt.frameCount, "incomingFrames": inSt.frameCount,
+				})
+				return
+			}
+		}
+	}
+
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "mkdir failed"})
 		return
@@ -413,7 +505,14 @@ func (s *replayStore) handleUpload(w http.ResponseWriter, r *http.Request, srv *
 	if it.SettledAt == 0 {
 		it.SettledAt = nowMs
 	}
+	// 任一半轨携带已结算的作废标记则整局标作废; 明确胜者仅在未作废且为合法 17 位 SteamID 时采纳
 	it.Tracks[steamID] = replayTrackMeta{SteamID: steamID, RelPath: relPath, Bytes: int64(len(body)), SHA256: sha, Uploaded: nowMs}
+	if isVoid {
+		it.IsVoid = true
+		it.WinnerID = ""
+	} else if !it.IsVoid && winnerID != "" && replaySteamIDPattern.MatchString(winnerID) {
+		it.WinnerID = winnerID
+	}
 	it.TrackNames[steamID] = pname
 	it.recalc(s.dir)
 
@@ -533,22 +632,24 @@ func (s *replayStore) itemJSON(it *replayEntryMeta) map[string]any {
 		sid2 = sids[1]
 	}
 	return map[string]any{
-		"matchKey":   it.MatchKey,
-		"inviteCode": it.InviteCode,
-		"p1":         sid1,
-		"p2":         sid2,
-		"p1n":        p1,
-		"p2n":        p2,
-		"seed":       it.Seed,
-		"lv":         it.LevelIndex,
-		"asc":        it.Ascent,
-		"fmt":        it.Format,
-		"dur":        it.DurationMs,
-		"settledAt":  it.SettledAt,
-		"updatedAt":  it.UpdatedAt,
-		"tracks":     it.TrackCount,
-		"bytes":      it.TotalBytes,
-		"keep":       it.Keep,
+		"matchKey":      it.MatchKey,
+		"inviteCode":    it.InviteCode,
+		"p1":            sid1,
+		"p2":            sid2,
+		"p1n":           p1,
+		"p2n":           p2,
+		"seed":          it.Seed,
+		"lv":            it.LevelIndex,
+		"asc":           it.Ascent,
+		"fmt":           it.Format,
+		"dur":           it.DurationMs,
+		"settledAt":     it.SettledAt,
+		"updatedAt":     it.UpdatedAt,
+		"tracks":        it.TrackCount,
+		"bytes":         it.TotalBytes,
+		"keep":          it.Keep,
+		"winnerSteamId": it.WinnerID,
+		"isVoid":        it.IsVoid,
 	}
 }
 
@@ -713,7 +814,10 @@ func (s *replayStore) handleDownload(w http.ResponseWriter, r *http.Request, srv
 	}
 
 	// 双轨 zip 全部读盘成功再回写响应头, 避免部分轨道缺失导致发出残缺 zip 还计入流量
-	type zipPart struct{ name string; data []byte }
+	type zipPart struct {
+		name string
+		data []byte
+	}
 	parts := make([]zipPart, 0, len(tracks))
 	sids := make([]string, 0, len(tracks))
 	for sid := range tracks {
