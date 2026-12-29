@@ -75,6 +75,54 @@ namespace PeakCSR
         private SpectatorHazards _hazards;
         private readonly List<int> _segmentPriority = new List<int>();
 
+        private ReplayWeatherVisualDriver _weatherVisual;
+        private readonly ReplayHazardEntityDriver _hazardEntities = new ReplayHazardEntityDriver();
+        internal ReplayHazardEntityDriver HazardDriver => _hazardEntities;
+        private int _stormSnapFrame = -1;
+        private bool _hazardDirty = true;
+        private long _lastHazardSimMs = -1;
+
+        // 风暴粒子/天气倍率时间步长: 与回放倍速同步, 暂停时粒子模拟暂停
+        public float WeatherParticleDeltaSeconds => _paused ? 0f : Time.deltaTime * Speeds[_speedIndex];
+
+        // 按帧有效 (不被首个 StormVisual 消费掉), 同一帧内所有 StormVisual 都能立即收敛
+        public bool IsStormSnapActive => _stormSnapFrame == Time.frameCount;
+
+        private void MarkWeatherAndHazardSnap()
+        {
+            _stormSnapFrame = Time.frameCount;
+            _hazardDirty = true;
+        }
+
+        // 天气视觉焦点: 附着时取焦点选手的头部位置, 自由飞行时取回放相机位置
+        public bool TryGetWeatherFocusPosition(out Vector3 position)
+        {
+            position = Vector3.zero;
+            if (!_running) return false;
+            if (_attached && _actors.Count > 0)
+            {
+                int idx = Mathf.Clamp(_focusIndex, 0, _actors.Count - 1);
+                GhostActor focus = _actors[idx];
+                if (focus != null)
+                {
+                    position = focus.SampleBuf != null ? focus.SampleBuf.Position + Vector3.up * 0.8f : focus.ModelOffset;
+                    return true;
+                }
+            }
+            if (_rig != null)
+            {
+                position = _rig.position;
+                return true;
+            }
+            Camera cam = Camera.main;
+            if (cam != null)
+            {
+                position = cam.transform.position;
+                return true;
+            }
+            return false;
+        }
+
         private sealed class GhostActor
         {
             public ReplayTrack Track;
@@ -93,11 +141,16 @@ namespace PeakCSR
             public GhostPoseFrame CurrentPose;
             public float CurrentYawDeg, CurrentPitchDeg;
             public float LastAnimAppliedMs = -1f;
+            public bool ItemHeldFree;
+            public Renderer MainRenderer;
+            public readonly List<Renderer> DisabledBodyRenderers = new List<Renderer>();
+            public readonly List<Material> VertexGhostMaterials = new List<Material>();
         }
 
-        // 骨骼关键帧解码缓存: 每个关键帧只 Decode 一次, 每帧在四元数上直接 Slerp 到复用缓冲, 零 GC
+        // 骨骼关键帧解码缓存: 只在真实携带新骨骼的关键帧 (PoseUpdated) 之间按时间 Slerp, 跳过非骨骼插值帧, 零 GC
         private sealed class PoseLerpCache
         {
+            public int KeyA = -1, KeyB = -1;
             public int IdxA = -1, IdxB = -1;
             public GhostPoseFrame Fa, Fb;
             public readonly GhostPoseFrame Out = new GhostPoseFrame { Rotations = new Quaternion[32] };
@@ -107,8 +160,21 @@ namespace PeakCSR
                 track.EnsureDecoded();
                 List<LiveState> frames = track.DecodedFrames;
                 if (frames == null || frames.Count == 0) return null;
-                int lo = LowerIndex(track, playbackMs, frames.Count);
-                int hi = Math.Min(frames.Count - 1, lo + 1);
+                List<int> keys = track.PoseKeyframeIndices;
+                int lo, hi;
+                if (keys != null && keys.Count > 0)
+                {
+                    // 在关键帧列表里二分 playbackMs 所在的关键帧区间
+                    int ki = FindKeyInterval(keys, frames, playbackMs);
+                    lo = keys[ki];
+                    hi = keys[Math.Min(keys.Count - 1, ki + 1)];
+                }
+                else
+                {
+                    // 极老数据无显式 PoseUpdated 标记时退化为普通相邻帧
+                    lo = LowerIndex(track, playbackMs, frames.Count);
+                    hi = Math.Min(frames.Count - 1, lo + 1);
+                }
                 if (IdxA != lo || Fa == null) { Fa = GhostPose.Decode(frames[lo].Pose); IdxA = lo; }
                 if (IdxB != hi || Fb == null) { Fb = GhostPose.Decode(frames[hi].Pose); IdxB = hi; }
                 GhostPoseFrame a = Fa ?? Fb;
@@ -120,8 +186,21 @@ namespace PeakCSR
                 int n = a.Rotations != null ? Math.Min(Out.Rotations.Length, Math.Min(a.Rotations.Length, b != null && b.Rotations != null ? b.Rotations.Length : a.Rotations.Length)) : 0;
                 for (int i = 0; i < n; i++)
                     Out.Rotations[i] = b.Rotations != null ? Quaternion.Slerp(a.Rotations[i], b.Rotations[i], t) : a.Rotations[i];
-                // 容量 32 覆盖 GhostPose.Parts.Length (17 根骨骼部件), GhostPose.Apply 仅遍历 rig.Bones.Length
                 return Out;
+            }
+
+            private static int FindKeyInterval(List<int> keys, List<LiveState> frames, long ms)
+            {
+                if (ms <= frames[keys[0]].TimeMs) return 0;
+                if (ms >= frames[keys[keys.Count - 1]].TimeMs) return Math.Max(0, keys.Count - 2);
+                int lo = 0, hi = keys.Count - 1;
+                while (lo < hi - 1)
+                {
+                    int mid = (lo + hi) >> 1;
+                    if (frames[keys[mid]].TimeMs <= ms) lo = mid;
+                    else hi = mid;
+                }
+                return lo;
             }
 
             private static int LowerIndex(ReplayTrack track, long ms, int count)
@@ -391,7 +470,9 @@ namespace PeakCSR
 
             _hazards = new SpectatorHazards();
             _segments = new SpectatorSegments();
-            try { _hazards.Suppress(); } catch { }
+            _nextSegmentUpdateAt = 0f;
+            _defogApplied = false;
+            ApplyReplayFogState();
 
             BuildActors();
 
@@ -401,7 +482,11 @@ namespace PeakCSR
                 ReplayTrack t = _pkg.Tracks[ti];
                 for (int i = 0; i < t.WorldEvents.Count; i++)
                 {
-                    byte[] f = RewriteOwnerSlot(t.WorldEvents[i].Frame, ti);
+                    byte[] src;
+                    int srcOff, srcLen;
+                    t.WorldEvents[i].GetBytes(out src, out srcOff, out srcLen);
+                    if (src == null || srcLen < 1 || src[srcOff] != SpectatorWorldProtocol.Magic) continue;
+                    byte[] f = RewriteOwnerSlot(src, srcOff, srcLen, ti);
                     if (f != null) _worldSchedule.Add(new ScheduledWorld { Ms = t.WorldEvents[i].Ms, Frame = f });
                 }
             }
@@ -424,14 +509,26 @@ namespace PeakCSR
             RefreshSyntheticRace();
 
             AdvanceWorldTo(0, true);
+
+            // 天气/危险物视觉驱动: 危险物按焦点选手所在轨道的快照还原, 风区/昼夜用回放种子+回放时钟驱动
+            _weatherVisual = new ReplayWeatherVisualDriver();
+            ReplayWeatherVisualDriver.Reset();
+            _hazardEntities.BuildSchedule(_pkg.Tracks);
+            _lastHazardSimMs = 0;
+            MarkWeatherAndHazardSnap();
+            _hazardEntities.RebuildAt(0, _focusIndex, PlaybackRate);
+            _hazardDirty = false;
+            ReplayParticleRateSync.Reset();
+            ReplayParticleRateSync.Apply(PlaybackRate, _paused);
+
             PcsrLog.LogInfo("[PeakCSR] 回放开始播放: " + _pkg.Meta.InviteCode + " 种子=" + _pkg.Meta.Seed + " 轨道数=" + _pkg.Tracks.Count + " 时长=" + _lengthMs + "ms");
         }
 
-        private static byte[] RewriteOwnerSlot(byte[] frame, int slotIndex)
+        private static byte[] RewriteOwnerSlot(byte[] frame, int offset, int length, int slotIndex)
         {
-            if (frame == null || frame.Length < 3 || frame[0] != SpectatorWorldProtocol.Magic) return null;
-            byte[] copy = new byte[frame.Length];
-            Buffer.BlockCopy(frame, 0, copy, 0, frame.Length);
+            if (frame == null || length < 3 || frame[offset] != SpectatorWorldProtocol.Magic) return null;
+            byte[] copy = new byte[length];
+            Buffer.BlockCopy(frame, offset, copy, 0, length);
             copy[0] = SpectatorWorldProtocol.Magic;
             copy[2] = (byte)slotIndex;
             return copy;
@@ -457,6 +554,8 @@ namespace PeakCSR
                     ModelOffset = model.ModelOffset
                 };
                 actor.PoseRig = GhostPoseRig.From(model.Root.transform);
+                CustomizationRefs lookRefs = model.Root.GetComponentInChildren<CustomizationRefs>(true);
+                if (lookRefs != null) actor.MainRenderer = lookRefs.mainRenderer;
                 if (model.Animator != null)
                     model.Animator.updateMode = AnimatorUpdateMode.UnscaledTime;
                 _actors.Add(actor);
@@ -467,9 +566,10 @@ namespace PeakCSR
         {
             if (!_running) return;
 
-            if (Input.GetKeyDown(KeyCode.Escape) && !ModalGuard.AnyOpen && !LiveChatOverlay.TypingActive)
+            if (Input.GetKeyDown(KeyCode.Escape) && !PeakCsrPrompt.IsOpen && !ModalGuard.AnyOpen && !LiveChatOverlay.TypingActive
+                && Time.frameCount > PeakCsrPrompt.LastClosedFrame + 1)
             {
-                StopAndExit(true);
+                RequestExitConfirm();
                 return;
             }
 
@@ -487,16 +587,28 @@ namespace PeakCSR
             RefreshSyntheticRace();
             KeepLocalCharacterParked();
             ClosePauseMenuIfOpen();
+
+            _hazardEntities.PeriodicCleanup(Time.unscaledTime);
+            bool pausedNow = _paused;
+            if (_lastHazardSimMs != ElapsedMs || _hazardDirty)
+            {
+                _lastHazardSimMs = ElapsedMs;
+                _hazardEntities.RebuildAt(ElapsedMs, _focusIndex, PlaybackRate);
+                _hazardDirty = false;
+            }
+            ReplayParticleRateSync.Apply(PlaybackRate, pausedNow);
         }
 
         private void LateUpdate()
         {
             if (!_running) return;
             DriveCamera();
+            ReplayWeatherVisualDriver.Tick(this);
             ApplyPosesLate();
             SpectatorWorldView.ReplayElapsedSeconds = ElapsedSeconds;
             SpectatorWorldView.ShowAllPlacementsOverride = _showAllWorld;
             SpectatorWorldView.SetReplayFocus(_attached ? (byte)Mathf.Clamp(_focusIndex, 0, 1) : (byte)255, _attached);
+            ApplyReplayFogLateLock();
         }
 
         private RaceInfo _syntheticRace;
@@ -527,7 +639,7 @@ namespace PeakCSR
                 _syntheticRunners.Add(new RaceParticipant
                 {
                     SteamId = t.SteamId,
-                    PlayerName = string.IsNullOrEmpty(t.PlayerName) ? ("Player " + (i + 1)) : t.PlayerName,
+                    PlayerName = ResolveTrackDisplayName(t, i),
                     Role = "player",
                     State = "running",
                     Rank = 1,
@@ -574,6 +686,15 @@ namespace PeakCSR
             _previousRaceBeforeSynthetic = null;
         }
 
+        private static string ResolveTrackDisplayName(ReplayTrack t, int idx)
+        {
+            if (t == null) return "Player " + (idx + 1);
+            string nick = PcsrDisplayName.Lookup(t.SteamId);
+            if (string.IsNullOrEmpty(nick)) HudAlias.EnsureNickname(t.SteamId);
+            string name = !string.IsNullOrEmpty(nick) ? nick : t.PlayerName;
+            return string.IsNullOrEmpty(name) ? ("Player " + (idx + 1)) : name;
+        }
+
         private void RefreshSyntheticRace()
         {
             if (_syntheticRace == null) return;
@@ -583,6 +704,7 @@ namespace PeakCSR
             {
                 ReplayTrack t = _pkg.Tracks[i];
                 RaceParticipant p = _syntheticRunners[i];
+                p.PlayerName = ResolveTrackDisplayName(t, i);
                 if (!t.TrySampleInto(ElapsedMs, _sampleScratch)) continue;
                 p.Progress = _sampleScratch.ProgressFraction;
                 p.LiveTimeMs = (long)_sampleScratch.TimeMs;
@@ -670,6 +792,7 @@ namespace PeakCSR
             if (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.P)) TogglePause();
             if (Input.GetKeyDown(KeyCode.Tab)) SwitchFocus();
             if (Input.GetKeyDown(KeyCode.F)) ToggleAttach();
+            if (Input.GetKeyDown(KeyCode.H)) ReplayHudOverlay.Instance?.ToggleBar();
             if (Input.GetKeyDown(KeyCode.LeftArrow)) SeekRelative(-5000);
             if (Input.GetKeyDown(KeyCode.RightArrow)) SeekRelative(5000);
             if (Input.GetKeyDown(KeyCode.Period) || Input.GetKeyDown(KeyCode.Equals)) CycleSpeed(1);
@@ -688,9 +811,11 @@ namespace PeakCSR
             }
 
             bool rightHeld = Input.GetMouseButton(1);
-            // 第一人称自动跟视角时屏蔽自由环视 (按住右键环视除外); 非第一人称按住右键环视
-            bool fpLocked = _attached && _followDistance < 0.05f && SpectatorFollowZoom.FirstPersonLookEnabled && !rightHeld;
-            if (!fpLocked)
+            bool middleHeld = Input.GetMouseButton(2);
+            bool uiCursorFree = IsUiCursorMode;
+
+            // 只有按住右键/中键环视、或在锁光标的自由飞行下才转视角; 自由光标解锁期间绝不偷转视角
+            if (!uiCursorFree && (rightHeld || middleHeld || !_attached))
             {
                 float mx = Input.GetAxisRaw("Mouse X");
                 float my = Input.GetAxisRaw("Mouse Y");
@@ -698,22 +823,60 @@ namespace PeakCSR
                 _camPitch = Mathf.Clamp(_camPitch - my * 2.2f, -89f, 89f);
             }
 
-            // 鼠标自由光标: 与观战一致 (附着在零视距且 FP 视角开启且未按右键时锁视角, 其余可自由点底部控制条)
-            if (_attached && !fpLocked && !_attachedMouseLook)
-            {
-                Cursor.lockState = CursorLockMode.None;
-                Cursor.visible = true;
-            }
-            else
-            {
-                Cursor.lockState = CursorLockMode.Locked;
-                Cursor.visible = false;
-            }
+            ApplyReplayCursorState(uiCursorFree);
+        }
 
-            if (!_attached)
+        // 自由光标在按住 Alt (点击底部进度条/按钮)、确认弹窗/其他窗口/聊天打开时开启; 平时锁定隐藏杜绝中心光标闪烁
+        internal static bool IsUiCursorMode
+        {
+            get
             {
-                float yawRot = Input.GetKey(KeyCode.Q) ? -90f * Time.unscaledDeltaTime : (Input.GetKey(KeyCode.E) ? 90f * Time.unscaledDeltaTime : 0f);
-                _camYaw += yawRot;
+                try
+                {
+                    if (PeakCsrPrompt.IsOpen || ModalGuard.AnyOpen || LiveChatOverlay.TypingActive) return true;
+                    return Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
+                }
+                catch { return false; }
+            }
+        }
+
+        private static int _lastCursorApplied = -1; // 1=Locked, 0=None
+
+        internal static void ApplyReplayCursorState(bool uiFree)
+        {
+            int want = uiFree ? 0 : 1;
+            try
+            {
+                if (want == 1)
+                {
+                    if (Cursor.lockState != CursorLockMode.Locked) Cursor.lockState = CursorLockMode.Locked;
+                    if (Cursor.visible) Cursor.visible = false;
+                }
+                else
+                {
+                    if (Cursor.lockState != CursorLockMode.None) Cursor.lockState = CursorLockMode.None;
+                    if (!Cursor.visible) Cursor.visible = true;
+                }
+            }
+            catch { }
+            _lastCursorApplied = want;
+        }
+
+        public static void SyncCursorFromGameHandler()
+        {
+            if (!Active) return;
+            ApplyReplayCursorState(IsUiCursorMode);
+        }
+
+        // 接管本体 CursorHandler.Update: 回放期间不再让 GUIManager.windowShowingCursor 与回放互相覆盖光标锁
+        [HarmonyPatch(typeof(CursorHandler), "Update")]
+        public static class ReplayCursorHandlerPatch
+        {
+            public static bool Prefix()
+            {
+                if (!Active) return true;
+                SyncCursorFromGameHandler();
+                return false;
             }
         }
 
@@ -732,19 +895,64 @@ namespace PeakCSR
             _paused = !_paused;
         }
 
+        private bool _confirmExitPending;
+
+        public void RequestExitConfirm()
+        {
+            if (_confirmExitPending || !_running) return;
+            _confirmExitPending = true;
+            bool wasPaused = _paused;
+            _paused = true;
+            PeakCsrPrompt.Confirm(
+                "确定要退出当前回放吗？",
+                () =>
+                {
+                    _confirmExitPending = false;
+                    StopAndExit(true);
+                });
+            // 取消按钮通过 EscCloser / 取消按钮回调销毁弹窗, 用协程在弹窗关闭时恢复光标与原暂停态
+            StartCoroutine(WaitPromptCloseAndResume(!wasPaused));
+        }
+
+        private IEnumerator WaitPromptCloseAndResume(bool resumePlayback)
+        {
+            // 等弹窗真正关闭; 若期间未走确认退出则恢复原暂停状态
+            yield return null;
+            while (PeakCsrPrompt.IsOpen && _running && _confirmExitPending)
+                yield return null;
+            if (_running && _confirmExitPending)
+            {
+                _confirmExitPending = false;
+                _paused = !resumePlayback;
+            }
+        }
+
         public void SeekTo(long ms)
         {
             long clamped = Math.Max(0L, Math.Min(_lengthMs, ms));
             _elapsedMs = clamped;
             _fpAnchorReady = false;
+            MarkWeatherAndHazardSnap();
             AdvanceWorldTo((uint)clamped, true);
+            _hazardEntities.RebuildAt(clamped, _focusIndex, PlaybackRate);
+            _lastHazardSimMs = clamped;
+            _hazardDirty = false;
+            ReplayParticleRateSync.ForceResync(clamped);
         }
 
         public void SeekRelative(long deltaMs) => SeekTo(ElapsedMs + deltaMs);
 
-        public void CycleSpeed(int dir) => _speedIndex = Mathf.Clamp(_speedIndex + dir, 0, Speeds.Length - 1);
+        public void CycleSpeed(int dir)
+        {
+            _speedIndex = Mathf.Clamp(_speedIndex + dir, 0, Speeds.Length - 1);
+            ReplayParticleRateSync.Apply(CurrentSpeedValue, _paused);
+        }
 
-        public void SetSpeedIndex(int idx) => _speedIndex = Mathf.Clamp(idx, 0, Speeds.Length - 1);
+        public void SetSpeedIndex(int idx)
+        {
+            _speedIndex = Mathf.Clamp(idx, 0, Speeds.Length - 1);
+            ReplayParticleRateSync.Apply(CurrentSpeedValue, _paused);
+        }
 
         public void SwitchFocus()
         {
@@ -754,19 +962,28 @@ namespace PeakCSR
             SpectatorFollowZoom.Offset = _followDistance;
             _attached = true;
             _fpAnchorReady = false;
+            MarkWeatherAndHazardSnap();
             RefreshAllBodyVisibility();
+            _hazardEntities.RebuildAt(ElapsedMs, _focusIndex, PlaybackRate);
+            _lastHazardSimMs = ElapsedMs;
+            _hazardDirty = false;
+            ReplayParticleRateSync.ForceResync(ElapsedMs);
         }
 
         public void ToggleAttach()
         {
             _attached = !_attached;
             _fpAnchorReady = false;
+            MarkWeatherAndHazardSnap();
             if (_attached)
             {
                 _followDistance = SpectatorFollowZoom.DefaultOffset;
                 SpectatorFollowZoom.Offset = _followDistance;
             }
             RefreshAllBodyVisibility();
+            _hazardEntities.RebuildAt(ElapsedMs, _focusIndex, PlaybackRate);
+            _lastHazardSimMs = ElapsedMs;
+            _hazardDirty = false;
         }
 
         public void SetFollowDistance(float d)
@@ -810,11 +1027,20 @@ namespace PeakCSR
                 {
                     float spd = PlaybackRate;
                     if (!Mathf.Approximately(a.Model.Animator.speed, spd)) a.Model.Animator.speed = spd;
-                    if (Mathf.Abs(s.TimeMs - a.LastAnimAppliedMs) >= 50f || a.LastAnimAppliedMs < 0f)
+                    // 用解码前后的相邻帧 6 个连续动画参数做插值, 避免跨帧参数阶梯跳变
+                    if (s.Pose != null)
                     {
-                        a.LastAnimAppliedMs = s.TimeMs;
-                        DecodeAnimInto(s.Anim, a.AnimBuf);
-                        GhostAnimParams.ApplyTo(a.Model.Animator, a.AnimBuf);
+                        List<LiveState> fs = a.Track.DecodedFrames;
+                        if (fs != null && fs.Count > 0)
+                        {
+                            int idx = FindNearestLowerFrame(fs, ElapsedMs);
+                            int next = Math.Min(fs.Count - 1, idx + 1);
+                            float span = fs[next].TimeMs - fs[idx].TimeMs;
+                            float t = span > 0f ? Mathf.Clamp01((float)(ElapsedMs - fs[idx].TimeMs) / span) : 0f;
+                            ReplayTrack.LerpAnimInto(fs[idx].Anim, fs[next].Anim, t, a.AnimBuf);
+                            GhostAnimParams.ApplyTo(a.Model.Animator, a.AnimBuf);
+                            a.LastAnimAppliedMs = s.TimeMs;
+                        }
                     }
                 }
 
@@ -823,17 +1049,18 @@ namespace PeakCSR
             }
         }
 
-        private static void DecodeAnimInto(byte[] src, float[] dst)
+        private static int FindNearestLowerFrame(List<LiveState> fs, long ms)
         {
-            if (src == null || src.Length < 11 || dst == null || dst.Length < 14) return;
-            dst[0] = (sbyte)src[0] / 127f;
-            dst[1] = (sbyte)src[1] / 127f;
-            dst[2] = (short)(src[2] | (src[3] << 8)) / 256f;
-            dst[3] = (short)(src[4] | (src[5] << 8)) / 256f;
-            dst[4] = (short)(src[6] | (src[7] << 8)) / 64f;
-            dst[5] = (short)(src[8] | (src[9] << 8)) / 64f;
-            byte bits = src[10];
-            for (int i = 0; i < 8; i++) dst[6 + i] = (bits & (1 << i)) != 0 ? 1f : 0f;
+            if (fs.Count <= 1 || ms <= fs[0].TimeMs) return 0;
+            if (ms >= fs[fs.Count - 1].TimeMs) return fs.Count - 2;
+            int lo = 0, hi = fs.Count - 1;
+            while (lo < hi - 1)
+            {
+                int mid = (lo + hi) >> 1;
+                if (fs[mid].TimeMs <= ms) lo = mid;
+                else hi = mid;
+            }
+            return lo;
         }
 
         private void ApplyPosesLate()
@@ -848,8 +1075,9 @@ namespace PeakCSR
                     try { GhostPose.Apply(a.PoseRig, a.CurrentPose, s.Position); } catch { }
                 }
 
-                if (a.HeldItemObj != null && a.HeldPrefab != null && a.Model.Arms != null)
+                if (a.HeldItemObj != null && a.HeldPrefab != null && a.Model.Arms != null && a.ItemHeldFree)
                 {
+                    MaintainHeldItemScale(a);
                     Vector3 holdOff = s.HoldKnown ? s.HoldOffset : Vector3.zero;
                     GhostItemHold.Apply(a.Model.Arms, a.HeldItemObj.transform, a.HeldPrefab,
                         a.CurrentYawDeg, s.LookPitchDegrees, GhostItemHold.LookScale(),
@@ -863,6 +1091,7 @@ namespace PeakCSR
             if (s.Item == a.ShownItemId) return;
             a.ShownItemId = s.Item;
             a.HeldPrefab = null;
+            a.ItemHeldFree = false;
             if (a.HeldItemObj != null) { Destroy(a.HeldItemObj); a.HeldItemObj = null; }
             if (s.Item != ushort.MaxValue)
             {
@@ -874,12 +1103,41 @@ namespace PeakCSR
                     {
                         a.HeldItemObj = go;
                         a.HeldPrefab = prefab;
-                        go.transform.SetParent(a.Model.Root.transform, false);
-                        go.transform.localScale = Vector3.one;
+                        if (a.Model.Arms != null && a.Model.Arms.IsComplete)
+                        {
+                            Transform rootT = a.Model.Root.transform;
+                            go.transform.SetParent(rootT, false);
+                            Vector3 rootScale = rootT.lossyScale;
+                            Vector3 itemScale = prefab.transform.lossyScale;
+                            go.transform.localScale = new Vector3(
+                                itemScale.x / Mathf.Max(1e-5f, rootScale.x),
+                                itemScale.y / Mathf.Max(1e-5f, rootScale.y),
+                                itemScale.z / Mathf.Max(1e-5f, rootScale.z));
+                            a.ItemHeldFree = true;
+                        }
+                        else
+                        {
+                            Transform hand = a.Model.HandBone != null ? a.Model.HandBone : a.Model.Root.transform;
+                            GhostItemTrack.AttachToHand(go, hand, prefab);
+                        }
                     }
                 }
             }
-            a.BodyVisDirty = true; // 重建骨骼渲染器缓存以排除手持道具子树
+            a.BodyVisDirty = true;
+        }
+
+        private static void MaintainHeldItemScale(GhostActor a)
+        {
+            if (a.HeldItemObj == null || a.HeldPrefab == null || a.Model == null || a.Model.Root == null) return;
+            Transform rootT = a.Model.Root.transform;
+            Vector3 rootScale = rootT.lossyScale;
+            Vector3 itemScale = a.HeldPrefab.transform.lossyScale;
+            Vector3 wantLocal = new Vector3(
+                itemScale.x / Mathf.Max(1e-5f, rootScale.x),
+                itemScale.y / Mathf.Max(1e-5f, rootScale.y),
+                itemScale.z / Mathf.Max(1e-5f, rootScale.z));
+            if ((a.HeldItemObj.transform.localScale - wantLocal).sqrMagnitude > 1e-8f)
+                a.HeldItemObj.transform.localScale = wantLocal;
         }
 
         private static readonly int VertexGhostId = Shader.PropertyToID("_VertexGhost");
@@ -893,10 +1151,7 @@ namespace PeakCSR
         private void RestoreAllActorVisibility()
         {
             for (int i = 0; i < _actors.Count; i++)
-            {
-                GhostActor a = _actors[i];
-                if (a.Model != null) SetGhostBodyOnly(a, false);
-            }
+                SetGhostBodyOnly(_actors[i], false);
         }
 
         private void UpdateBodyVisibilityFor(GhostActor a, bool isFocus, bool force = false)
@@ -910,12 +1165,20 @@ namespace PeakCSR
             a.BodyVisDirty = false;
         }
 
+        // 对齐观战 SpectatorFollowZoom: 非主网格渲染器直接禁用, 主网格材质直接设 _VertexGhost=1 保留手脚鞋
         private static void SetGhostBodyOnly(GhostActor actor, bool bodyOnly)
         {
+            if (actor == null) return;
+            RestoreGhostBodyRenderers(actor);
             GhostModel model = actor.Model;
-            if (model == null || model.Root == null) return;
+            if (model == null || model.Root == null || !bodyOnly) return;
 
-            // 只处理模型自身网格渲染器, 跳过手持道具 GameObject 子树 (防止把第一人称手持物也关掉)
+            if (actor.MainRenderer == null)
+            {
+                CustomizationRefs lookRefs = model.Root.GetComponentInChildren<CustomizationRefs>(true);
+                if (lookRefs != null) actor.MainRenderer = lookRefs.mainRenderer;
+            }
+
             ScratchRenderers.Clear();
             model.Root.GetComponentsInChildren(false, ScratchRenderers);
             for (int i = 0; i < ScratchRenderers.Count; i++)
@@ -924,27 +1187,48 @@ namespace PeakCSR
                 if (r == null) continue;
                 if (actor.HeldItemObj != null && r.transform.IsChildOf(actor.HeldItemObj.transform)) continue;
 
-                Material[] mats = r.sharedMaterials;
-                bool supportsVertexGhost = false;
-                for (int m = 0; m < mats.Length; m++)
-                    if (mats[m] != null && mats[m].HasProperty(VertexGhostId)) { supportsVertexGhost = true; break; }
-
-                if (bodyOnly && supportsVertexGhost)
+                if (actor.MainRenderer != null && r == actor.MainRenderer)
                 {
                     r.enabled = true;
                     r.forceRenderingOff = false;
-                    MaterialPropertyBlock mpb = new MaterialPropertyBlock();
-                    mpb.SetFloat(VertexGhostId, 1f);
-                    r.SetPropertyBlock(mpb);
+                    Material[] mats = r.sharedMaterials;
+                    for (int m = 0; m < mats.Length; m++)
+                    {
+                        Material mat = mats[m];
+                        if (mat == null || !mat.HasProperty(VertexGhostId)) continue;
+                        if (!actor.VertexGhostMaterials.Contains(mat))
+                            actor.VertexGhostMaterials.Add(mat);
+                        mat.SetFloat(VertexGhostId, 1f);
+                    }
                 }
                 else
                 {
-                    r.SetPropertyBlock(null);
-                    r.enabled = !bodyOnly;
-                    r.forceRenderingOff = false;
+                    if (r.enabled)
+                    {
+                        r.enabled = false;
+                        if (!actor.DisabledBodyRenderers.Contains(r))
+                            actor.DisabledBodyRenderers.Add(r);
+                    }
                 }
             }
             ScratchRenderers.Clear();
+        }
+
+        private static void RestoreGhostBodyRenderers(GhostActor actor)
+        {
+            for (int i = 0; i < actor.DisabledBodyRenderers.Count; i++)
+            {
+                Renderer r = actor.DisabledBodyRenderers[i];
+                if (r != null) r.enabled = true;
+            }
+            actor.DisabledBodyRenderers.Clear();
+
+            for (int i = 0; i < actor.VertexGhostMaterials.Count; i++)
+            {
+                Material m = actor.VertexGhostMaterials[i];
+                if (m != null) m.SetFloat(VertexGhostId, 0f);
+            }
+            actor.VertexGhostMaterials.Clear();
         }
 
         private void AdvanceWorldTo(uint targetMs, bool seekRebuild)
@@ -955,6 +1239,7 @@ namespace PeakCSR
             {
                 SetWorldSimClockForSeek(targetMs / 1000f);
                 SpectatorWorldView.ReplayModeActive = true;
+                SpectatorWorldView.IsSeekRebuild = true;
                 ClearWorldDataOnly();
                 ApplyWorldSnapshotUpTo(targetMs);
                 _lastWorldCursorMs = targetMs;
@@ -975,6 +1260,8 @@ namespace PeakCSR
         {
             SpectatorWorldView.OnWorldFrame(new byte[] { SpectatorWorldProtocol.Magic, SpectatorWorldProtocol.MsgClear, 0 });
             SpectatorWorldView.OnWorldFrame(new byte[] { SpectatorWorldProtocol.Magic, SpectatorWorldProtocol.MsgClear, 1 });
+            // Seek 重建时清掉行李箱已播标记并立即重算, 否则跳进度条后已开箱子不会重新驱动视觉
+            SpectatorWorldView.ResetLuggageVisualsForSeek();
         }
 
         private void ApplyWorldSnapshotUpTo(uint targetMs)
@@ -1032,20 +1319,135 @@ namespace PeakCSR
 
             foreach (KeyValuePair<ulong, byte[]> kv in _snapshotScratch)
                 SpectatorWorldView.OnWorldFrame(kv.Value);
+            // Seek 重建也会重放近 3 秒内的大炮点燃事件, 保证炮口火焰状态对齐
+            for (int i = 0; i < _worldSchedule.Count; i++)
+            {
+                ScheduledWorld w = _worldSchedule[i];
+                if (w.Ms > targetMs) break;
+                if (w.Frame != null && w.Frame.Length >= 4 && w.Frame[1] == SpectatorWorldProtocol.MsgEvent
+                    && targetMs - w.Ms <= 8000u)
+                    SpectatorWorldView.OnWorldFrame(w.Frame);
+            }
+            SpectatorWorldView.IsSeekRebuild = false;
         }
+
+        private bool _defogApplied;
+        private float _nextSegmentUpdateAt;
+
+        private static bool IsReplayDefogEnabled
+        {
+            get
+            {
+                Plugin p = Plugin.Instance;
+                return p == null || p.ReplayDefogEnabled == null || p.ReplayDefogEnabled.Value;
+            }
+        }
+
+        private float _nextFogSuppressAt;
 
         private void UpdateSegments()
         {
             if (_segments == null) return;
             try
             {
-                _segmentPriority.Clear();
-                for (int i = 0; i < _actors.Count; i++)
-                    if (_actors[i].SampleBuf != null) _segmentPriority.Add(_actors[i].SampleBuf.Flags >> 4);
-                _segments.Update(_segmentPriority, _hazards);
-                _hazards.Suppress();
+                if (IsReplayDefogEnabled && Time.unscaledTime >= _nextFogSuppressAt)
+                {
+                    _nextFogSuppressAt = Time.unscaledTime + 1f;
+                    _hazards.Suppress();
+                }
+                if (Time.unscaledTime >= _nextSegmentUpdateAt)
+                {
+                    _nextSegmentUpdateAt = Time.unscaledTime + 0.2f;
+                    _segmentPriority.Clear();
+                    for (int i = 0; i < _actors.Count; i++)
+                        if (_actors[i].SampleBuf != null) _segmentPriority.Add(_actors[i].SampleBuf.Flags >> 4);
+                    _segments.Update(_segmentPriority, IsReplayDefogEnabled ? _hazards : null);
+                }
             }
             catch { }
+        }
+
+        private void ApplyReplayFogState()
+        {
+            if (_hazards == null) return;
+            bool want = IsReplayDefogEnabled;
+            try
+            {
+                if (want)
+                {
+                    _hazards.Suppress();
+                    _hazards.SuppressLate();
+                    _defogApplied = true;
+                }
+                else
+                {
+                    if (_defogApplied)
+                    {
+                        _defogApplied = false;
+                        _hazards.Restore();
+                    }
+                    ApplyNativeFogStableBaseline();
+                }
+            }
+            catch { }
+        }
+
+        // 原生雾效模式: 每帧固定写入同一组基准参数 (不再调用 0.5s 周期的 Suppress, 也不让 FogHeight/雾球开关每帧来回跳), 保留自然雾感且不闪烁
+        private void ApplyNativeFogStableBaseline()
+        {
+            try
+            {
+                AmbienceManager am = AmbienceManager.instance;
+                if (am != null)
+                {
+                    float maxFog = am.maxFog;
+                    if (maxFog > 2600f || maxFog < 200f) maxFog = 2000f;
+                    am.maxFog = maxFog;
+                    Shader.SetGlobalFloat("MAXFOG", maxFog);
+                }
+                else if (Shader.GetGlobalFloat("MAXFOG") <= 0f)
+                    Shader.SetGlobalFloat("MAXFOG", 2000f);
+
+                float extraFog = Shader.GetGlobalFloat("EXTRAFOG");
+                if (extraFog < 0.02f) Shader.SetGlobalFloat("EXTRAFOG", 0.06f);
+                if (Shader.GetGlobalFloat("FogHeight") > 800f || Shader.GetGlobalFloat("FogHeight") < -2000f)
+                    Shader.SetGlobalFloat("FogHeight", -100f);
+            }
+            catch { }
+        }
+
+        // 在回放 LateUpdate 末尾再锁一次雾参数, 覆盖 AmbienceManager/DayNightManager/OrbFogHandler/Campfire 的写入
+        internal void ApplyReplayFogLateLock()
+        {
+            if (_hazards == null || !_running) return;
+            try
+            {
+                if (!IsReplayDefogEnabled)
+                {
+                    if (_defogApplied)
+                    {
+                        _defogApplied = false;
+                        _hazards.Restore();
+                        // 恢复时还原雾球, 由下方稳定基线固定它, 防止 OrbFogHandler 每帧写回造成闪动
+                    }
+                    ApplyNativeFogStableBaseline();
+                    return;
+                }
+                _hazards.SuppressLate();
+                _defogApplied = true;
+            }
+            catch { }
+        }
+
+        // 回放焦点选手的头部世界坐标 (slot 对应轨道下标, 未找到返回 false)
+        internal bool TryGetSlotHeadPos(byte slot, out Vector3 head)
+        {
+            head = Vector3.zero;
+            if (!_running || slot >= _actors.Count) return false;
+            GhostActor a = _actors[slot];
+            if (a == null || a.SampleBuf == null) return false;
+            head = a.SampleBuf.Position + Vector3.up * 0.8f;
+            return head.sqrMagnitude > 0.01f;
         }
 
         private void DriveCamera()
@@ -1091,18 +1493,21 @@ namespace PeakCSR
             if (Input.GetKey(KeyCode.S)) dir -= _rig.forward;
             if (Input.GetKey(KeyCode.D)) dir += _rig.right;
             if (Input.GetKey(KeyCode.A)) dir -= _rig.right;
-            if (Input.GetKey(KeyCode.Space)) dir += Vector3.up;
-            if (Input.GetKey(KeyCode.LeftControl)) dir -= Vector3.up;
+            if (Input.GetKey(KeyCode.E)) dir += Vector3.up;
+            if (Input.GetKey(KeyCode.Q) || Input.GetKey(KeyCode.LeftControl)) dir -= Vector3.up;
             float speed = Input.GetKey(KeyCode.LeftShift) ? 90f : 25f;
             _rig.position += dir.normalized * (speed * Time.unscaledDeltaTime);
         }
 
         private Vector3 GetHeadOrEyePosition(GhostActor a)
         {
+            // 录制端 Position = Camera.main.position - (0, 0.8, 0), 反向还原即选手当时的真实相机世界坐标
+            if (a.SampleBuf != null && a.SampleBuf.Position.sqrMagnitude > 0.0001f)
+                return a.SampleBuf.Position + Vector3.up * 0.8f;
             try
             {
                 if (a.Model != null && a.Model.Arms != null && a.Model.Arms.Head != null)
-                    return a.Model.Arms.Head.position + Vector3.up * 0.05f;
+                    return a.Model.Arms.Head.position + Vector3.up * 1f;
             }
             catch { }
             return a.SampleBuf.Position + Vector3.up * 1.6f;
@@ -1136,7 +1541,7 @@ namespace PeakCSR
             try { c.refs.afflictions.ClearAllStatus(false, false); } catch { }
         }
 
-        private static FieldInfo _pauseMenuField;
+        private static AccessTools.FieldRef<GUIManager, GameObject> _pauseMenuRef;
 
         private void ClosePauseMenuIfOpen()
         {
@@ -1144,8 +1549,8 @@ namespace PeakCSR
             {
                 GUIManager gui = GUIManager.instance;
                 if (gui == null) return;
-                if (_pauseMenuField == null) _pauseMenuField = AccessTools.Field(typeof(GUIManager), "pauseMenu");
-                GameObject pm = _pauseMenuField != null ? _pauseMenuField.GetValue(gui) as GameObject : null;
+                if (_pauseMenuRef == null) _pauseMenuRef = AccessTools.FieldRefAccess<GUIManager, GameObject>("pauseMenu");
+                GameObject pm = _pauseMenuRef != null ? _pauseMenuRef(gui) : null;
                 if (pm != null && pm.activeSelf) pm.SetActive(false);
             }
             catch { }
@@ -1166,6 +1571,10 @@ namespace PeakCSR
             try { SpectatorWorldView.ReplayModeActive = false; SpectatorWorldView.ShowAllPlacementsOverride = null; SpectatorWorldView.ClearAll(); } catch { }
             try { _segments?.Restore(); _hazards?.Restore(); } catch { }
             _segments = null; _hazards = null;
+            try { ReplayWeatherVisualDriver.Reset(); } catch { }
+            try { _hazardEntities.ClearAll(); } catch { }
+            try { ReplayParticleRateSync.Reset(); } catch { }
+            _weatherVisual = null;
 
             if (_camMovement != null)
             {
@@ -1182,9 +1591,11 @@ namespace PeakCSR
             _parkedRenderers.Clear();
 
             DestroyActors();
+            _confirmExitPending = false;
 
             try
             {
+                if (PeakCsrPrompt.IsOpen) PeakCsrPrompt.Close();
                 RaceInputLock.ForceUnlock("PCSR replay end");
                 RankedRunGate.Disarm();
                 RankedGameLauncher.ClearForcedLevel();
@@ -1197,6 +1608,7 @@ namespace PeakCSR
             }
             catch { }
 
+            try { PcsrReplayRaceHudEnsurePatch.RestoreNativeAnchor(); } catch { }
             ReplayHudOverlay.ClearInstance();
             _pkg = null;
             _syntheticRace = null;
