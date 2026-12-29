@@ -306,6 +306,13 @@ namespace PeakCSR
         // =========================================================
         // 骨架
         // =========================================================
+        // 供闲时预热: 建好整棵 UI 树但保持关闭, 不触发开窗口音效/拉取/补传
+        public void PrewarmUi()
+        {
+            if (!_built || _root == null) BuildUi();
+            if (_root != null && _root.gameObject.activeSelf) _root.gameObject.SetActive(false);
+        }
+
         private void BuildUi()
         {
             Canvas canvas = NativeUiFactory.GetCanvas();
