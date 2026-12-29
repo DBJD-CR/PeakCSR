@@ -282,6 +282,52 @@ namespace PeakCSR
         }
 
         // 按需构建某一页, 只建一次。返回 true 表示本次新建 (调用方据此复位滚动条)
+        // 供闲时分帧预热调用, 不发网络、不播音效、不改 _open
+        internal bool IsBuiltForPrewarm { get { return _built && _root != null; } }
+
+        internal void PrewarmShell()
+        {
+            if (!_built || _root == null) BuildUi();
+            if (_root != null && _root.gameObject.activeSelf) _root.gameObject.SetActive(false);
+        }
+
+        internal void PrewarmPage(int index)
+        {
+            PrewarmShell();
+            if (_window == null || _window.Body == null) return;
+            bool fresh = EnsurePage(index);
+            if (fresh && _pages[index] != null)
+            {
+                _pages[index].SetActive(false);
+            }
+        }
+
+        internal IEnumerator PrewarmRenderPages()
+        {
+            PrewarmShell();
+            if (_root == null || _window == null) yield break;
+
+            // 先确保四页都建好 (BuildUi 内已建当前页)
+            for (int i = 0; i < _pages.Length; i++) EnsurePage(i);
+
+            CanvasGroup cg = UiPrewarmService.BeginHiddenActivation(_root.gameObject, out bool addedCg);
+            for (int i = 0; i < _pages.Length; i++)
+            {
+                if (_root != null && !_root.gameObject.activeSelf) _root.gameObject.SetActive(true);
+                for (int j = 0; j < _pages.Length; j++)
+                {
+                    if (_pages[j] != null) _pages[j].SetActive(j == i);
+                }
+                UiPrewarmService.FlushLabelsUnder(_root);
+                yield return null;
+            }
+            UiPrewarmService.EndHiddenActivation(_root.gameObject, cg, addedCg);
+            for (int j = 0; j < _pages.Length; j++)
+            {
+                if (_pages[j] != null) _pages[j].SetActive(j == (int)_tab);
+            }
+        }
+
         private bool EnsurePage(int index)
         {
             if (index < 0 || index >= _pages.Length) return false;
@@ -569,6 +615,10 @@ namespace PeakCSR
                     g.Toggle(CsrLoc.T("handbook.set.spec.blind.title"), CsrLoc.T("handbook.set.spec.blind.desc"),
                         delegate { return plugin.SpectatorBlindWhiteout != null && plugin.SpectatorBlindWhiteout.Value; },
                         delegate (bool v) { if (plugin.SpectatorBlindWhiteout != null) plugin.SpectatorBlindWhiteout.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.replay.defog.title"), CsrLoc.T("handbook.set.replay.defog.desc"),
+                        delegate { return plugin.ReplayDefogEnabled == null || plugin.ReplayDefogEnabled.Value; },
+                        delegate (bool v) { if (plugin.ReplayDefogEnabled != null) plugin.ReplayDefogEnabled.Value = v; });
                 }));
 
             // 全服聊天室与播报设置
