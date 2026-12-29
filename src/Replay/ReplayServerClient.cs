@@ -24,6 +24,7 @@ namespace PeakCSR
         public sealed class RemoteEntry
         {
             public string MatchKey = "";
+            public string InviteCode = "";
             public string Player1Name = "";
             public string Player2Name = "";
             public string Player1SteamId = "";
@@ -37,6 +38,8 @@ namespace PeakCSR
             public long UpdatedAtMs;
             public long TotalBytes;
             public int TrackCount;
+            public string WinnerSteamId = "";
+            public bool IsVoid;
             public bool Complete => TrackCount >= 2;
 
             public string DisplayTitle
@@ -127,6 +130,7 @@ namespace PeakCSR
                             list.Add(new RemoteEntry
                             {
                                 MatchKey = t.Value<string>("matchKey") ?? "",
+                                InviteCode = t.Value<string>("inviteCode") ?? "",
                                 Player1Name = t.Value<string>("p1n") ?? "",
                                 Player2Name = t.Value<string>("p2n") ?? "",
                                 Player1SteamId = t.Value<string>("p1") ?? "",
@@ -139,7 +143,9 @@ namespace PeakCSR
                                 SettledAtMs = t.Value<long?>("settledAt") ?? 0,
                                 UpdatedAtMs = t.Value<long?>("updatedAt") ?? 0,
                                 TotalBytes = t.Value<long?>("bytes") ?? 0,
-                                TrackCount = t.Value<int?>("tracks") ?? 1
+                                TrackCount = t.Value<int?>("tracks") ?? 1,
+                                WinnerSteamId = t.Value<string>("winnerSteamId") ?? "",
+                                IsVoid = t.Value<bool?>("isVoid") ?? false
                             });
                         }
                     }
