@@ -161,12 +161,8 @@ namespace PeakCSR
 
                 if (p.Kind == PcsrPacketKind.Split && p.HasSplit)
                 {
-                    string key = PcsrProtocol.SanitizeSegmentKey(p.SplitKey);
-                    if (!string.Equals(key, "NADIR", StringComparison.Ordinal)
-                        && !IsNonNadirFinalBoundary(GetWatchSegments(race), p.SplitIndex))
-                    {
-                        PutBoundary(tr, p.SplitIndex, p.SplitMs);
-                    }
+                    int normIdx = NormalizeBoundaryIndex(GetWatchSegments(race), p.SplitIndex, p.SplitKey);
+                    if (normIdx >= 0) PutBoundary(tr, normIdx, p.SplitMs);
                 }
                 else if (p.Kind == PcsrPacketKind.SplitDump && p.SplitDumpPayload != null)
                 {
@@ -181,7 +177,8 @@ namespace PeakCSR
                         if (int.TryParse(s.Substring(0, colon), NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx)
                             && long.TryParse(s.Substring(colon + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out long ms))
                         {
-                            if (idx >= 0 && ms > 0 && !IsNonNadirFinalBoundary(dumpSegs, idx)) PutBoundary(tr, idx, ms);
+                            int normIdx = NormalizeBoundaryIndex(dumpSegs, idx, null);
+                            if (normIdx >= 0 && ms > 0) PutBoundary(tr, normIdx, ms);
                         }
                     }
                 }
@@ -225,7 +222,7 @@ namespace PeakCSR
         private static void ReplySplitDump()
         {
             if (Time.unscaledTime < _nextDumpReplyAt) return;
-            _nextDumpReplyAt = Time.unscaledTime + 2f;
+            _nextDumpReplyAt = Time.unscaledTime + 0.5f;
 
             RaceLiveConnection conn = RaceLiveConnection.Instance;
             if (conn == null || !conn.IsConnected) return;
@@ -267,19 +264,10 @@ namespace PeakCSR
             {
                 SplitEntry e = entries[i];
                 if (e.ElapsedMs <= 0 || e.AbsoluteIndex < 0 || e.Estimated) continue;
-                if (string.Equals(e.Key, "NADIR", StringComparison.Ordinal)) continue;
-                bool isFinalNonNadir = false;
-                for (int j = 0; j < segs.Count; j++)
-                {
-                    if (segs[j].LastPointIdx == e.AbsoluteIndex && segs[j].IsFinal && !segs[j].IsNadir)
-                    {
-                        isFinalNonNadir = true;
-                        break;
-                    }
-                }
-                if (isFinalNonNadir) continue;
+                int normIdx = NormalizeBoundaryIndex(segs, e.AbsoluteIndex, e.Key);
+                if (normIdx < 0) continue;
                 if (sb.Length > 0) sb.Append(',');
-                sb.Append(e.AbsoluteIndex.ToString(CultureInfo.InvariantCulture))
+                sb.Append(normIdx.ToString(CultureInfo.InvariantCulture))
                   .Append(':').Append(e.ElapsedMs.ToString(CultureInfo.InvariantCulture));
                 if (sb.Length > 170) break;
             }
@@ -447,8 +435,8 @@ namespace PeakCSR
                         {
                             SplitEntry e = list[i];
                             if (e.ElapsedMs <= 0 || e.AbsoluteIndex < 0 || e.Estimated) continue;
-                            if (string.Equals(e.Key, "NADIR", StringComparison.Ordinal)) continue;
-                            if (!tr.ByBoundary.ContainsKey(e.AbsoluteIndex)) tr.ByBoundary[e.AbsoluteIndex] = e.ElapsedMs;
+                            int normIdx = NormalizeBoundaryIndex(segs, e.AbsoluteIndex, e.Key);
+                            if (normIdx >= 0 && !tr.ByBoundary.ContainsKey(normIdx)) tr.ByBoundary[normIdx] = e.ElapsedMs;
                         }
                     }
                     if (PcsrLiveRaceGate.IsSelf(p) && session.NadirEntryMs > 0 && tr.NadirEnterMs <= 0)
@@ -477,6 +465,35 @@ namespace PeakCSR
             return false;
         }
 
+        // 把发送方段号或段内进度点索引统一归一到本端段模型的 LastPointIdx; 非法/天底/终段返回 -1
+        // 口径与 MatchSession.NoteOpponentSplit 一致: 先按段名匹配非终段, 再按 LastPointIdx / 段内区间匹配
+        private static int NormalizeBoundaryIndex(List<WatchSegment> segs, int boundaryIdx, string segmentKey)
+        {
+            if (segs == null || segs.Count == 0 || boundaryIdx < 0) return -1;
+            string key = PcsrProtocol.SanitizeSegmentKey(segmentKey);
+            if (string.Equals(key, "NADIR", StringComparison.Ordinal)) return -1;
+
+            if (!string.IsNullOrEmpty(key))
+            {
+                for (int i = 0; i < segs.Count; i++)
+                {
+                    if (segs[i].IsNadir || segs[i].IsFinal) continue;
+                    if (!string.Equals(segs[i].Key, key, StringComparison.Ordinal)) continue;
+                    if (segs[i].FirstPointIdx <= boundaryIdx && segs[i].LastPointIdx >= boundaryIdx)
+                        return segs[i].LastPointIdx;
+                }
+            }
+
+            for (int i = 0; i < segs.Count; i++)
+            {
+                if (segs[i].IsNadir || segs[i].IsFinal) continue;
+                if (segs[i].LastPointIdx == boundaryIdx
+                    || (boundaryIdx >= segs[i].FirstPointIdx && boundaryIdx <= segs[i].LastPointIdx))
+                    return segs[i].LastPointIdx;
+            }
+            return -1;
+        }
+
         // Flags >> 4 是 maxProgressPointReached (已进入的进度点索引), 到达 N 代表完成第 N-1 段
         private static void ObserveProgressPoint(PlayerTrack tr, int pointIdx, float progress01, long timeMs, List<WatchSegment> segs)
         {
@@ -493,8 +510,8 @@ namespace PeakCSR
             // 只记录单步前进 (真实顺序点篝火边沿); 一次跨多段一律不补时刻; 终段槽位不走进度点投影
             if (pointIdx == prev + 1 && pointIdx >= 1)
             {
-                int completedIdx = pointIdx - 1;
-                if (!IsNonNadirFinalBoundary(segs, completedIdx) && !tr.ByBoundary.ContainsKey(completedIdx))
+                int completedIdx = NormalizeBoundaryIndex(segs, pointIdx - 1, null);
+                if (completedIdx >= 0 && !tr.ByBoundary.ContainsKey(completedIdx))
                 {
                     tr.ByBoundary[completedIdx] = timeMs;
                 }
@@ -839,21 +856,28 @@ namespace PeakCSR
 
         public static RaceParticipant ResolveTarget(SpectatorService spec, RaceInfo race)
         {
-            if (race == null || race.Runners == null) return null;
-            var runnersList = new List<RaceParticipant>(race.Runners);
+            if (race == null || race.Participants == null) return null;
+            List<RaceParticipant> runners = race.Participants;
             if (ReplayPlaybackService.Active && ReplayPlaybackService.Instance != null)
             {
-                int focus = Mathf.Clamp(ReplayPlaybackService.Instance.FocusIndex, 0, Math.Max(0, runnersList.Count - 1));
-                if (focus < runnersList.Count && runnersList[focus] != null) return runnersList[focus];
+                // 与 Runners (过滤 IsSpectator) 序号保持一致: 先按参与者表过滤数下标
+                int focus = Mathf.Clamp(ReplayPlaybackService.Instance.FocusIndex, 0, 255);
+                int runnerIdx = 0;
+                for (int i = 0; i < runners.Count; i++)
+                {
+                    RaceParticipant r = runners[i];
+                    if (r == null || r.IsSpectator) continue;
+                    if (runnerIdx == focus) return r;
+                    runnerIdx++;
+                }
             }
             string followId = spec != null && spec.Active ? spec.FollowSteamId : null;
-            var runners = new List<RaceParticipant>(race.Runners);
             if (!string.IsNullOrEmpty(followId))
             {
                 for (int i = 0; i < runners.Count; i++)
                 {
                     RaceParticipant r = runners[i];
-                    if (r != null && r.SteamId == followId) return r;
+                    if (r != null && !r.IsSpectator && r.SteamId == followId) return r;
                 }
             }
 
@@ -1550,10 +1574,12 @@ namespace PeakCSR
 
         private static RaceParticipant ResolveOpponent(RaceInfo race, RaceParticipant target)
         {
-            if (race == null || race.Runners == null) return null;
+            if (race == null || race.Participants == null) return null;
+            List<RaceParticipant> list = race.Participants;
             RaceParticipant best = null;
-            foreach (RaceParticipant r in race.Runners)
+            for (int i = 0; i < list.Count; i++)
             {
+                RaceParticipant r = list[i];
                 if (r == null || r.IsSpectator || r.Removed || string.IsNullOrEmpty(r.SteamId)) continue;
                 if (target != null && r.SteamId == target.SteamId) continue;
                 if (best == null || r.Progress > best.Progress) best = r;
@@ -1565,6 +1591,7 @@ namespace PeakCSR
             Color ahead, Color behind, Color muted)
         {
             if (label == null) return;
+            SetActive(label.gameObject, true);
             PlaceCol(label, x, w);
             SetFontSize(label, 12.5f);
             if (!hasVal)
@@ -1588,9 +1615,16 @@ namespace PeakCSR
             RaceParticipant opponent = ResolveOpponent(race, runner);
             string oppSid = opponent != null ? opponent.SteamId : null;
 
-            long[] cum = new long[count];
-            bool[] entered = new bool[count];
-            long[] oppCum = new long[count];
+            EnsureSplitScratch(count);
+            long[] cum = _cumScratch;
+            bool[] entered = _enteredScratch;
+            long[] oppCum = _oppCumScratch;
+            for (int i = 0; i < count; i++)
+            {
+                cum[i] = 0L;
+                entered[i] = false;
+                oppCum[i] = 0L;
+            }
             for (int i = 0; i < count; i++)
             {
                 long? oc = SpectatorSplitLedger.ResolveSegmentCum(oppSid, segs[i], opponent);
@@ -1659,6 +1693,7 @@ namespace PeakCSR
 
                 if (r.Name != null)
                 {
+                    SetActive(r.Name.gameObject, true);
                     PlaceCol(r.Name, ColSegX, ColSegW);
                     SetFontSize(r.Name, 13f);
                     SetText(r.Name, SpectatorTimerHelper.LabelForKey(seg.Key));
@@ -1710,6 +1745,7 @@ namespace PeakCSR
 
                 if (r.Net != null)
                 {
+                    SetActive(r.Net.gameObject, true);
                     PlaceCol(r.Net, ColNetX, ColNetW);
                     SetFontSize(r.Net, 12.5f);
                     SetText(r.Net, hasNet ? "<mspace=0.58em>" + SpectatorTimerHelper.FormatTime(netMs) : "--");
@@ -1720,6 +1756,7 @@ namespace PeakCSR
 
                 if (r.Cum != null)
                 {
+                    SetActive(r.Cum.gameObject, true);
                     PlaceCol(r.Cum, ColCumX, ColCumW);
                     SetFontSize(r.Cum, 12.5f);
                     bool isLiveNadir = isNadir && SpectatorSplitLedger.GetPeakMs(sid) == null && entered[i];
@@ -1730,6 +1767,19 @@ namespace PeakCSR
                 BuildDeltaCell(r.CumDelta, ColCumDeltaX, ColCumDeltaW, tMs > 0 && oCum > 0, tMs - oCum, ahead, behind, muted);
             }
             return y + 5f;
+        }
+
+        private static long[] _cumScratch = new long[16];
+        private static long[] _oppCumScratch = new long[16];
+        private static bool[] _enteredScratch = new bool[16];
+
+        private static void EnsureSplitScratch(int count)
+        {
+            if (_cumScratch.Length >= count) return;
+            int size = Math.Max(count, 16);
+            _cumScratch = new long[size];
+            _oppCumScratch = new long[size];
+            _enteredScratch = new bool[size];
         }
 
         private static void DrawWatchedFooter(RaceInfo race, RaceParticipant runner, float y,
