@@ -312,25 +312,22 @@ namespace PeakCSR
 
         private static PropertyInfo _chatFadeProp;
         private static bool _chatFadePropSearched;
+        private static PropertyInfo _chatFadeValueProp;
 
         private static float ReadChatFadeSeconds()
         {
-            if (!_chatFadePropSearched)
-            {
-                _chatFadePropSearched = true;
-                try { _chatFadeProp = AccessTools.Property(typeof(RankedPeak.Plugin), "ChatFadeSeconds"); }
-                catch { _chatFadeProp = null; }
-            }
             try
             {
-                if (_chatFadeProp != null)
+                if (!_chatFadePropSearched)
                 {
-                    object entry = _chatFadeProp.GetValue(null, null);
-                    if (entry != null)
-                    {
-                        PropertyInfo vp = entry.GetType().GetProperty("Value");
-                        if (vp != null) return (float)vp.GetValue(entry, null);
-                    }
+                    _chatFadePropSearched = true;
+                    _chatFadeProp = AccessTools.Property(typeof(RankedPeak.Plugin), "ChatFadeSeconds");
+                    _chatFadeValueProp = typeof(BepInEx.Configuration.ConfigEntry<float>).GetProperty("Value");
+                }
+                if (_chatFadeProp != null && _chatFadeValueProp != null
+                    && _chatFadeProp.GetValue(null, null) is BepInEx.Configuration.ConfigEntry<float> entry)
+                {
+                    return (float)_chatFadeValueProp.GetValue(entry, null);
                 }
             }
             catch { }
@@ -554,7 +551,6 @@ namespace PeakCSR
             if (realFirst <= 0 && realTotal > 0) realFirst = 1;
             UpdateChrome(state, realTotal, Mathf.Clamp(realFirst, 1, Math.Max(1, realTotal)), realTotal, slot, maxScroll, minTop, historyBottom);
 
-            _renderInputFn(inst, now, VanillaInnerWidth);
             LiveChatCursorReadPatch.LiveChatCursorRenderPatch.ApplyCursorVisual(inst, now, VanillaInnerWidth);
             if (extra > 0.01f)
             {
