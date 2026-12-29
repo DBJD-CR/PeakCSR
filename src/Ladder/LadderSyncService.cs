@@ -41,8 +41,10 @@ namespace PeakCSR
         private const float LeaderboardStaleSeconds = 60f;
         // 历史分页: 初始 60 条, 滚到底一次再追 60 条, 单会话上限 300 条防无限刷读
         private const int MaxHistoryItemsInMemory = 300;
-        private float _nextHistoryPageAt = -1f;
-        public bool HasMoreHistory { get { return _history.Count >= CloudLadderClient.HistoryPageSize && _history.Count < MaxHistoryItemsInMemory; } }
+        private float _nextHistoryPageAt;
+        private int _historyPageRetry;
+        private bool _historyExhausted;
+        public bool HasMoreHistory { get { return !_historyExhausted && _history.Count >= CloudLadderClient.HistoryPageSize && _history.Count < MaxHistoryItemsInMemory; } }
         public bool HistoryPageLoading { get; private set; }
         // PB 拉取的重试间隔
         private static readonly float[] PbsFetchRetrySeconds = { 1.5f, 4f };
@@ -444,6 +446,9 @@ namespace PeakCSR
             // 旧接入点的数据全部作废, 否则会误以为新节点已有数据
             _leaderboard.ResetForEndpointSwitch();
             _history.ResetForEndpointSwitch();
+            _historyExhausted = false;
+            _historyPageRetry = 0;
+            _nextHistoryPageAt = 0f;
             _profileCache.Clear();
 
             _cloudStatus = new CloudStatusView { Kind = CloudStatusKind.Loading };
@@ -1418,6 +1423,9 @@ namespace PeakCSR
                     try
                     {
                         _history.ApplyLoaded(list);
+                        _historyExhausted = false;
+                        _historyPageRetry = 0;
+                        _nextHistoryPageAt = 0f;
                     }
                     catch (Exception ex)
                     {
@@ -1454,39 +1462,72 @@ namespace PeakCSR
 
         private IEnumerator FetchMoreHistoryRoutine()
         {
-            string steamId = SafeSteamId();
-            if (string.IsNullOrEmpty(steamId)) yield break;
-            IReadOnlyList<CsrHistoryEntry> cur = _history.Items;
-            if (cur == null || cur.Count == 0) yield break;
-            long beforeMs = cur[cur.Count - 1].SettledAtMs;
-            if (beforeMs <= 0L) yield break;
-
             HistoryPageLoading = true;
-            List<CsrHistoryEntry> more = null;
             try
             {
+                string steamId = SafeSteamId();
+                IReadOnlyList<CsrHistoryEntry> cur = _history.Items;
+                if (string.IsNullOrEmpty(steamId) || cur == null || cur.Count == 0) yield break;
+                long beforeMs = cur[cur.Count - 1] != null ? cur[cur.Count - 1].SettledAtMs : 0L;
+                if (beforeMs <= 0L)
+                {
+                    _historyExhausted = true;
+                    yield break;
+                }
+
+                List<CsrHistoryEntry> more = null;
                 yield return _client.FetchHistoryPage(steamId, beforeMs, delegate (List<CsrHistoryEntry> list) { more = list; });
+
+                if (more == null)
+                {
+                    _historyPageRetry++;
+                    float delay = Mathf.Min(30f, 3f * Mathf.Pow(2f, Mathf.Min(3, _historyPageRetry - 1)));
+                    _nextHistoryPageAt = Time.realtimeSinceStartup + delay;
+                    PcsrLog.LogInfo("[PeakCSR] 历史战绩分页拉取失败，" + delay.ToString("F0") + "s 后重试 (第 " + _historyPageRetry + " 次)。");
+                    yield break;
+                }
+
+                _historyPageRetry = 0;
+                _nextHistoryPageAt = Time.realtimeSinceStartup + 0.5f;
+                if (more.Count == 0)
+                {
+                    _historyExhausted = true;
+                    yield break;
+                }
+
+                IReadOnlyList<CsrHistoryEntry> latest = _history.Items;
+                List<CsrHistoryEntry> merged = new List<CsrHistoryEntry>(latest != null ? latest.Count + more.Count : more.Count);
+                HashSet<string> seen = new HashSet<string>();
+                if (latest != null)
+                {
+                    for (int i = 0; i < latest.Count; i++)
+                    {
+                        CsrHistoryEntry e = latest[i];
+                        if (e == null) continue;
+                        if (!string.IsNullOrEmpty(e.MatchKey) && !seen.Add(e.MatchKey)) continue;
+                        merged.Add(e);
+                    }
+                }
+                for (int i = 0; i < more.Count && merged.Count < MaxHistoryItemsInMemory; i++)
+                {
+                    CsrHistoryEntry e = more[i];
+                    if (e == null) continue;
+                    if (!string.IsNullOrEmpty(e.MatchKey) && !seen.Add(e.MatchKey)) continue;
+                    merged.Add(e);
+                }
+                merged.Sort(delegate (CsrHistoryEntry a, CsrHistoryEntry b) { return b.SettledAtMs.CompareTo(a.SettledAtMs); });
+                if (merged.Count > MaxHistoryItemsInMemory) merged.RemoveRange(MaxHistoryItemsInMemory, merged.Count - MaxHistoryItemsInMemory);
+
+                int prevCount = latest != null ? latest.Count : 0;
+                if (more.Count < CloudLadderClient.HistoryPageSize || merged.Count >= MaxHistoryItemsInMemory || merged.Count <= prevCount)
+                    _historyExhausted = true;
+
+                if (merged.Count > prevCount) _history.ApplyLoaded(merged);
             }
             finally
             {
                 HistoryPageLoading = false;
             }
-            if (more == null || more.Count == 0) yield break;
-
-            List<CsrHistoryEntry> merged = new List<CsrHistoryEntry>(cur);
-            HashSet<string> seen = new HashSet<string>();
-            for (int i = 0; i < merged.Count; i++)
-            {
-                if (merged[i] != null && !string.IsNullOrEmpty(merged[i].MatchKey)) seen.Add(merged[i].MatchKey);
-            }
-            for (int i = 0; i < more.Count && merged.Count < MaxHistoryItemsInMemory; i++)
-            {
-                CsrHistoryEntry e = more[i];
-                if (e == null) continue;
-                if (!string.IsNullOrEmpty(e.MatchKey) && !seen.Add(e.MatchKey)) continue;
-                merged.Add(e);
-            }
-            if (merged.Count > cur.Count) _history.ApplyLoaded(merged);
         }
 
         private IEnumerator PushProfileRoutine(ProfilePushRequest request)
