@@ -19,6 +19,8 @@ namespace PeakCSR
         private string _sourceKey = "history";
         private CsrHistoryEntry _entry;
         private int _requestToken;
+        private bool _modalRegistered;
+        private bool _cursorOverrideActive;
 
         public static void Show(CsrHistoryEntry entry)
         {
@@ -41,6 +43,7 @@ namespace PeakCSR
         private void OnDestroy()
         {
             CsrLoc.OnLanguageChanged -= OnLanguageChanged;
+            ReleaseWindowLocks();
             if (ReferenceEquals(_instance, this)) _instance = null;
         }
 
@@ -60,6 +63,12 @@ namespace PeakCSR
             _root.gameObject.SetActive(true);
             _root.SetAsLastSibling();
             _open = true;
+            if (!wasOpen && !_modalRegistered)
+            {
+                ModalGuard.Opened();
+                _modalRegistered = true;
+            }
+            SyncCursorSupportForScene(true);
             PcsrSfxUi.Opened(wasOpen);
             NativeUiFactory.EnsureCanvasAlive();
             NativeUiFactory.EnsureTopMost();
@@ -84,18 +93,62 @@ namespace PeakCSR
             }
         }
 
+        private void ReleaseWindowLocks()
+        {
+            if (_cursorOverrideActive)
+            {
+                _cursorOverrideActive = false;
+                PcsrCursorUnlockHelper.RestoreAfterClose();
+            }
+            if (_modalRegistered)
+            {
+                _modalRegistered = false;
+                ModalGuard.Closed();
+            }
+        }
+
+        private void SyncCursorSupportForScene(bool forceUnlock)
+        {
+            bool want = PcsrCursorUnlockHelper.NeedsInSceneCursorSupport();
+            if (want && !_cursorOverrideActive)
+            {
+                _cursorOverrideActive = true;
+                PcsrCursorKeepAliveDriver.EnsureCreated();
+                PcsrCursorUnlockHelper.Acquire();
+            }
+            else if (!want && _cursorOverrideActive)
+            {
+                // 主界面/大厅本身光标自由, 只清标记不主动锁回光标
+                _cursorOverrideActive = false;
+                PcsrCursorUnlockHelper.Release();
+            }
+            else if (want)
+            {
+                PcsrCursorUnlockHelper.SetNativeWindowCursorFlag(true);
+                if (forceUnlock) PcsrCursorUnlockHelper.Unlock();
+            }
+        }
+
         private void Close()
         {
             bool wasOpen = _open;
             if (_root != null) _root.gameObject.SetActive(false);
             _open = false;
+            ReleaseWindowLocks();
             PcsrSfxUi.Closed(wasOpen);
             _requestToken++;
         }
 
         private void Update()
         {
-            if (_open && Input.GetKeyDown(KeyCode.Escape)) Close();
+            if (!_open) return;
+            SyncCursorSupportForScene(false);
+            if (Input.GetKeyDown(KeyCode.Escape) && !PeakCsrPrompt.IsOpen
+                && Time.frameCount > PcsrInputFocusGuard.LastInputEscapeFrame + 1)
+            {
+                ChatInputEscapeCapture.SuppressNextEscape();
+                Close();
+            }
         }
 
         private void Render(CsrPostMatchData d, string source)
@@ -123,6 +176,12 @@ namespace PeakCSR
                 return CsrLoc.T("report.settled_at", t.ToString("yyyy-MM-dd HH:mm"));
             }
             catch { return ""; }
+        }
+
+        public void PrewarmUi()
+        {
+            if (_root == null) BuildUi();
+            if (_root != null && _root.gameObject.activeSelf) _root.gameObject.SetActive(false);
         }
 
         private void BuildUi()
