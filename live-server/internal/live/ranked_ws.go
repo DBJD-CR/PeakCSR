@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -32,10 +33,13 @@ const (
 // 极简服务端 WebSocket (RFC6455): 只覆盖本项目需要的文本/二进制/关闭/心跳帧。
 // live-server 保持零第三方依赖, 单二进制部署不需要额外模块。
 type wsConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	mu     sync.Mutex
-	closed bool
+	conn      net.Conn
+	br        *bufio.Reader
+	mu        sync.Mutex
+	closed    bool
+	closeMu   sync.Mutex
+	closeCode int
+	closeInfo string
 }
 
 func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
@@ -89,6 +93,7 @@ func (c *wsConn) ReadMessage() (byte, []byte, error) {
 	for {
 		fin, op, frame, err := c.readFrame()
 		if err != nil {
+			c.noteCloseInfo("read_err: " + DescribeWSErr(err))
 			return 0, nil, err
 		}
 		switch op {
@@ -98,6 +103,7 @@ func (c *wsConn) ReadMessage() (byte, []byte, error) {
 		case wsOpPong:
 			continue
 		case wsOpClose:
+			c.noteCloseInfo("peer_close_frame")
 			_ = c.writeFrame(wsOpClose, nil)
 			return 0, nil, io.EOF
 		case wsOpContinuation:
@@ -116,6 +122,61 @@ func (c *wsConn) ReadMessage() (byte, []byte, error) {
 			return msgOp, payload, nil
 		}
 	}
+}
+
+// DescribeWSErr 把底层网络错误归类为便于检索的断因标签
+func DescribeWSErr(err error) string {
+	if err == nil {
+		return "nil"
+	}
+	var ne net.Error
+	if errors.Is(err, io.EOF) {
+		return "eof_without_close_frame"
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return "unexpected_eof_tcp_reset"
+	}
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "read_timeout_90s"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "connection reset by peer"):
+		return "tcp_reset_by_peer"
+	case strings.Contains(msg, "use of closed network connection") || errors.Is(err, net.ErrClosed):
+		return "local_socket_closed"
+	case strings.Contains(msg, "broken pipe"):
+		return "broken_pipe"
+	}
+	if len(msg) > 80 {
+		msg = msg[:80]
+	}
+	return "other: " + msg
+}
+
+func (c *wsConn) noteCloseInfo(info string) {
+	c.closeMu.Lock()
+	if c.closeInfo == "" {
+		c.closeInfo = info
+	}
+	c.closeMu.Unlock()
+}
+
+func (c *wsConn) setServerCloseReason(reason string) {
+	c.closeMu.Lock()
+	if c.closeInfo == "" {
+		c.closeInfo = "server_close: " + reason
+	}
+	c.closeMu.Unlock()
+}
+
+func (c *wsConn) closeInfoSnapshot() string {
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if c.closeInfo == "" {
+		return "unknown"
+	}
+	return c.closeInfo
 }
 
 func (c *wsConn) readFrame() (bool, byte, []byte, error) {
@@ -194,10 +255,12 @@ func (c *wsConn) writeFrame(op byte, payload []byte) error {
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	if _, err := c.conn.Write(header[:n]); err != nil {
+		c.noteCloseInfo("write_err: " + DescribeWSErr(err))
 		return err
 	}
 	if len(payload) > 0 {
 		if _, err := c.conn.Write(payload); err != nil {
+			c.noteCloseInfo("write_payload_err: " + DescribeWSErr(err))
 			return err
 		}
 	}
@@ -205,6 +268,11 @@ func (c *wsConn) writeFrame(op byte, payload []byte) error {
 }
 
 func (c *wsConn) Close() error {
+	return c.CloseWithReason("server_close")
+}
+
+func (c *wsConn) CloseWithReason(reason string) error {
+	c.setServerCloseReason(reason)
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -217,4 +285,8 @@ func (c *wsConn) Close() error {
 	}
 	c.mu.Unlock()
 	return c.conn.Close()
+}
+
+func wsLogger() *slog.Logger {
+	return slog.Default()
 }
