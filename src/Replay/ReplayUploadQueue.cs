@@ -26,6 +26,8 @@ namespace PeakCSR
             [JsonProperty("attempts")] public int Attempts;
             [JsonProperty("nextAt")] public long NextAttemptAtMs;
             [JsonProperty("createdAt")] public long CreatedAtMs;
+            // 已注入到本地队列文件的赛果标记: "none" 未注入 / "void" 作废 / 17位 SteamID 胜者
+            [JsonProperty("outcome")] public string InjectedOutcome = "none";
 
             [JsonIgnore] public string FullPath = "";
         }
@@ -118,7 +120,7 @@ namespace PeakCSR
         {
             if (!ReplayConfigFlags.UploadEnabled) return;
             if (string.IsNullOrEmpty(matchKey) || string.IsNullOrEmpty(steamId) || fileBytes == null || fileBytes.Length == 0) return;
-            EnqueueWithMeta(matchKey, steamId, fileBytes, ExtractTrackEndMs(fileBytes));
+            EnqueueWithMeta(matchKey, steamId, fileBytes, 0, 0);
         }
 
         public static void EnqueueWithMeta(string matchKey, string steamId, byte[] fileBytes, long trackEndMs)
@@ -130,6 +132,19 @@ namespace PeakCSR
         {
             if (!ReplayConfigFlags.UploadEnabled) return;
             if (string.IsNullOrEmpty(matchKey) || string.IsNullOrEmpty(steamId) || fileBytes == null || fileBytes.Length == 0) return;
+            // 入队前做一次轻量元数据校验: 非 PCSR 1v1 半轨直接拒绝落盘排队
+            try
+            {
+                ReplayPackage incoming = ReplayPackage.DeserializeFileBytes(fileBytes);
+                if (incoming == null || incoming.Meta == null
+                    || !incoming.Meta.IsPcsr || !RoomMagicCodec.IsCurrentCsrMagicMs(incoming.Meta.AutoEndMs)
+                    || incoming.Meta.MaxPlayers != 2)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 拒绝入队非 PCSR 1v1 回放: " + matchKey);
+                    return;
+                }
+            }
+            catch { return; }
             EnsureLoaded();
 
             // 若启动早期 SelfSteamId 为空导致加载了共享目录, 而入队携带了有效 SteamID, 统一切到该玩家隔离目录
@@ -188,7 +203,8 @@ namespace PeakCSR
                 FileName = fileName,
                 FullPath = full,
                 CreatedAtMs = now,
-                NextAttemptAtMs = now + 4000
+                NextAttemptAtMs = now + 4000,
+                InjectedOutcome = "none"
             });
             Save();
             EnsureHost().StartCoroutine(PumpRoutine());
@@ -293,7 +309,21 @@ namespace PeakCSR
 
                     byte[] body = null;
                     try { body = File.ReadAllBytes(due.FullPath); } catch { RemoveItem(due); continue; }
-                    body = InjectSettledOutcomeIfAvailable(due, body);
+                    // 已注入赛果或已校验过 (空串标记) 的条目重试时直接复用磁盘字节, 不重复解压/重压缩
+                    if (string.IsNullOrEmpty(due.InjectedOutcome) || due.InjectedOutcome == "none")
+                    {
+                        string state = null;
+                        try { body = EnsureOutcomeInjected(due, body, out state); }
+                        catch { RemoveItem(due); continue; }
+                        if (body == null)
+                        {
+                            PcsrLog.LogWarning("[PeakCSR] 队列中的回放不满足 PCSR 1v1 条件，丢弃不上传: " + due.MatchKey);
+                            RemoveItem(due);
+                            continue;
+                        }
+                        due.InjectedOutcome = state ?? "checked";
+                        Save();
+                    }
                     string sha256 = Sha256Hex(body);
                     string sig = CloudLadderClient.ComputeSha256Hex16(due.SteamId + "|" + due.MatchKey + "|" + sha256 + "|" + SharedCloudSalt);
 
@@ -358,15 +388,23 @@ namespace PeakCSR
             }
         }
 
-        // 上传前若本地战报归档/会话已有最终胜负, 而队列里的半轨文件尚未带赛果字段, 现场注入 meta 再上传
-        private static byte[] InjectSettledOutcomeIfAvailable(Item due, byte[] body)
+        // 上传前若本地战报归档已有最终胜负且半轨尚未带赛果, 注入 meta 并写回队列文件 (仅写回时重编码一次, 重试直接复用)
+        // 返回 null 表示该包不满足 PCSR 1v1 条件, 调用方应丢弃队列项
+        private static byte[] EnsureOutcomeInjected(Item due, byte[] body, out string injectedState)
         {
+            injectedState = null;
             try
             {
-                if (body == null || due == null || string.IsNullOrEmpty(due.MatchKey)) return body;
+                if (body == null || due == null || string.IsNullOrEmpty(due.MatchKey)) return null;
+
+                ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(body);
+                if (pkg == null || pkg.Meta == null
+                    || !pkg.Meta.IsPcsr || !RoomMagicCodec.IsCurrentCsrMagicMs(pkg.Meta.AutoEndMs)
+                    || pkg.Meta.MaxPlayers != 2)
+                    return null;
+
                 string winner = "";
                 bool isVoid = false, found = false;
-
                 string[] parts = due.MatchKey.Split('|');
                 if (parts.Length == 2 && int.TryParse(parts[1], out int seed) && LocalReportArchive.Instance != null)
                 {
@@ -377,28 +415,31 @@ namespace PeakCSR
                         if (!isVoid)
                         {
                             string selfId = due.SteamId ?? "";
-                            winner = lookup.Data.IWon ? selfId : ResolveOpponentSteamId(due.MatchKey, selfId, body);
+                            winner = lookup.Data.IWon ? selfId : ResolveOpponentSteamId(due.MatchKey, selfId, pkg);
                         }
                         if (isVoid || !string.IsNullOrEmpty(winner)) found = true;
                     }
                 }
 
-                if (!found || (!isVoid && string.IsNullOrEmpty(winner))) return body;
+                if (!found) return body;
 
-                ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(body);
-                if (pkg == null || pkg.Meta == null) return body;
-                if (pkg.Meta.IsVoid == isVoid && string.Equals(pkg.Meta.WinnerSteamId ?? "", winner, StringComparison.Ordinal))
+                if (pkg.Meta.IsVoid == isVoid && (isVoid || string.Equals(pkg.Meta.WinnerSteamId ?? "", winner, StringComparison.Ordinal)))
+                {
+                    injectedState = isVoid ? "void" : winner;
                     return body;
+                }
+
                 pkg.Meta.IsVoid = isVoid;
                 pkg.Meta.WinnerSteamId = winner;
                 byte[] updated = pkg.SerializeToFileBytes();
                 try { File.WriteAllBytes(due.FullPath, updated); } catch { }
+                injectedState = isVoid ? "void" : winner;
                 return updated;
             }
             catch { return body; }
         }
 
-        private static string ResolveOpponentSteamId(string matchKey, string selfSteamId, byte[] body)
+        private static string ResolveOpponentSteamId(string matchKey, string selfSteamId, ReplayPackage pkg)
         {
             try
             {
@@ -425,14 +466,14 @@ namespace PeakCSR
             }
             catch { }
 
-            return OpponentIdInPackage(body, selfSteamId);
+            return OpponentIdInPackage(pkg, selfSteamId);
         }
 
-        private static string OpponentIdInPackage(byte[] body, string selfSteamId)
+        private static string OpponentIdInPackage(ReplayPackage pkg, string selfSteamId)
         {
             try
             {
-                ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(body);
+                if (pkg != null)
                 if (pkg != null)
                 {
                     for (int i = 0; i < pkg.Tracks.Count; i++)
