@@ -59,7 +59,7 @@ namespace PeakCSR
                 // 邀请码加入在超时后绝不能留在 WaitingOpponent 触发收敛搬房或大厅搜索, 直接回 Idle 并退掉可能迟到的入房
                 if (timedOutKind == "join_invite")
                 {
-                    s.StatusMessage = CsrLoc.T("status.error", "timeout");
+                    s.StatusMessage = CsrLoc.T("status.error", CsrLoc.T("error.timeout"));
                     _owner.TearDownSession("invite_join_timeout");
                     try
                     {
@@ -156,7 +156,7 @@ namespace PeakCSR
                 session.RoomOpStartedAt = -1f;
                 if (race == null)
                 {
-                    session.StatusMessage = CsrLoc.T("status.error", "join failed");
+                    session.StatusMessage = CsrLoc.T("status.error", CsrLoc.T("error.join_failed"));
                     _owner.TearDownSession("invite_join_empty");
                     session.Notify();
                     return;
