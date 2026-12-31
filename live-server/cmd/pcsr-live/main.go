@@ -20,6 +20,7 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	}))
+	slog.SetDefault(logger)
 
 	addr := envString("PCSR_LIVE_ADDR", "127.0.0.1:8788")
 	profileAPI := envString("PCSR_PROFILE_API_BASE", "https://peakcsr-ladder.3405689090.workers.dev")
