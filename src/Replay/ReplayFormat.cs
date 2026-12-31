@@ -271,6 +271,7 @@ namespace PeakCSR
         [JsonProperty("ver")] public string GameVersion = "";
         [JsonProperty("msh")] public string MapSetHash = "";
         [JsonProperty("mod")] public string PcsrVersion = "";
+        [JsonProperty("mp")] public int MaxPlayers = 2;
         [JsonProperty("autoEnd")] public int AutoEndMs;
         [JsonProperty("rules")] public string CustomRulesJson = "";
         [JsonProperty("p1")] public string Player1SteamId = "";
