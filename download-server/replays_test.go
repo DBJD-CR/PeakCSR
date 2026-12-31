@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -36,6 +37,7 @@ func buildTestPcrep(t *testing.T, steamID, playerName, matchKey string, seed int
 	meta := map[string]any{
 		"mk": matchKey, "code": code, "seed": seed, "lv": 3, "asc": 2,
 		"fmt": 0, "ps": 0, "dur": 900000, "startAt": 1770000000000,
+		"autoEnd": 150001, "isPcsr": true, "mp": 2,
 	}
 	metaBytes, _ := json.Marshal(meta)
 
@@ -80,6 +82,14 @@ func TestReplayUploadPairListAndDownloadBudget(t *testing.T) {
 	mk := "ABC123|424242"
 	p1 := buildTestPcrep(t, "76561198000000001", "Alice", mk, 424242)
 	p2 := buildTestPcrep(t, "76561198000000002", "Bob", mk, 424242)
+	// 把 p1 的玩法字段改为纯体术 (ps=1), 验证服务端解析与列表下发
+	rawMeta, _ := json.Marshal(map[string]any{
+		"mk": mk, "code": "ABC123", "seed": 424242, "lv": 3, "asc": 2,
+		"fmt": 0, "ps": 1, "dur": 900000, "startAt": 1770000000000,
+		"autoEnd": 150001, "isPcsr": true, "mp": 2,
+	})
+	p1WithPs := rewriteTestMeta(t, p1, rawMeta)
+	p1 = p1WithPs
 
 	upload := func(data []byte, steamID string) *httptest.ResponseRecorder {
 		sha := sha256Hex(data)
@@ -116,6 +126,35 @@ func TestReplayUploadPairListAndDownloadBudget(t *testing.T) {
 	if listRes.Code != http.StatusOK || !bytes.Contains(listRes.Body.Bytes(), []byte("Alice")) || !bytes.Contains(listRes.Body.Bytes(), []byte("Bob")) {
 		t.Fatalf("list missing players: %d %s", listRes.Code, listRes.Body.String())
 	}
+	// 最后一次上传为 p2 (ps=0), 列表应为标准玩法且未下载时下载量为 0
+	var listBody struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(listRes.Body.Bytes(), &listBody); err != nil || len(listBody.Items) != 1 {
+		t.Fatalf("bad list json: %v %s", err, listRes.Body.String())
+	}
+	if listBody.Items[0]["ps"].(float64) != 0 || listBody.Items[0]["downloads"].(float64) != 0 {
+		t.Fatalf("unexpected initial ps/downloads: %+v", listBody.Items[0])
+	}
+
+	// HEAD 探测不应增加下载量
+	headRes := doReq(s, http.MethodHead, "/dl/replays/download?matchKey="+url.QueryEscape(mk), nil)
+	if headRes.Code != http.StatusOK {
+		t.Fatalf("HEAD download failed: %d", headRes.Code)
+	}
+	stAfterHead := doReq(s, http.MethodGet, "/dl/replays/status?matchKey="+url.QueryEscape(mk), nil)
+	if !bytes.Contains(stAfterHead.Body.Bytes(), []byte(`"downloads":0`)) {
+		t.Fatalf("HEAD must not bump downloads: %s", stAfterHead.Body.String())
+	}
+	// steamIds 候选列表: 能搜到 Bob 所在轨道, 全无效 ID 返回空集
+	hitByIds := doReq(s, http.MethodGet, "/dl/replays/list?steamIds=76561198000000002,123", nil)
+	if hitByIds.Code != http.StatusOK || !bytes.Contains(hitByIds.Body.Bytes(), []byte("Bob")) {
+		t.Fatalf("steamIds filter failed: %s", hitByIds.Body.String())
+	}
+	missByIds := doReq(s, http.MethodGet, "/dl/replays/list?steamIds=111", nil)
+	if bytes.Contains(missByIds.Body.Bytes(), []byte("Bob")) {
+		t.Fatalf("invalid steamIds must not fall back to full list: %s", missByIds.Body.String())
+	}
 
 	before := s.usedBytes
 	dl := doReq(s, http.MethodGet, "/dl/replays/download?matchKey="+url.QueryEscape(mk), nil)
@@ -135,6 +174,19 @@ func TestReplayUploadPairListAndDownloadBudget(t *testing.T) {
 	if pcrepCount != 2 {
 		t.Fatalf("expected 2 .pcrep tracks in zip, got %d", pcrepCount)
 	}
+	stAfterDl := doReq(s, http.MethodGet, "/dl/replays/status?matchKey="+url.QueryEscape(mk), nil)
+	if !bytes.Contains(stAfterDl.Body.Bytes(), []byte(`"downloads":1`)) {
+		t.Fatalf("GET download must bump downloads to 1: %s", stAfterDl.Body.String())
+	}
+	// 模拟节流落盘后重新加载索引, 验证下载计数持久化
+	s.replays.mu.Lock()
+	s.replays.saveIndexLocked()
+	s.replays.mu.Unlock()
+	s.replays.loadIndex()
+	stReloaded := doReq(s, http.MethodGet, "/dl/replays/status?matchKey="+url.QueryEscape(mk), nil)
+	if !bytes.Contains(stReloaded.Body.Bytes(), []byte(`"downloads":1`)) {
+		t.Fatalf("downloads must persist after reload: %s", stReloaded.Body.String())
+	}
 
 	s.mu.Lock()
 	after := s.usedBytes
@@ -148,6 +200,36 @@ func TestReplayUploadPairListAndDownloadBudget(t *testing.T) {
 	if blocked.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 when budget exhausted, got %d", blocked.Code)
 	}
+	stBlocked := doReq(s, http.MethodGet, "/dl/replays/status?matchKey="+url.QueryEscape(mk), nil)
+	if !bytes.Contains(stBlocked.Body.Bytes(), []byte(`"downloads":1`)) {
+		t.Fatalf("failed download must not bump downloads: %s", stBlocked.Body.String())
+	}
+}
+
+func rewriteTestMeta(t *testing.T, data []byte, metaJSON []byte) []byte {
+	t.Helper()
+	gz, err := gzip.NewReader(bytes.NewReader(data[6:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p, ok := readBinStr(raw, 0)
+	if !ok {
+		t.Fatal("bad meta")
+	}
+	var body bytes.Buffer
+	writeBinStr(&body, string(metaJSON))
+	body.Write(raw[p:])
+	var out bytes.Buffer
+	out.WriteString("PCREP")
+	out.WriteByte(1)
+	w := gzip.NewWriter(&out)
+	_, _ = w.Write(body.Bytes())
+	_ = w.Close()
+	return out.Bytes()
 }
 
 func buildTestPcrepWithTrack(t *testing.T, steamID, playerName, matchKey string, seed int, totalMs int64, frameCount int, endReason string) []byte {
@@ -162,6 +244,7 @@ func buildTestPcrepWithTrack(t *testing.T, steamID, playerName, matchKey string,
 	meta := map[string]any{
 		"mk": matchKey, "code": code, "seed": seed, "lv": 3, "asc": 2,
 		"fmt": 0, "ps": 0, "dur": totalMs, "startAt": 1770000000000,
+		"autoEnd": 150001, "isPcsr": true, "mp": 2,
 	}
 	metaBytes, _ := json.Marshal(meta)
 
@@ -281,7 +364,7 @@ func TestReplayStatusValidJSONAndMetaMatchKeyCheck(t *testing.T) {
 		code := "ABC123"
 		meta := map[string]any{
 			"mk": mk, "code": code, "seed": 424242, "lv": 3, "asc": 2, "dur": 900000,
-			"winnerId": winner, "void": isVoid,
+			"winnerId": winner, "void": isVoid, "autoEnd": 150001, "isPcsr": true, "mp": 2,
 		}
 		mb, _ := json.Marshal(meta)
 		var body bytes.Buffer
@@ -352,5 +435,84 @@ func TestReplayStatusValidJSONAndMetaMatchKeyCheck(t *testing.T) {
 	s.routes().ServeHTTP(bw, br)
 	if bw.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for mismatched inviteCode, got %d", bw.Code)
+	}
+}
+
+func TestReplayUploadRejectsNonPcsrAndMultiPlayerMeta(t *testing.T) {
+	s, _ := testServer(t)
+	s.cfg.ReplayDir = filepath.Join(t.TempDir(), "replays")
+	s.replays = newReplayStore(s.cfg.ReplayDir, 6, 60)
+
+	mk := "MULT11|555"
+	buildWithMeta := func(extra map[string]any) []byte {
+		meta := map[string]any{
+			"mk": mk, "code": "MULT11", "seed": 555, "lv": 3, "asc": 0,
+			"dur": 60000, "startAt": 1770000000000,
+		}
+		for k, v := range extra {
+			meta[k] = v
+		}
+		mb, _ := json.Marshal(meta)
+		var body bytes.Buffer
+		writeBinStr(&body, string(mb))
+		body.WriteByte(1)
+		writeBinStr(&body, "76561198000000001")
+		writeBinStr(&body, "Tester")
+		writeBinStr(&body, "look")
+		writeBinStr(&body, "dnf")
+		var b8 [8]byte
+		binary.LittleEndian.PutUint64(b8[:], 60000)
+		body.Write(b8[:])
+		binary.LittleEndian.PutUint64(b8[:], 1770000000000)
+		body.Write(b8[:])
+		binary.Write(&body, binary.LittleEndian, int32(0))
+		binary.Write(&body, binary.LittleEndian, int32(2))
+		pool := []byte{1, 2, 3, 4}
+		binary.Write(&body, binary.LittleEndian, int32(len(pool)))
+		body.Write(pool)
+		binary.Write(&body, binary.LittleEndian, int32(0))
+		binary.Write(&body, binary.LittleEndian, int32(2))
+		binary.Write(&body, binary.LittleEndian, int32(0))
+		var out bytes.Buffer
+		out.WriteString("PCREP")
+		out.WriteByte(1)
+		gz := gzip.NewWriter(&out)
+		_, _ = gz.Write(body.Bytes())
+		_ = gz.Close()
+		return out.Bytes()
+	}
+
+	cases := []struct {
+		name  string
+		extra map[string]any
+	}{
+		{"normal magic autoEnd=0 (old bug)", map[string]any{"autoEnd": 0}},
+		{"vanilla 180000 autoEnd", map[string]any{"autoEnd": 180000}},
+		{"isPcsr false", map[string]any{"autoEnd": 150031, "isPcsr": false}},
+		{"multiplayer maxPlayers=5", map[string]any{"autoEnd": 150031, "isPcsr": true, "mp": 5}},
+	}
+	for _, tc := range cases {
+		data := buildWithMeta(tc.extra)
+		sha := sha256Hex(data)
+		sig := replaySign("76561198000000001", mk, sha)
+		u := "/dl/replays/upload?matchKey=" + url.QueryEscape(mk) + "&steamId=76561198000000001&sha256=" + sha + "&sig=" + sig
+		r := httptest.NewRequest(http.MethodPost, u, bytes.NewReader(data))
+		r.RemoteAddr = "203.0.113.77:1234"
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d body=%s", tc.name, w.Code, w.Body.String())
+		}
+	}
+
+	// 合法 PCSR 魔数 1v1 (含旧客户端不带 mp 字段) 可正常上传
+	legacyData := buildWithMeta(map[string]any{"autoEnd": 150001, "isPcsr": true})
+	sha := sha256Hex(legacyData)
+	sig := replaySign("76561198000000001", mk, sha)
+	u := "/dl/replays/upload?matchKey=" + url.QueryEscape(mk) + "&steamId=76561198000000001&sha256=" + sha + "&sig=" + sig
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost, u, bytes.NewReader(legacyData)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected legacy valid 1v1 upload 200, got %d body=%s", w.Code, w.Body.String())
 	}
 }
