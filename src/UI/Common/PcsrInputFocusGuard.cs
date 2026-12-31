@@ -14,6 +14,10 @@ namespace PeakCSR
         private bool _alphanumericOnly;
         private bool _modalTextFlagSet;
         private bool _wasFocused;
+        private static System.Reflection.MethodInfo _kbSetImeMethod;
+        private static object _kbCurrent;
+        private static bool _kbSearched;
+        private bool _imeEnabledByMe;
 
         // 最近一次输入框消费 Esc 的帧号, 供宿主窗口 Update 跳过当次 Esc 关窗
         public static int LastInputEscapeFrame { get; private set; } = -100;
@@ -70,13 +74,16 @@ namespace PeakCSR
             return true;
         }
 
+        // 与 RANKED LiveChatOverlay.EnableIme 同口径: 仅 Auto 时多数 Windows 中文输入法不启动组合,
+        // 必须显式切到 IMECompositionMode.On 并调用 InputSystem Keyboard.SetIMEEnabled(true)
         private void ApplyImeMode()
         {
             try
             {
-                Input.imeCompositionMode = _alphanumericOnly ? IMECompositionMode.Off : IMECompositionMode.Auto;
+                Input.imeCompositionMode = _alphanumericOnly ? IMECompositionMode.Off : IMECompositionMode.On;
             }
             catch { }
+            if (!_alphanumericOnly) SetInputSystemIme(true);
         }
 
         private void ClearImeMode()
@@ -84,6 +91,35 @@ namespace PeakCSR
             try
             {
                 if (Input.imeCompositionMode != IMECompositionMode.Auto) Input.imeCompositionMode = IMECompositionMode.Auto;
+            }
+            catch { }
+            if (_imeEnabledByMe) SetInputSystemIme(false);
+        }
+
+        private static void FindInputSystemIme()
+        {
+            if (_kbSearched) return;
+            _kbSearched = true;
+            try
+            {
+                System.Type kbType = System.Type.GetType("UnityEngine.InputSystem.Keyboard, Unity.InputSystem");
+                if (kbType == null) return;
+                _kbCurrent = kbType.GetProperty("current")?.GetValue(null, null);
+                _kbSetImeMethod = kbType.GetMethod("SetIMEEnabled", new System.Type[] { typeof(bool) });
+            }
+            catch { }
+        }
+
+        private void SetInputSystemIme(bool on)
+        {
+            try
+            {
+                FindInputSystemIme();
+                if (_kbCurrent != null && _kbSetImeMethod != null)
+                {
+                    _kbSetImeMethod.Invoke(_kbCurrent, new object[] { on });
+                    _imeEnabledByMe = on;
+                }
             }
             catch { }
         }
