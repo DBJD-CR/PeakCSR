@@ -44,12 +44,12 @@ namespace PeakCSR.Practice
 
         public string StatusMessage
         {
-            get { return _orchestrator != null ? _orchestrator.StatusMessage : ""; }
+            get { return _orchestrator != null ? CsrLoc.LocalizeStored(_orchestrator.StatusMessage) : ""; }
         }
 
         public string LastError
         {
-            get { return _orchestrator != null ? _orchestrator.LastError : ""; }
+            get { return _orchestrator != null ? CsrLoc.LocalizeStored(_orchestrator.LastError) : ""; }
         }
 
         public float QueueElapsedSeconds
@@ -78,7 +78,7 @@ namespace PeakCSR.Practice
         // HUD 的状态行以它为主, 为空时才退回按阶段取的固定文案
         public string LiveProgressText
         {
-            get { return _orchestrator != null ? _orchestrator.StatusMessage : ""; }
+            get { return _orchestrator != null ? CsrLoc.LocalizeStored(_orchestrator.StatusMessage) : ""; }
         }
 
         // 是否正在恢复在线连接 (排队门禁据此拒绝新匹配)
