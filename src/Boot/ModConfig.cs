@@ -105,6 +105,9 @@ namespace PeakCSR
         public readonly ConfigEntry<bool> SpectatorNumbHudMask;
         // 致盲白光效果投影 (默认关闭, 避免部分玩家不适; 自动受光敏模式减弱)
         public readonly ConfigEntry<bool> SpectatorBlindWhiteout;
+        // 观战/回放无 UI 模式: 隐藏左下状态条与右下道具背包; 子开关控制是否连计时卡与状态同步一起隐藏
+        public readonly ConfigEntry<bool> SpectatorNoUi;
+        public readonly ConfigEntry<bool> SpectatorNoUiHideTop;
         // 回放去雾与假山隐藏 (消除远景雾/山影周期闪烁, 默认开启)
         public readonly ConfigEntry<bool> ReplayDefogEnabled;
 
@@ -241,6 +244,10 @@ namespace PeakCSR
                 "true = 被跟随选手处于麻木状态时, 投影隐藏左下体力条并显示幻觉蘑菇特效");
             SpectatorBlindWhiteout = file.Bind("Spectator", "BlindWhiteout", false,
                 "true = 被跟随选手被致盲时, 第一人称观战视角显示白光致盲效果 (默认关闭, 自动受光敏保护减弱)");
+            SpectatorNoUi = file.Bind("Spectator", "NoUi", false,
+                "true = 观战/回放时隐藏左下原生状态条与右下原生道具栏/背包 (无 UI 模式)");
+            SpectatorNoUiHideTop = file.Bind("Spectator", "NoUiHideTop", true,
+                "无 UI 模式开启时, true = 同时隐藏左上计时卡与右上状态同步面板");
             ReplayDefogEnabled = file.Bind("Replay", "DefogEnabled", true,
                 "true = 回放期间持续清除遮挡视线的浓雾与远山幻影; false = 保留地图原生雾效");
         }
