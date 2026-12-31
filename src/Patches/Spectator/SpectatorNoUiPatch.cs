@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using RankedPeak.Live;
@@ -9,15 +8,16 @@ using UnityEngine;
 namespace PeakCSR
 {
     // 无 UI 屏蔽: 默认隐藏左下原生状态条与右下道具栏/背包; 子开关开启时连左上计时卡与右上状态同步一并隐藏
-    // 采用 CanvasGroup alpha=0 而非 SetActive(false), 不干扰原版 UpdateItems/StaminaBar 状态机, 关闭开关立即原样恢复
+    // 性能原则: 绝不在热路径反复写 CanvasGroup.alpha (每次写都会 dirty 整块 Canvas 导致网格重建) 或做全场景扫描;
+    // 所有 SetActive 仅在状态翻转时写一次, 上方两个面板隐藏时直接跳过其 Update 文本/状态条重绘
     internal static class SpectatorNoUi
     {
-        private static readonly Dictionary<CanvasGroup, float> SavedAlpha = new Dictionary<CanvasGroup, float>();
-        private static readonly HashSet<CanvasGroup> FrameTargets = new HashSet<CanvasGroup>();
-        private static readonly List<CanvasGroup> RestoreScratch = new List<CanvasGroup>();
-
         private static FieldInfo _timerPanelField;
         private static FieldInfo _raceHudPanelField;
+        private static bool _bottomHiddenApplied;
+        private static GameObject _appliedStaminaRoot;
+        private static GameObject _appliedBackpackGo;
+        private static GameObject[] _appliedItemGos = new GameObject[0];
 
         public static bool NoUiEnabled
         {
@@ -38,6 +38,16 @@ namespace PeakCSR
             }
         }
 
+        public static bool ShouldHideTop
+        {
+            get { return HideTopUi && IsSpectatingContext(); }
+        }
+
+        private static bool ShouldHideBottom
+        {
+            get { return NoUiEnabled && IsSpectatingContext(); }
+        }
+
         private static bool IsSpectatingContext()
         {
             if (ReplayPlaybackService.Active) return true;
@@ -52,96 +62,94 @@ namespace PeakCSR
             return false;
         }
 
-        public static void Tick(GUIManager gui)
+        public static RectTransform GetTimerPanelRect(NativeTimerPanel panel)
         {
-            bool active = NoUiEnabled && IsSpectatingContext();
+            if (panel == null) return null;
+            if (_timerPanelField == null) _timerPanelField = AccessTools.Field(typeof(NativeTimerPanel), "_panel");
+            return _timerPanelField != null ? _timerPanelField.GetValue(panel) as RectTransform : null;
+        }
+
+        public static RectTransform GetRaceHudRect(RaceHudOverlay hud)
+        {
+            if (hud == null) return null;
+            if (_raceHudPanelField == null) _raceHudPanelField = AccessTools.Field(typeof(RaceHudOverlay), "_panel");
+            RectTransform rt = _raceHudPanelField != null ? _raceHudPanelField.GetValue(hud) as RectTransform : null;
+            return rt != null ? rt : RaceHudOverlay.PanelRect;
+        }
+
+        public static void HideTopPanel(GameObject panelGo)
+        {
+            if (panelGo != null && panelGo.activeSelf) panelGo.SetActive(false);
+        }
+
+        // 在 GUIManager.LateUpdate 后执行一次: 仅在开关态变化或物体被重新激活时写 SetActive
+        public static void TickNativeBottomHud(GUIManager gui)
+        {
+            bool active = ShouldHideBottom && gui != null;
             if (!active)
             {
-                RestoreAll();
+                if (!_bottomHiddenApplied) return;
+                RestoreBottomHud();
                 return;
             }
 
-            FrameTargets.Clear();
-            if (gui != null)
+            try
             {
-                if (gui.bar != null)
+                GameObject staminaRoot = ResolveStaminaRoot(gui);
+                GameObject backpackGo = gui.backpack != null ? gui.backpack.gameObject : null;
+                GameObject[] itemGos = new GameObject[gui.items != null ? gui.items.Length : 0];
+                for (int i = 0; i < itemGos.Length; i++) itemGos[i] = gui.items[i] != null ? gui.items[i].gameObject : null;
+
+                // 只有缓存引用变化或任一目标当前处于激活态 (如场景刚加载完被重新激活) 时才执行隐藏写入
+                bool refsSame = ReferenceEquals(staminaRoot, _appliedStaminaRoot)
+                    && ReferenceEquals(backpackGo, _appliedBackpackGo)
+                    && itemGos.Length == _appliedItemGos.Length;
+                if (refsSame)
+                    for (int i = 0; i < itemGos.Length; i++)
+                        if (!ReferenceEquals(itemGos[i], _appliedItemGos[i])) { refsSame = false; break; }
+
+                bool needApply = !refsSame
+                    || (staminaRoot != null && staminaRoot.activeSelf)
+                    || (backpackGo != null && backpackGo.activeSelf);
+                if (!needApply && refsSame)
+                    for (int i = 0; i < itemGos.Length; i++)
+                        if (itemGos[i] != null && itemGos[i].activeSelf) { needApply = true; break; }
+
+                if (needApply)
                 {
-                    CollectGroupOnObject(ResolveStaminaRoot(gui));
-                    CollectGroup(gui.staminaCanvasGroup);
+                    if (staminaRoot != null && staminaRoot.activeSelf) staminaRoot.SetActive(false);
+                    if (backpackGo != null && backpackGo.activeSelf) backpackGo.SetActive(false);
+                    for (int i = 0; i < itemGos.Length; i++)
+                        if (itemGos[i] != null && itemGos[i].activeSelf) itemGos[i].SetActive(false);
                 }
 
-                if (gui.backpack != null && gui.backpack.gameObject != null)
-                    CollectGroupOnObject(gui.backpack.gameObject);
-                if (gui.items != null)
-                {
-                    for (int i = 0; i < gui.items.Length; i++)
-                    {
-                        if (gui.items[i] != null && gui.items[i].gameObject != null)
-                            CollectGroupOnObject(gui.items[i].gameObject);
-                    }
-                }
-                if (gui.temporaryItem != null && gui.temporaryItem.gameObject != null)
-                    CollectGroupOnObject(gui.temporaryItem.gameObject);
+                _appliedStaminaRoot = staminaRoot;
+                _appliedBackpackGo = backpackGo;
+                _appliedItemGos = itemGos;
+                _bottomHiddenApplied = true;
             }
-
-            if (HideTopUi)
-            {
-                foreach (NativeTimerPanel panel in Object.FindObjectsByType<NativeTimerPanel>(FindObjectsInactive.Include, FindObjectsSortMode.None))
-                {
-                    if (panel == null) continue;
-                    if (_timerPanelField == null) _timerPanelField = AccessTools.Field(typeof(NativeTimerPanel), "_panel");
-                    RectTransform rt = _timerPanelField != null ? _timerPanelField.GetValue(panel) as RectTransform : null;
-                    if (rt != null) CollectGroupOnObject(rt.gameObject);
-                }
-
-                foreach (RaceHudOverlay hud in Object.FindObjectsByType<RaceHudOverlay>(FindObjectsInactive.Include, FindObjectsSortMode.None))
-                {
-                    if (hud == null) continue;
-                    if (_raceHudPanelField == null) _raceHudPanelField = AccessTools.Field(typeof(RaceHudOverlay), "_panel");
-                    RectTransform rt = _raceHudPanelField != null ? _raceHudPanelField.GetValue(hud) as RectTransform : null;
-                    if (rt == null) rt = RaceHudOverlay.PanelRect;
-                    if (rt != null) CollectGroupOnObject(rt.gameObject);
-                }
-            }
-
-            foreach (CanvasGroup group in SavedAlpha.Keys)
-            {
-                if (group != null && FrameTargets.Contains(group)) group.alpha = 0f;
-            }
-
-            if (SavedAlpha.Count > FrameTargets.Count)
-            {
-                RestoreScratch.Clear();
-                foreach (KeyValuePair<CanvasGroup, float> kv in SavedAlpha)
-                {
-                    if (kv.Key == null || !FrameTargets.Contains(kv.Key))
-                    {
-                        if (kv.Key != null) kv.Key.alpha = kv.Value;
-                        RestoreScratch.Add(kv.Key);
-                    }
-                }
-                for (int i = 0; i < RestoreScratch.Count; i++) SavedAlpha.Remove(RestoreScratch[i]);
-            }
+            catch { }
         }
 
-        private static void CollectGroup(CanvasGroup group)
+        private static void RestoreBottomHud()
         {
-            if (group == null) return;
-            if (!SavedAlpha.ContainsKey(group)) SavedAlpha[group] = group.alpha > 0.01f ? group.alpha : 1f;
-            group.alpha = 0f;
-            FrameTargets.Add(group);
-        }
-
-        private static void CollectGroupOnObject(GameObject go)
-        {
-            if (go == null) return;
-            CanvasGroup own = go.GetComponent<CanvasGroup>();
-            if (own == null) own = go.AddComponent<CanvasGroup>();
-            CollectGroup(own);
+            _bottomHiddenApplied = false;
+            try
+            {
+                if (_appliedStaminaRoot != null) _appliedStaminaRoot.SetActive(true);
+                if (_appliedBackpackGo != null) _appliedBackpackGo.SetActive(true);
+                for (int i = 0; i < _appliedItemGos.Length; i++)
+                    if (_appliedItemGos[i] != null) _appliedItemGos[i].SetActive(true);
+            }
+            catch { }
+            _appliedStaminaRoot = null;
+            _appliedBackpackGo = null;
+            _appliedItemGos = new GameObject[0];
         }
 
         private static GameObject ResolveStaminaRoot(GUIManager gui)
         {
+            if (gui.bar == null) return null;
             GameObject barGo = gui.bar.gameObject;
             Transform p = barGo.transform.parent;
             // BarAffliction 挂在 bar.transform.parent 下; 父物体不含道具栏/背包时整组隐藏, 否则只隐藏 bar 自身
@@ -153,30 +161,50 @@ namespace PeakCSR
             }
             return barGo;
         }
+    }
 
-        private static void RestoreAll()
+    // 隐藏时直接跳过 NativeTimerPanel.Update 的每帧文本/分段重绘, 并确保面板物体关闭
+    [HarmonyPatch(typeof(NativeTimerPanel), "Update")]
+    [HarmonyPriority(Priority.First)]
+    public static class SpectatorNoUiTimerPanelPatch
+    {
+        public static bool Prefix(NativeTimerPanel __instance)
         {
-            if (SavedAlpha.Count == 0) return;
-            foreach (KeyValuePair<CanvasGroup, float> kv in SavedAlpha)
-            {
-                if (kv.Key != null) kv.Key.alpha = kv.Value;
-            }
-            SavedAlpha.Clear();
+            if (!SpectatorNoUi.ShouldHideTop) return true;
+            SpectatorNoUi.HideTopPanel(SpectatorNoUi.GetTimerPanelRect(__instance)?.gameObject);
+            return false;
         }
     }
 
-    // 挂在各面板 Update 末尾, 防止其原生逻辑晚于 GUIManager 刷新而重新拉起 alpha 或露出未初始化面板
-    [HarmonyPatch(typeof(NativeTimerPanel), "Update")]
-    [HarmonyPriority(Priority.Last)]
-    public static class SpectatorNoUiTimerPanelPatch
-    {
-        public static void Postfix() => SpectatorNoUi.Tick(GUIManager.instance);
-    }
-
+    // 隐藏时直接跳过 RaceHudOverlay.UpdateCore 的每帧状态条/图标重绘
     [HarmonyPatch(typeof(RaceHudOverlay), "Update")]
-    [HarmonyPriority(Priority.Last)]
+    [HarmonyPriority(Priority.First)]
     public static class SpectatorNoUiRaceHudPatch
     {
-        public static void Postfix() => SpectatorNoUi.Tick(GUIManager.instance);
+        public static bool Prefix(RaceHudOverlay __instance)
+        {
+            if (!SpectatorNoUi.ShouldHideTop) return true;
+            SpectatorNoUi.HideTopPanel(SpectatorNoUi.GetRaceHudRect(__instance)?.gameObject);
+            return false;
+        }
+    }
+
+    // 左下状态条隐藏期间跳过 StaminaBar.Update 内部逐条 Lerp 计算
+    [HarmonyPatch(typeof(StaminaBar), "Update")]
+    [HarmonyPriority(Priority.First)]
+    public static class SpectatorNoUiStaminaBarPatch
+    {
+        public static bool Prefix(StaminaBar __instance)
+        {
+            if (!SpectatorNoUi.NoUiEnabled) return true;
+            return __instance != null && __instance.gameObject.activeInHierarchy;
+        }
+    }
+
+    [HarmonyPatch(typeof(GUIManager), "LateUpdate")]
+    [HarmonyPriority(Priority.Last)]
+    public static class SpectatorNoUiBottomHudPatch
+    {
+        public static void Postfix(GUIManager __instance) => SpectatorNoUi.TickNativeBottomHud(__instance);
     }
 }
