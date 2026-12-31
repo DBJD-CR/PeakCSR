@@ -10,6 +10,9 @@
         var saved = localStorage.getItem("pcsr-theme");
         var theme = saved === "light" ? "light" : "dark";
         document.documentElement.dataset.theme = theme;
+        var lang = localStorage.getItem("pcsr-lang") === "en" ? "en" : "zh";
+        document.documentElement.dataset.lang = lang;
+        document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
         var meta = document.querySelector('meta[name="theme-color"]');
         if (meta) meta.setAttribute("content", theme === "light" ? "#f2f5fa" : "#040817");
       } catch (e) {}
@@ -23,6 +26,7 @@
   <link rel="stylesheet" href="./styles/base.css">
   <link rel="stylesheet" href="./styles/components.css">
   <link rel="stylesheet" href="./styles/pages.css">
+  <link rel="stylesheet" href="./styles/i18n.css">
 </head>
 <body data-page="home">
   <a class="skip-link" href="#app">跳到主要内容</a>
@@ -46,16 +50,22 @@
         <a href="#/download" data-route="release">下载与日志</a>
         <a href="#/rules" data-route="rules">规则</a>
       </nav>
-      <button class="theme-toggle" id="theme-toggle" type="button" aria-label="切换到浅色模式" aria-pressed="false" data-tip="切换深浅主题">
-        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="4"/>
-          <path d="M12 2v2.2M12 19.8V22M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2 12h2.2M19.8 12H22M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56"/>
-        </svg>
-        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a6.8 6.8 0 0 0 11 11Z"/>
-        </svg>
-        <span class="theme-toggle-label">浅色</span>
-      </button>
+      <div class="header-actions">
+        <button class="lang-toggle" id="lang-toggle" type="button" aria-label="当前语言：中文。Switch to English" aria-pressed="false">
+          <span class="lang-opt is-active" data-lang-opt="zh">中</span>
+          <span class="lang-opt" data-lang-opt="en">EN</span>
+        </button>
+        <button class="theme-toggle" id="theme-toggle" type="button" aria-label="切换到浅色模式" aria-pressed="false" data-tip="切换深浅主题">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2.2M12 19.8V22M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2 12h2.2M19.8 12H22M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a6.8 6.8 0 0 0 11 11Z"/>
+          </svg>
+          <span class="theme-toggle-label">浅色</span>
+        </button>
+      </div>
     </div>
   </header>
 
