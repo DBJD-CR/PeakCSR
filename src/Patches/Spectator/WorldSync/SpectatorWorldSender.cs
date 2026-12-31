@@ -1546,8 +1546,11 @@ namespace PeakCSR
             float now = Time.unscaledTime;
             float blindRemain = ReadBlindRemaining();
             bool numb = HasAfflictionType(local, NumbAffliction);
+            bool skeleton = local != null && local.data != null && local.data.isSkeleton;
             int amuletBits = ReadAmuletGlowBits(local);
-            byte flags = (byte)((numb ? 1 : 0) | (blindRemain > 0.05f ? 2 : 0));
+            byte flags = (byte)((numb ? SpectatorWorldProtocol.FxFlagNumb : 0)
+                | (blindRemain > 0.05f ? SpectatorWorldProtocol.FxFlagBlind : 0)
+                | (skeleton ? SpectatorWorldProtocol.FxFlagSkeleton : 0));
             string sig = flags + "|" + (int)(blindRemain * 4f) + "|" + amuletBits;
             // 2s 保活重发: 接收端 TTL 为 4s, 避免状态不变时断档导致麻木/护符效果每 4 秒闪灭
             if (!force && now - _lastFxSentAt < 2f && string.Equals(sig, _lastFxPayload, StringComparison.Ordinal)) return;
