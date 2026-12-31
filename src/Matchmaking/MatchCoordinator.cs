@@ -62,6 +62,7 @@ namespace PeakCSR
             _phaseMachine.Register(CsMatchState.LoadingLevel, new LoadingPhase(this));
 
             HookRaceEvents();
+            CsrLoc.OnLanguageChanged += OnLocLanguageChanged;
 
             // Gateway 需要知道当前会话赛制来编码房间魔数
             gateway.CoordinatorFormat = delegate
@@ -106,8 +107,15 @@ namespace PeakCSR
             }
         }
 
+        private void OnLocLanguageChanged()
+        {
+            // 状态字段里存的是上次生成的译文, 切语言后通知面板重取 (getter 会按新语言重译)
+            NotifyStateChanged();
+        }
+
         public void Dispose()
         {
+            CsrLoc.OnLanguageChanged -= OnLocLanguageChanged;
             if (_raceEventsHooked)
             {
                 _raceEventsHooked = false;
@@ -363,13 +371,13 @@ namespace PeakCSR
                     // Idle: 优先展示最后一条错误/提示, 无则回退"准备就绪"
                     return string.IsNullOrEmpty(_idleStatusMessage)
                         ? CsrLoc.T("status.ready")
-                        : _idleStatusMessage;
+                        : CsrLoc.LocalizeStored(_idleStatusMessage);
                 }
                 if (string.IsNullOrEmpty(s.StatusMessage))
                 {
                     return CsrLoc.T("status.ready");
                 }
-                return s.StatusMessage;
+                return CsrLoc.LocalizeStored(s.StatusMessage);
             }
         }
 
