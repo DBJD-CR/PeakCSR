@@ -127,6 +127,7 @@ namespace PeakCSR
 
         private void OnLanguageChanged()
         {
+            LocalizedTextBinder.RefreshAll();
             // 未构建的页在下次切到时会按新语言直接建好
             if (_profileBiomeDropdown != null)
             {
@@ -1201,7 +1202,7 @@ namespace PeakCSR
             string nick = NicknamePolicy.Sanitize(raw);
             if (!string.IsNullOrEmpty(raw) && string.IsNullOrEmpty(nick))
             {
-                PeakCsrPrompt.Info(CsrLoc.T("profile.nick.label"), CsrLoc.T("profile.nick.failed", "invalid"));
+                PeakCsrPrompt.Info(CsrLoc.T("profile.nick.label"), CsrLoc.T("profile.nick.failed", CsrLoc.T("profile.nick.err.invalid")));
                 return;
             }
 
@@ -1264,26 +1265,22 @@ namespace PeakCSR
 
         private static string DescribeProfileError(string err)
         {
-            if (string.IsNullOrEmpty(err)) return "unknown";
+            if (string.IsNullOrEmpty(err)) return CsrLoc.T("profile.nick.err.unknown");
             if (err.StartsWith("Nickname cooldown:", StringComparison.Ordinal))
             {
-                string h = err.Substring("Nickname cooldown:".Length);
+                string h = err.Substring("Nickname cooldown:".Length).Trim();
                 int hours = 0;
                 int.TryParse(h, out hours);
                 if (hours >= 48)
                 {
                     int days = Mathf.CeilToInt(hours / 24f);
-                    return CsrLoc.Current == CsrLanguage.ZhCn
-                        ? ("昵称 " + days + " 天后再改")
-                        : ("cooldown, retry in " + days + " days");
+                    return CsrLoc.T("profile.nick.err.cooldown_days", days);
                 }
-                return CsrLoc.Current == CsrLanguage.ZhCn
-                    ? ("昵称 " + h + " 小时后再改")
-                    : ("cooldown, retry in " + h + "h");
+                return CsrLoc.T("profile.nick.err.cooldown_hours", h);
             }
             if (err == "Nickname already taken")
             {
-                return CsrLoc.Current == CsrLanguage.ZhCn ? "该昵称已被占用" : "nickname already taken";
+                return CsrLoc.T("profile.nick.err.taken");
             }
             return err;
         }
