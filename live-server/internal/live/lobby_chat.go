@@ -142,10 +142,14 @@ type chatSubscriber struct {
 }
 
 func (s *chatSubscriber) close() {
+	s.closeWithReason("chat_sub_close")
+}
+
+func (s *chatSubscriber) closeWithReason(reason string) {
 	s.once.Do(func() {
 		close(s.done)
 		if s.conn != nil {
-			_ = s.conn.Close()
+			_ = s.conn.CloseWithReason(reason)
 		}
 	})
 }
@@ -210,6 +214,8 @@ type LobbyChatHub struct {
 	sendTimes  map[string][]time.Time
 
 	// 高光去重与 Top1 历史记录
+	// tierAnnounced 为永久记录 (steamID -> 段位掩码, 不做过期清理), 随历史文件落盘
+	tierAnnounced  map[string]int
 	dedup          map[string]chatDedupEntry
 	hlSubmits      map[string][]time.Time
 	top1BoardCache map[string]top1BoardCacheEntry
@@ -270,6 +276,7 @@ func NewLobbyChatHub(cfg LobbyChatConfig) *LobbyChatHub {
 		rateLimiter:    NewRateLimiter(chatRateLimitPerMinute, time.Minute, 8192),
 		lastSendAt:     make(map[string]time.Time),
 		sendTimes:      make(map[string][]time.Time),
+		tierAnnounced:  make(map[string]int),
 		dedup:          make(map[string]chatDedupEntry),
 		hlSubmits:      make(map[string][]time.Time),
 		top1BoardCache: make(map[string]top1BoardCacheEntry),
@@ -285,8 +292,9 @@ func NewLobbyChatHub(cfg LobbyChatConfig) *LobbyChatHub {
 }
 
 type chatDiskState struct {
-	Seq   int64             `json:"seq"`
-	Items []chatWireMessage `json:"items"`
+	Seq           int64             `json:"seq"`
+	Items         []chatWireMessage `json:"items"`
+	TierAnnounced map[string]int    `json:"tier_announced,omitempty"`
 }
 
 func (h *LobbyChatHub) loadHistoryFromDisk() {
@@ -306,7 +314,23 @@ func (h *LobbyChatHub) loadHistoryFromDisk() {
 	cutoff := nowMs - chatHistoryMaxAgeMs
 	items := make([]chatWireMessage, 0, chatHistoryCap)
 	maxSeq := st.Seq
+	for sid, mask := range st.TierAnnounced {
+		if sid != "" && mask != 0 {
+			h.tierAnnounced[sid] |= mask
+		}
+	}
 	for _, it := range st.Items {
+		if it.Kind == "highlight" && it.Ev != nil && it.Ev.Kind == "tier" {
+			sid := it.Ev.ActorSteamID
+			if sid == "" {
+				sid = it.ID
+			}
+			mask := 1 << uint(it.Ev.Tier)
+			if sid != "" && it.Ev.Tier >= 1 && h.tierAnnounced[sid]&mask == 0 {
+				h.tierAnnounced[sid] |= mask
+				h.historyDirty = true
+			}
+		}
 		if it.Seq <= 0 || it.At < cutoff || it.Kind == "local" {
 			continue
 		}
@@ -352,7 +376,11 @@ func (h *LobbyChatHub) saveHistoryLocked() {
 	}
 	items := make([]chatWireMessage, len(h.history))
 	copy(items, h.history)
-	snapshot := chatDiskState{Seq: h.seq, Items: items}
+	tierCopy := make(map[string]int, len(h.tierAnnounced))
+	for k, v := range h.tierAnnounced {
+		tierCopy[k] = v
+	}
+	snapshot := chatDiskState{Seq: h.seq, Items: items, TierAnnounced: tierCopy}
 	h.historyDirty = false
 
 	if err := os.MkdirAll(filepath.Dir(h.historyFile), 0755); err != nil {
@@ -562,6 +590,7 @@ func (h *LobbyChatHub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if sinceSeq <= 0 && len(historySnapshot) > chatInitialHistory {
 		historySnapshot = historySnapshot[len(historySnapshot)-chatInitialHistory:]
 	}
+	startedAt := time.Now()
 	if len(historySnapshot) > 0 {
 		hb, err := json.Marshal(chatHistoryEnvelope{T: "history", Items: historySnapshot})
 		if err == nil {
@@ -569,10 +598,10 @@ func (h *LobbyChatHub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	h.runReadLoop(sub)
+	h.runReadLoop(sub, startedAt, ip)
 }
 
-func (h *LobbyChatHub) runReadLoop(sub *chatSubscriber) {
+func (h *LobbyChatHub) runReadLoop(sub *chatSubscriber, startedAt time.Time, ip string) {
 	defer func() {
 		h.removeSubscriber(sub)
 		sub.close()
@@ -581,6 +610,8 @@ func (h *LobbyChatHub) runReadLoop(sub *chatSubscriber) {
 	for {
 		op, payload, err := sub.conn.ReadMessage()
 		if err != nil {
+			h.logger.Info("大厅聊天 WS 断开", "steamId", sub.steamID, "ip", ip,
+				"durSec", int(time.Since(startedAt).Seconds()), "reason", sub.conn.closeInfoSnapshot())
 			return
 		}
 		if op != wsOpText {
@@ -607,7 +638,7 @@ func (h *LobbyChatHub) writePump(sub *chatSubscriber) {
 			return
 		case out := <-sub.out:
 			if err := sub.conn.WriteText(string(out.payload)); err != nil {
-				sub.close()
+				sub.closeWithReason("chat_write_err")
 				return
 			}
 		}
@@ -623,7 +654,7 @@ func (h *LobbyChatHub) keepalivePump(sub *chatSubscriber) {
 			return
 		case <-ticker.C:
 			if !sub.enqueue([]byte(`{"t":"ping"}`)) {
-				sub.close()
+				sub.closeWithReason("chat_keepalive_queue_full")
 				return
 			}
 		}
@@ -711,7 +742,7 @@ func (h *LobbyChatHub) appendAndBroadcastLocked(msg chatWireMessage) {
 		}
 	}
 	for _, sub := range stale {
-		sub.close()
+		sub.closeWithReason("chat_broadcast_queue_full_slow_consumer")
 	}
 }
 
@@ -955,14 +986,14 @@ func (h *LobbyChatHub) processHighlight(ev *HighlightEvent, steamID, actorName s
 		if cleanEvent.Tier != 1 && cleanEvent.Tier != 2 {
 			return "", "tier must be 1 (alpinist) or 2 (sherpa)"
 		}
-		dedupKey := fmt.Sprintf("tier|%s|%d", steamID, cleanEvent.Tier)
+		mask := 1 << uint(cleanEvent.Tier)
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		h.pruneDedupLocked(now)
-		if _, exists := h.dedup[dedupKey]; exists {
+		if h.tierAnnounced[steamID]&mask != 0 {
 			return "", "already announced this tier"
 		}
-		h.dedup[dedupKey] = chatDedupEntry{expiresAt: now.Add(24 * time.Hour)}
+		h.tierAnnounced[steamID] |= mask
+		h.historyDirty = true
 		h.appendAndBroadcastLocked(chatWireMessage{
 			Kind: "highlight",
 			Ev:   &cleanEvent,
