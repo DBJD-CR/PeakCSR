@@ -61,15 +61,17 @@ export function renderLbToolbar(offset, limit, total) {
     </div>
     <div class="lb-toolbar-right">
       <span class="lb-page-summary">第 <strong>${page}</strong> / ${pageCount} 页</span>
-      <form class="lb-jump-form" data-lb-jump="page">
+      <form class="lb-jump-form" data-lb-jump="page" novalidate>
         <label class="sr-only" for="lb-jump-page">跳转到指定页</label>
-        <input id="lb-jump-page" type="number" inputmode="numeric" min="1" max="${pageCount}" placeholder="页码" required data-lb-input="page">
+        <input id="lb-jump-page" type="number" inputmode="numeric" min="1" max="${pageCount}" placeholder="页码" required aria-describedby="lb-jump-page-error" data-lb-input="page">
         <button type="submit" class="button button-secondary button-compact">跳页</button>
+        <p class="lb-jump-error field-error" id="lb-jump-page-error" role="alert" hidden></p>
       </form>
-      <form class="lb-jump-form" data-lb-jump="rank">
+      <form class="lb-jump-form" data-lb-jump="rank" novalidate>
         <label class="sr-only" for="lb-jump-rank">跳转到指定名次</label>
-        <input id="lb-jump-rank" type="number" inputmode="numeric" min="1" max="${Math.max(1, total)}" placeholder="名次" required data-lb-input="rank">
+        <input id="lb-jump-rank" type="number" inputmode="numeric" min="1" max="${Math.max(1, total)}" placeholder="名次" required aria-describedby="lb-jump-rank-error" data-lb-input="rank">
         <button type="submit" class="button button-secondary button-compact">找名次</button>
+        <p class="lb-jump-error field-error" id="lb-jump-rank-error" role="alert" hidden></p>
       </form>
     </div>
   </div>`;
