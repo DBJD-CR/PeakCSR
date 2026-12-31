@@ -1,4 +1,5 @@
 import { displayName } from "./game.js";
+import { t } from "./i18n.js";
 
 export function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => ({
@@ -58,7 +59,7 @@ export function playerName(player) {
 export function flag(country) {
   const code = String(country || "").trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(code)) return "";
-  return `<span class="flag" data-tip="国家/地区 · ${code}"><img src="./assets/flags/${code.toLowerCase()}.png" alt="" width="20" height="20" loading="lazy" decoding="async" data-flag-img></span>`;
+  return `<span class="flag" data-tip="${t("国家/地区")} · ${code}"><img src="./assets/flags/${code.toLowerCase()}.png" alt="" width="20" height="20" loading="lazy" decoding="async" data-flag-img></span>`;
 }
 
 export function tag(text, className = "") {
