@@ -1,8 +1,22 @@
-const fmtShortDate = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "short", day: "numeric" });
-const fmtFullTime = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
-const fmtDateTime = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+import { currentLangValue } from "./i18n.js";
+
+const fmtShortDateZh = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "short", day: "numeric" });
+const fmtFullTimeZh = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+const fmtDateTimeZh = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 const fmtSnapshotTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 const fmtClockHM = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+const fmtShortDateEn = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
+const fmtFullTimeEn = new Intl.DateTimeFormat("en-US", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+const fmtDateTimeEn = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+const fmtShortDate = {
+  format: (d) => (currentLangValue() === "en" ? fmtShortDateEn : fmtShortDateZh).format(d)
+};
+const fmtFullTime = {
+  format: (d) => (currentLangValue() === "en" ? fmtFullTimeEn : fmtFullTimeZh).format(d)
+};
+const fmtDateTime = {
+  format: (d) => (currentLangValue() === "en" ? fmtDateTimeEn : fmtDateTimeZh).format(d)
+};
 
 export function number(value, fallback = 0) {
   const parsed = Number(value);
