@@ -49,14 +49,64 @@ func NewRankedHandler(hub *RankedHub, cfg RankedConfig) *RankedHandler {
 	}
 }
 
-// RegisterRoutes 只注册 PCSR 房间本体所需的接口。
-// 榜单 / 积分 / 成绩上传 / 白名单等 RANKED 自有服务一律由客户端直连官方, 不再落到 VPS。
+// RegisterRoutes 注册 PCSR 房间接口与模组白名单。
+// 榜单 / 积分 / 成绩上传等其余 RANKED 自有服务仍由客户端直连官方。
 func (h *RankedHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/ranked/races/lobbies", h.handleLobbies)
 	mux.HandleFunc("/ranked/races", h.handleCreate)
 	mux.HandleFunc("/ranked/races/", h.handleRace)
+	mux.HandleFunc("/ranked/mods/allowlist", h.handleAllowlist)
 	// Cloudflare 结算核验回查: 返回含离房墓碑的权威快照 (在途房或 30 分钟内的归档)
 	mux.HandleFunc("/internal/races/", h.handleVerifySnapshot)
+}
+
+// rankedAllowedMods 与 RANKED 官方「允许的模组」清单对齐
+// 字段对应客户端 ModAllowlistService.AllowlistEntry: 只有 guid, 大小写敏感
+var rankedAllowedMods = []string{
+	"BadgeRemover",
+	"com.atomic.details",
+	"com.borealityy.peaktextchat",
+	"com.chouja.DisableClientSideTimeout",
+	"com.CTNOriginals.peak.FrontDesk",
+	"com.github.Kirshoo.ModVerifier",
+	"com.github.PEAKModding.PEAKLib.Core",
+	"com.github.PEAKModding.PEAKLib.ModConfig",
+	"com.github.PEAKModding.PEAKLib.UI",
+	"com.github.PEAKModding.SoftDependencyFix",
+	"com.pharmacomaniac.settingsextenderforked",
+	"com.reis.peakoptimizer",
+	"com.smckeen.morepeak",
+	"com.snosz.photoncustompropsutils",
+	"com.snosz.terrainrandomiser",
+	"com.turtledsr.peakseedpicker",
+	"com.turtledsr.peaktimer",
+	"kirigiri.peak.nekogirloffline",
+	"kirigiri.peak.peakversionbypass",
+	"LeftOut.Peak.StableThirdPersonCamera",
+	"my.pahsiv.MyBananaDontHurtMe",
+	"net.catcraze777.plugins.splitsstats",
+	"PEAKUnbound",
+	"tony4twentys.quickrestart",
+}
+
+func (h *RankedHandler) handleAllowlist(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		rankedWriteCORS(w)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet {
+		h.writeRankedError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !h.requireKey(w, r) || !h.allowRate(w, r) {
+		return
+	}
+	mods := make([]map[string]string, 0, len(rankedAllowedMods))
+	for _, guid := range rankedAllowedMods {
+		mods = append(mods, map[string]string{"guid": guid})
+	}
+	writeRankedJSON(w, http.StatusOK, map[string]any{"mods": mods})
 }
 
 func rankedWriteCORS(w http.ResponseWriter) {
@@ -415,11 +465,13 @@ func (h *RankedHandler) handleLive(w http.ResponseWriter, r *http.Request, code 
 	}
 	steamID := strings.TrimSpace(r.URL.Query().Get("steamId"))
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	ip := ExtractClientIP(r, h.cfg.TrustProxy)
 	if steamID == "" {
 		h.writeRankedError(w, http.StatusBadRequest, "missing steamId")
 		return
 	}
 	if !h.hub.CanConnect(code, steamID) {
+		h.logger.Warn("对局 WS 握手拒绝: 非活跃参与者", "room", code, "steamId", steamID, "ip", ip)
 		h.writeRankedError(w, http.StatusNotFound, "not a participant")
 		return
 	}
@@ -429,14 +481,18 @@ func (h *RankedHandler) handleLive(w http.ResponseWriter, r *http.Request, code 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	startedAt := time.Now()
 	conn, err := h.hub.AttachLive(code, steamID, name, ws)
 	if err != nil {
 		_ = ws.Close()
+		h.logger.Info("对局 WS AttachLive 失败", "room", code, "steamId", steamID, "err", err)
 		return
 	}
 	for {
 		op, payload, err := ws.ReadMessage()
 		if err != nil {
+			h.logger.Info("对局 WS 断开", "room", code, "steamId", steamID, "ip", ip,
+				"durSec", int(time.Since(startedAt).Seconds()), "reason", ws.closeInfoSnapshot())
 			break
 		}
 		switch op {
@@ -447,7 +503,7 @@ func (h *RankedHandler) handleLive(w http.ResponseWriter, r *http.Request, code 
 		}
 	}
 	h.hub.Disconnect(conn)
-	conn.close()
+	conn.closeWithReason("read_loop_ended")
 }
 
 // handleVerifySnapshot 供 Cloudflare 结算交叉核验回查: 返回含离房墓碑的权威快照。
