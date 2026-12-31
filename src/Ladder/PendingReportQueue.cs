@@ -446,7 +446,7 @@ namespace PeakCSR
                             Detail = delivered.VerifyMethod
                         });
                         PcsrLog.LogInfo("[PeakCSR] 待补传战报补发成功 (" + delivered.VerifyMethod + ") -> ELO " + delivered.AuthElo);
-                        LadderSyncService.AnnounceCloudSettled(delivered.AuthElo, delivered.VerifyMethod);
+                        LadderSyncService.AnnounceCloudSettled(delivered.AuthElo, delivered.VerifyMethod, delivered.IsVoid);
                         // 刷新推迟到整轮结束
                         anySettledThisRound = true;
                         continue;

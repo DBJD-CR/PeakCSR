@@ -150,7 +150,10 @@ namespace PeakCSR
                 case CloudStatusKind.Pending: return CsrLoc.T("cloud.pending");
                 // Detail / 验证方式都是内部码, 播报前统一转中文
                 case CloudStatusKind.Settled: return CsrLoc.T("cloud.settled", s.Elo, PlayerFacingReason.Describe(s.Detail));
-                case CloudStatusKind.Voided: return CsrLoc.T("cloud.voided", s.Elo);
+                case CloudStatusKind.Voided:
+                    return s.Detail != "client_void"
+                        ? CsrLoc.T("cloud.voided_reason", s.Elo, ReportReasonText.DescribeVoidReason(s.Detail))
+                        : CsrLoc.T("cloud.voided", s.Elo);
                 case CloudStatusKind.Error: return CsrLoc.T("cloud.error", PlayerFacingReason.Describe(s.Detail));
                 default: return "";
             }
@@ -182,12 +185,19 @@ namespace PeakCSR
         }
 
         // 云端权威结算完成后在聊天框播报一次, 让玩家明确知道分数已入账
-        internal static void AnnounceCloudSettled(int elo, string verifyMethod)
+        internal static void AnnounceCloudSettled(int elo, string verifyMethod, bool isVoid = false)
         {
             try
             {
                 MatchCoordinator coordinator = MatchCoordinator.Instance;
                 if (coordinator == null) return;
+                if (isVoid)
+                {
+                    string voidReason = ReportReasonText.DescribeVoidReason(
+                        string.IsNullOrEmpty(verifyMethod) ? "unknown" : verifyMethod);
+                    coordinator.Gateway.PushSystemChat(CsrLoc.T("chat.match.void_settled", elo, voidReason));
+                    return;
+                }
                 string detail = PlayerFacingReason.Describe(
                     string.IsNullOrEmpty(verifyMethod) ? "cloud" : verifyMethod);
                 coordinator.Gateway.PushSystemChat(CsrLoc.T("chat.match.settled", elo, detail));
@@ -1620,7 +1630,7 @@ namespace PeakCSR
                     // 这一局已经由云端收尾, 后续新局可以重新获得补偿重拉额度
                     ResetMyProfileResyncBudget();
                     PcsrLog.LogInfo("[PeakCSR] 云端天梯权威结算完成 (" + r.VerifyMethod + ") -> 当前 ELO: " + r.AuthElo);
-                    AnnounceCloudSettled(r.AuthElo, r.VerifyMethod);
+                    AnnounceCloudSettled(r.AuthElo, r.VerifyMethod, r.IsVoid);
                     RefreshLeaderboard();
                     RefreshHistory(true);
                     // 结算落地后把本轮刷新的 PB 推上去 (只推"更快了"的那几条)
