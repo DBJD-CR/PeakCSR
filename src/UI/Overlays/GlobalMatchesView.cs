@@ -686,7 +686,7 @@ namespace PeakCSR
             else
             {
                 rw.Outcome.text = PcsrColors.Wrap(PcsrColors.Muted,
-                    UiKit.FitText(rw.Outcome, EndReasonLabel(m.EndReason, zh), 0f));
+                    UiKit.FitText(rw.Outcome, EndReasonLabel(m.EndReason), 0f));
             }
             rw.Time.text = PcsrColors.Wrap(PcsrColors.Muted, CloudLadderClient.FormatHistoryClock(m.SettledAtMs));
             rw.Meta.text = PcsrColors.Wrap(PcsrColors.Muted, ModeLabel(m, zh));
@@ -703,16 +703,16 @@ namespace PeakCSR
             return s + PcsrColors.WrapNum(deltaHex, deltaText);
         }
 
-        private static string EndReasonLabel(string endReason, bool zh)
+        private static string EndReasonLabel(string endReason)
         {
             string r = (endReason ?? "").ToLowerInvariant();
-            if (r == "summit") return zh ? "登顶完赛" : "Summit";
-            if (r == "loser_died") return zh ? "对手阵亡" : "Opponent died";
-            if (r == "loser_forfeit") return zh ? "对手投降" : "Opponent forfeit";
-            if (r == "loser_timeout") return zh ? "对手超时" : "Opponent timeout";
-            if (r == "loser_left") return zh ? "对手离开" : "Opponent left";
-            if (r == "void") return zh ? "本局作废" : "Void";
-            return zh ? "未记录原因" : "No reason";
+            if (r == "summit") return CsrLoc.T("gm.end.summit");
+            if (r == "loser_died") return CsrLoc.T("gm.end.died");
+            if (r == "loser_forfeit") return CsrLoc.T("gm.end.forfeit");
+            if (r == "loser_timeout") return CsrLoc.T("gm.end.timeout");
+            if (r == "loser_left") return CsrLoc.T("gm.end.left");
+            if (r == "void") return CsrLoc.T("gm.end.void");
+            return CsrLoc.T("gm.end.none");
         }
 
         private static string ModeLabel(CloudRecentMatch m, bool zh)
