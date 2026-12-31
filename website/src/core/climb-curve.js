@@ -1,6 +1,7 @@
 import { esc } from "./dom.js";
 import { clockMs } from "./format.js";
 import { biomeByKey, resolveProgressSegments } from "./game.js";
+import { translateString } from "./i18n.js";
 
 // 攀登曲线共享组件 (Canvas 2D 高清渲染 + 群系背景色带 + 营火/峰顶旗帜 + 框选缩放/平移/右键还原)
 // 同时服务于:
@@ -1561,7 +1562,7 @@ export function mountClimbCurve(sectionEl, initialModel, { allowYToggle = false 
 
       ctx.font = '700 11px "Avenir Next", "PingFang SC", "Microsoft YaHei", sans-serif';
       ctx.fillStyle = z.color;
-      ctx.fillText(z.name, x0 + 5, pad.top + 6);
+      ctx.fillText(document.documentElement.dataset.lang === "en" ? translateString(z.name) : z.name, x0 + 5, pad.top + 6);
 
       if (zw >= 42 && z.subText) {
         ctx.font = '600 9.5px "Cascadia Mono", Consolas, monospace';
@@ -2066,6 +2067,7 @@ export function mountClimbCurve(sectionEl, initialModel, { allowYToggle = false 
     }
     window.removeEventListener("keydown", onWindowKeyDown);
     window.removeEventListener("pcsr-theme-change", onThemeChange);
+    window.removeEventListener("pcsr-lang-change", onLangChange);
     canvas.removeEventListener("pointerdown", onPointerDown);
     canvas.removeEventListener("pointermove", onPointerMove);
     canvas.removeEventListener("pointerup", onPointerUp);
@@ -2097,6 +2099,15 @@ export function mountClimbCurve(sectionEl, initialModel, { allowYToggle = false 
   legendEl.addEventListener("click", onLegendClick);
   window.addEventListener("keydown", onWindowKeyDown);
   window.addEventListener("pcsr-theme-change", onThemeChange);
+  const onLangChange = () => {
+    const titleRow = sectionEl.querySelector(".climb-curve-title-row");
+    if (titleRow) delete titleRow.dataset.badgeSig;
+    if (legendEl) delete legendEl.dataset.sig;
+    syncHeaderBadge();
+    syncLegend();
+    draw();
+  };
+  window.addEventListener("pcsr-lang-change", onLangChange);
 
   const observer = new ResizeObserver(() => {
     if (!sectionEl.isConnected) {
