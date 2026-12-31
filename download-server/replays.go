@@ -53,6 +53,7 @@ type replayEntryMeta struct {
 	LevelIndex int                        `json:"lv"`
 	Ascent     int                        `json:"asc"`
 	Format     int                        `json:"fmt"`
+	Playstyle  int                        `json:"ps"`
 	DurationMs int64                      `json:"dur"`
 	SettledAt  int64                      `json:"settledAt"`
 	UpdatedAt  int64                      `json:"updatedAt"`
@@ -60,6 +61,7 @@ type replayEntryMeta struct {
 	Keep       bool                       `json:"keep"`
 	WinnerID   string                     `json:"winnerSteamId,omitempty"`
 	IsVoid     bool                       `json:"isVoid"`
+	Downloads  int64                      `json:"downloads"`
 	Tracks     map[string]replayTrackMeta `json:"tracks"`
 	TrackNames map[string]string          `json:"trackNames"`
 	TrackCount int                        `json:"tracksCount"`
@@ -72,14 +74,15 @@ type replayIndexFile struct {
 }
 
 type replayStore struct {
-	mu        sync.Mutex
-	dir       string
-	maxBytes  int64
-	keepDays  int
-	minFreeMB int64
-	items     map[string]*replayEntryMeta
-	uploadMu  map[string]*timeWindowCounter
-	lastPrune time.Time
+	mu               sync.Mutex
+	dir              string
+	maxBytes         int64
+	keepDays         int
+	minFreeMB        int64
+	items            map[string]*replayEntryMeta
+	uploadMu         map[string]*timeWindowCounter
+	lastPrune        time.Time
+	lastDownloadSave time.Time
 }
 
 type timeWindowCounter struct {
@@ -174,7 +177,58 @@ func replaySign(steamID, matchKey, sha string) string {
 	return full[:16]
 }
 
-func parseReplayHeader(data []byte) (steamID, playerName, inviteCode, winnerID string, isVoid bool, seed, levelIndex, ascent, format int64, dur, startAt int64, err error) {
+type replayHeaderInfo struct {
+	steamID    string
+	playerName string
+	inviteCode string
+	winnerID   string
+	isVoid     bool
+	isPcsr     bool
+	seed       int64
+	levelIndex int64
+	ascent     int64
+	format     int64
+	playstyle  int64
+	dur        int64
+	startAt    int64
+	autoEndMs  int64
+	maxPlayers int64 // 0 = 未携带 mp 字段的旧包
+}
+
+// parsePcsrMagicAutoEnd 与客户端 RoomMagicCodec.IsCurrentCsrMagicMs 结构完全一致
+func parsePcsrMagicAutoEnd(autoEndMs int64) bool {
+	offset := autoEndMs - 150000
+	if offset < 0 || offset >= 180 {
+		return false
+	}
+	playIdx := offset / 60
+	if playIdx < 0 || playIdx > 2 {
+		return false
+	}
+	within := offset % 60
+	eff := within
+	if eff >= 30 {
+		eff -= 30
+	}
+	if eff < 0 || eff >= 30 {
+		return false
+	}
+	fmtIdx := eff / 10
+	ascent := (eff % 10) - 1
+	if fmtIdx < 0 || fmtIdx > 2 {
+		return false
+	}
+	switch fmtIdx {
+	case 0:
+		return ascent >= -1 && ascent <= 0
+	case 1:
+		return ascent >= 1 && ascent <= 8
+	default:
+		return ascent >= -1 && ascent <= 8
+	}
+}
+
+func parseReplayHeader(data []byte) (h replayHeaderInfo, err error) {
 	if len(data) < 7 || string(data[:5]) != "PCREP" || data[5] != 1 {
 		err = fmt.Errorf("missing PCREP magic or unsupported version")
 		return
@@ -198,22 +252,38 @@ func parseReplayHeader(data []byte) (steamID, playerName, inviteCode, winnerID s
 	}
 	p = p2
 	var metaMap map[string]any
-	if json.Unmarshal([]byte(metaStr), &metaMap) == nil {
-		inviteCode, _ = metaMap["code"].(string)
-		seed = int64FromAny(metaMap["seed"])
-		levelIndex = int64FromAny(metaMap["lv"])
-		ascent = int64FromAny(metaMap["asc"])
-		format = int64FromAny(metaMap["fmt"])
-		dur = int64FromAny(metaMap["dur"])
-		startAt = int64FromAny(metaMap["startAt"])
-		winnerID, _ = metaMap["winnerId"].(string)
-		if v, okV := metaMap["void"].(bool); okV {
-			isVoid = v
-		}
-		if isVoid {
-			winnerID = ""
-		}
+	if json.Unmarshal([]byte(metaStr), &metaMap) != nil || metaMap == nil {
+		err = fmt.Errorf("bad meta json")
+		return
 	}
+	h.inviteCode, _ = metaMap["code"].(string)
+	h.seed = int64FromAny(metaMap["seed"])
+	h.levelIndex = int64FromAny(metaMap["lv"])
+	h.ascent = int64FromAny(metaMap["asc"])
+	h.format = int64FromAny(metaMap["fmt"])
+	h.playstyle = int64FromAny(metaMap["ps"])
+	if h.playstyle < 0 || h.playstyle > 2 {
+		h.playstyle = 0
+	}
+	h.dur = int64FromAny(metaMap["dur"])
+	h.startAt = int64FromAny(metaMap["startAt"])
+	h.winnerID, _ = metaMap["winnerId"].(string)
+	if v, okV := metaMap["void"].(bool); okV {
+		h.isVoid = v
+	}
+	if h.isVoid {
+		h.winnerID = ""
+	}
+	if v, okV := metaMap["isPcsr"].(bool); okV {
+		h.isPcsr = v
+	} else {
+		h.isPcsr = true // 缺省兼容
+	}
+	h.autoEndMs = int64FromAny(metaMap["autoEnd"])
+	if v, exists := metaMap["mp"]; exists {
+		h.maxPlayers = int64FromAny(v)
+	}
+
 	if len(raw) <= p {
 		err = fmt.Errorf("missing track count")
 		return
@@ -234,8 +304,8 @@ func parseReplayHeader(data []byte) (steamID, playerName, inviteCode, winnerID s
 		err = fmt.Errorf("bad playerName")
 		return
 	}
-	steamID = sid
-	playerName = pname
+	h.steamID = sid
+	h.playerName = pname
 	return
 }
 
@@ -412,8 +482,8 @@ func (s *replayStore) handleUpload(w http.ResponseWriter, r *http.Request, srv *
 		return
 	}
 
-	sidFromBody, pname, code, winnerID, isVoid, seed, lv, asc, fmtV, dur, startAt, perr := parseReplayHeader(body)
-	if perr != nil || sidFromBody != steamID {
+	hdr, perr := parseReplayHeader(body)
+	if perr != nil || hdr.steamID != steamID {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid .pcrep payload or steamId mismatch"})
 		return
 	}
@@ -426,14 +496,30 @@ func (s *replayStore) handleUpload(w http.ResponseWriter, r *http.Request, srv *
 	}
 	// 严格校验轨道内部 meta 与 matchKey 一致, 防止合并时客户端把 Meta.MatchKey 重写成别的编号
 	seedFromKey, _ := strconv.ParseInt(parts[1], 10, 64)
-	if code != "" && strings.ToUpper(code) != roomPart {
+	if hdr.inviteCode != "" && strings.ToUpper(hdr.inviteCode) != roomPart {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "inviteCode mismatch with matchKey"})
 		return
 	}
-	if seed > 0 && seed != seedFromKey {
+	if hdr.seed > 0 && hdr.seed != seedFromKey {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "seed mismatch with matchKey"})
 		return
 	}
+
+	// 1v1 PCSR 归属校验: 必须是合法 PCSR 魔数房, 且不得声明非 2 人房 (拦截多人魔数房上传污染全服库)
+	if !hdr.isPcsr || !parsePcsrMagicAutoEnd(hdr.autoEndMs) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "replay is not from a PCSR magic room"})
+		return
+	}
+	if hdr.maxPlayers != 0 && hdr.maxPlayers != 2 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "replay is not a 1v1 room"})
+		return
+	}
+	winnerID, isVoid := hdr.winnerID, hdr.isVoid
+	if winnerID != "" && !replaySteamIDPattern.MatchString(winnerID) {
+		winnerID = ""
+	}
+	lv, asc, fmtV, dur := hdr.levelIndex, hdr.ascent, hdr.format, hdr.dur
+	pname := hdr.playerName
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -488,19 +574,17 @@ func (s *replayStore) handleUpload(w http.ResponseWriter, r *http.Request, srv *
 			LevelIndex: int(lv),
 			Ascent:     int(asc),
 			Format:     int(fmtV),
+			Playstyle:  int(hdr.playstyle),
 			CreatedAt:  nowMs,
 			Tracks:     make(map[string]replayTrackMeta),
 			TrackNames: make(map[string]string),
 		}
-		if it.Seed == 0 {
-			it.Seed = seed
-		}
 		s.items[matchKey] = it
 	}
+	it.Playstyle = int(hdr.playstyle)
 	if dur > it.DurationMs {
 		it.DurationMs = dur
 	}
-	_ = startAt
 	it.UpdatedAt = nowMs
 	if it.SettledAt == 0 {
 		it.SettledAt = nowMs
@@ -642,6 +726,7 @@ func (s *replayStore) itemJSON(it *replayEntryMeta) map[string]any {
 		"lv":            it.LevelIndex,
 		"asc":           it.Ascent,
 		"fmt":           it.Format,
+		"ps":            it.Playstyle,
 		"dur":           it.DurationMs,
 		"settledAt":     it.SettledAt,
 		"updatedAt":     it.UpdatedAt,
@@ -650,6 +735,22 @@ func (s *replayStore) itemJSON(it *replayEntryMeta) map[string]any {
 		"keep":          it.Keep,
 		"winnerSteamId": it.WinnerID,
 		"isVoid":        it.IsVoid,
+		"downloads":     it.Downloads,
+	}
+}
+
+// 仅在真实 GET 下载响应即将发出前调用 (HEAD 探测与 4xx/429 不计数); 索引落盘做 30s 节流避免每次下载全量重写 meta.json
+func (s *replayStore) noteDownload(matchKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	it := s.items[matchKey]
+	if it == nil {
+		return
+	}
+	it.Downloads++
+	if time.Since(s.lastDownloadSave) >= 30*time.Second {
+		s.lastDownloadSave = time.Now()
+		s.saveIndexLocked()
 	}
 }
 
@@ -676,31 +777,61 @@ func (s *replayStore) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	steamFilter := strings.TrimSpace(q.Get("steamId"))
 	nameQ := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	steamIdsParam := strings.TrimSpace(q.Get("steamIds"))
+	steamSet := make(map[string]bool)
+	if steamFilter != "" {
+		steamSet[steamFilter] = true
+	}
+	for _, sid := range strings.Split(steamIdsParam, ",") {
+		sid = strings.TrimSpace(sid)
+		if replaySteamIDPattern.MatchString(sid) {
+			steamSet[sid] = true
+		}
+	}
+	// 传了 steamIds 参数但全是无效值时直接返回空集, 防止退化成全量列表
+	emptyIdSet := steamIdsParam != "" && len(steamSet) == 0
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	matchName := func(it *replayEntryMeta) bool {
+		if nameQ == "" {
+			return false
+		}
+		for _, nm := range it.TrackNames {
+			if strings.Contains(strings.ToLower(nm), nameQ) {
+				return true
+			}
+		}
+		return false
+	}
 
 	list := make([]*replayEntryMeta, 0, len(s.items))
 	for _, it := range s.items {
 		if it.TrackCount == 0 {
 			continue
 		}
+		// steamId 精确筛选参数存在时只按 ID 过滤; steamIds 批量候选则与 q 的 Steam 名模糊匹配取并集
 		if steamFilter != "" {
 			if _, ok := it.Tracks[steamFilter]; !ok {
 				continue
 			}
-		}
-		if nameQ != "" {
-			matched := false
-			for _, nm := range it.TrackNames {
-				if strings.Contains(strings.ToLower(nm), nameQ) {
-					matched = true
+		} else if steamIdsParam != "" {
+			if emptyIdSet {
+				continue
+			}
+			idHit := false
+			for sid := range steamSet {
+				if _, ok := it.Tracks[sid]; ok {
+					idHit = true
 					break
 				}
 			}
-			if !matched {
+			if !idHit && !matchName(it) {
 				continue
 			}
+		} else if nameQ != "" && !matchName(it) {
+			continue
 		}
 		list = append(list, it)
 	}
@@ -807,6 +938,7 @@ func (s *replayStore) handleDownload(w http.ResponseWriter, r *http.Request, srv
 			w.Header().Set("Cache-Control", "private, max-age=60")
 			w.WriteHeader(http.StatusOK)
 			if r.Method != http.MethodHead {
+				s.noteDownload(itemSnap.MatchKey)
 				_, _ = io.Copy(tw, f)
 			}
 			return
@@ -869,6 +1001,7 @@ func (s *replayStore) handleDownload(w http.ResponseWriter, r *http.Request, srv
 	w.Header().Set("Cache-Control", "private, max-age=60")
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
+		s.noteDownload(itemSnap.MatchKey)
 		_, _ = tw.Write(buf.Bytes())
 	}
 	log.Printf("replay download mk=%s bytes=%d tracks=%d", itemSnap.MatchKey, buf.Len(), len(parts))
