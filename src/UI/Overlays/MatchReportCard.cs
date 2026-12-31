@@ -194,7 +194,7 @@ namespace PeakCSR
             _sourceBadge.text = string.IsNullOrEmpty(settledAtText) ? srcText
                 : (string.IsNullOrEmpty(srcText) ? settledAtText : srcText + "  |  " + settledAtText);
 
-            string tierName = string.IsNullOrEmpty(d.NewTier) ? TierCatalog.GetTierName(d.NewElo) : d.NewTier;
+            string tierName = d.NewElo > 0 ? TierCatalog.GetTierName(d.NewElo) : CsrLoc.LocalizeStored(d.NewTier);
             _tierText = PcsrColors.Wrap(TierCatalog.GetTierHexColorOnLight(d.NewElo), tierName);
 
             _runSummary.text = CsrLoc.T("report.used_time", d.MyTotalMs > 0 ? CsrFormat.FormatClockMs(d.MyTotalMs) : "-")
