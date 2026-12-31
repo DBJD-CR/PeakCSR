@@ -33,11 +33,13 @@ namespace PeakCSR
             public int LevelIndex;
             public int Ascent;
             public int Format;
+            public int Playstyle;
             public long DurationMs;
             public long SettledAtMs;
             public long UpdatedAtMs;
             public long TotalBytes;
             public int TrackCount;
+            public long Downloads;
             public string WinnerSteamId = "";
             public bool IsVoid;
             public bool Complete => TrackCount >= 2;
@@ -47,6 +49,7 @@ namespace PeakCSR
                 get
                 {
                     string a = string.IsNullOrEmpty(Player1Name) ? "Player 1" : Player1Name;
+                    if (!Complete || string.IsNullOrEmpty(Player2Name)) return a;
                     string b = string.IsNullOrEmpty(Player2Name) ? "Player 2" : Player2Name;
                     return a + " vs " + b;
                 }
@@ -100,13 +103,19 @@ namespace PeakCSR
             return ReplayPackage.DeserializeFileBytes(bytes);
         }
 
-        public static IEnumerator FetchList(string steamIdFilter, string playerNameQuery, int limit, Action<bool, List<RemoteEntry>, string> onDone)
+        public static IEnumerator FetchList(string steamIdFilter, string playerNameQuery, int limit,
+            Action<bool, List<RemoteEntry>, string> onDone, List<string> candidateSteamIds = null)
         {
             string url = ResolveDownloadBase() + "/dl/replays/list?limit=" + Mathf.Clamp(limit, 1, 100);
             if (!string.IsNullOrEmpty(steamIdFilter))
                 url += "&steamId=" + UnityWebRequest.EscapeURL(steamIdFilter);
             else if (!string.IsNullOrEmpty(playerNameQuery))
                 url += "&q=" + UnityWebRequest.EscapeURL(playerNameQuery);
+            if (candidateSteamIds != null && candidateSteamIds.Count > 0 && string.IsNullOrEmpty(steamIdFilter))
+            {
+                string joined = string.Join(",", candidateSteamIds.ToArray());
+                url += "&steamIds=" + UnityWebRequest.EscapeURL(joined);
+            }
 
             using (UnityWebRequest req = UnityWebRequest.Get(url))
             {
@@ -139,11 +148,13 @@ namespace PeakCSR
                                 LevelIndex = t.Value<int?>("lv") ?? 0,
                                 Ascent = t.Value<int?>("asc") ?? 0,
                                 Format = t.Value<int?>("fmt") ?? 0,
+                                Playstyle = t.Value<int?>("ps") ?? 0,
                                 DurationMs = t.Value<long?>("dur") ?? 0,
                                 SettledAtMs = t.Value<long?>("settledAt") ?? 0,
                                 UpdatedAtMs = t.Value<long?>("updatedAt") ?? 0,
                                 TotalBytes = t.Value<long?>("bytes") ?? 0,
                                 TrackCount = t.Value<int?>("tracks") ?? 1,
+                                Downloads = t.Value<long?>("downloads") ?? 0,
                                 WinnerSteamId = t.Value<string>("winnerSteamId") ?? "",
                                 IsVoid = t.Value<bool?>("isVoid") ?? false
                             });
@@ -153,9 +164,66 @@ namespace PeakCSR
                 }
                 catch (Exception ex)
                 {
-                    onDone?.Invoke(false, null, "parse failed: " + ex.Message);
+                    onDone?.Invoke(false, null, CsrLoc.T("replay.err.list_parse", ex.Message));
                 }
             }
+        }
+
+        // 把输入的昵称/Steam名解析成候选 SteamId (PCSR 昵称在云端 players 表, 回放索引里存的是 Steam 名):
+        // 本地天梯缓存 + 云端 /api/search 并集, 云端搜索失败时退回本地缓存结果
+        public static IEnumerator ResolvePlayerSteamIds(string query, Action<List<string>> onDone)
+        {
+            var result = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            string q = (query ?? "").Trim();
+            string qLower = q.ToLowerInvariant();
+
+            void AddId(string sid)
+            {
+                if (!string.IsNullOrEmpty(sid) && sid.Length == 17 && seen.Add(sid)) result.Add(sid);
+            }
+
+            try
+            {
+                LadderSyncService ladder = LadderSyncService.Instance;
+                var entries = ladder != null ? ladder.Entries : null;
+                if (entries != null)
+                {
+                    for (int i = 0; i < entries.Count; i++)
+                    {
+                        CloudRankEntry e = entries[i];
+                        if (e == null) continue;
+                        bool hit = (!string.IsNullOrEmpty(e.Nickname) && e.Nickname.ToLowerInvariant().Contains(qLower))
+                            || (!string.IsNullOrEmpty(e.PlayerName) && e.PlayerName.ToLowerInvariant().Contains(qLower));
+                        if (hit) AddId(e.SteamId);
+                    }
+                }
+            }
+            catch { }
+
+            if (q.Length >= 1)
+            {
+                HttpResult res = null;
+                yield return CloudHttpTransport.GetWithFailover("/api/search?q=" + UnityWebRequest.EscapeURL(q), null, r => res = r);
+                if (res != null && res.Ok && !string.IsNullOrEmpty(res.Text))
+                {
+                    try
+                    {
+                        JObject root = JObject.Parse(res.Text);
+                        if (root["entries"] is JArray arr)
+                        {
+                            foreach (JToken item in arr)
+                            {
+                                string sid = item.Value<string>("steam_id") ?? item.Value<string>("steamId") ?? "";
+                                AddId(sid);
+                                if (result.Count >= 20) break;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            onDone?.Invoke(result);
         }
 
         // 检查指定 matchKey 在服务器上是否有回放
@@ -187,9 +255,12 @@ namespace PeakCSR
                             Seed = it.Value<int?>("seed") ?? 0,
                             LevelIndex = it.Value<int?>("lv") ?? 0,
                             Ascent = it.Value<int?>("asc") ?? 0,
+                            Format = it.Value<int?>("fmt") ?? 0,
+                            Playstyle = it.Value<int?>("ps") ?? 0,
                             DurationMs = it.Value<long?>("dur") ?? 0,
                             TrackCount = it.Value<int?>("tracks") ?? 1,
-                            TotalBytes = it.Value<long?>("bytes") ?? 0
+                            TotalBytes = it.Value<long?>("bytes") ?? 0,
+                            Downloads = it.Value<long?>("downloads") ?? 0
                         });
                     }
                     else onDone?.Invoke(false, null);
@@ -210,7 +281,7 @@ namespace PeakCSR
 
                 if (req.result != UnityWebRequest.Result.Success)
                 {
-                    onDone?.Invoke(false, null, "下载失败: HTTP " + req.responseCode + " " + req.error);
+                    onDone?.Invoke(false, null, CsrLoc.T("replay.err.download_http", req.responseCode, req.error));
                     yield break;
                 }
                 try
@@ -223,7 +294,7 @@ namespace PeakCSR
                 }
                 catch (Exception ex)
                 {
-                    onDone?.Invoke(false, null, "回放包解析失败: " + ex.Message);
+                    onDone?.Invoke(false, null, CsrLoc.T("replay.err.pkg_parse", ex.Message));
                 }
             }
         }
