@@ -49,6 +49,7 @@ namespace PeakCSR
 
         private void OnLanguageChanged()
         {
+            LocalizedTextBinder.RefreshAll();
             if (_open && _data != null) Render(_data, _sourceKey);
         }
 
@@ -224,8 +225,9 @@ namespace PeakCSR
             LocalizedTextBinder.BindPill(closeBtn, "post.btn.close");
 
             Button replayBtn = PeakWindowStyle.CreatePill(body, "ReportWatchReplay",
-                CsrLoc.Current == CsrLanguage.ZhCn ? "观看 3D 回放" : "Watch 3D Replay",
+                CsrLoc.T("report.watch_replay"),
                 (MatchReportCard.WindowWidth - 240f) / 2f - 245f, MatchReportCard.FooterButtonY, 240f, MatchReportCard.FooterButtonHeight, 18f);
+            LocalizedTextBinder.BindPill(replayBtn, "report.watch_replay");
             PeakWindowStyle.SetPillSelected(replayBtn, true);
             replayBtn.onClick.AddListener(new UnityAction(() =>
             {
