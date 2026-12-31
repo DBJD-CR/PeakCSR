@@ -191,4 +191,17 @@ export function mountTooltipSystem() {
   window.addEventListener("scroll", schedulePosition, { passive: true, capture: true });
   window.addEventListener("resize", schedulePosition, { passive: true });
   window.addEventListener("hashchange", hide);
+  window.addEventListener("pcsr-lang-change", hide);
+  window.addEventListener("pcsr-theme-change", () => {
+    if (activeTarget) show(activeTarget);
+  });
+  // data-tip 被业务或 i18n 异步改写时，同步刷新当前已显示的浮层
+  const attrObserver = new MutationObserver((records) => {
+    for (const rec of records) {
+      if (activeTarget && rec.target === activeTarget && (rec.attributeName === "data-tip" || rec.attributeName === "data-tip-sub")) {
+        show(activeTarget);
+      }
+    }
+  });
+  attrObserver.observe(document.body, { subtree: true, attributeFilter: ["data-tip", "data-tip-sub"] });
 }
