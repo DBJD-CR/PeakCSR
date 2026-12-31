@@ -205,10 +205,6 @@ namespace PeakCSR
             {
                 _window.Subtitle.text = CsrLoc.T("win.subtitle");
             }
-            if (_replaysBtn != null)
-            {
-                PeakWindowStyle.SetPillText(_replaysBtn, CsrLoc.Current == CsrLanguage.ZhCn ? "回放库" : "Replays");
-            }
             if (isOpen) RefreshAll();
         }
 
@@ -380,10 +376,11 @@ namespace PeakCSR
             BuildInboxRedDot(inbox);
 
             Button replays = PeakWindowStyle.CreatePill(
-                _window.TitleBar, "BtnReplays", CsrLoc.Current == CsrLanguage.ZhCn ? "回放库" : "Replays",
+                _window.TitleBar, "BtnReplays", CsrLoc.T("win.btn.replays"),
                 356f, 20f, 120f, 42f, 18f);
             UiKit.TintOnBar(replays);
             replays.onClick.AddListener(new UnityAction(OnReplaysClicked));
+            LocalizedTextBinder.BindPill(replays, "win.btn.replays");
             _replaysBtn = replays;
         }
 
