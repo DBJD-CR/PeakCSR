@@ -11,7 +11,7 @@ namespace PeakCSR
     {
         // 遮蔽期占位文字: 按语义分开, 避免"种子/地图/路线"全被写成同一个词
         private const string HiddenKey = "hud.map.hidden";
-        private const string SeedKey = "hud.seed.hidden";
+        private const string SeedKey = "hud.mask.seed";
         private const string RouteKey = "hud.mask.route";
 
         // 地图 / 群系 / 场景名占位
