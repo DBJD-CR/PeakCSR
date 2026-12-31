@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -90,7 +91,7 @@ func TestLobbyChatHighlightValidationAndDedup(t *testing.T) {
 		t.Fatalf("expected ascent 8 personal PB allowed")
 	}
 
-	// 3. 段位晋升: 只允许 1(登山家) 和 2(夏尔巴), 且同段位只播一次
+	// 3. 段位晋升: 只允许 1(登山家) 和 2(夏尔巴), 且同段位终身只播一次 (不随 TTL 过期, 重启不丢)
 	_, reason = hub.processHighlight(&HighlightEvent{Kind: "tier", Tier: 3}, steam, "饼饼", now)
 	if reason == "" {
 		t.Fatalf("expected invalid tier 3 to be rejected")
@@ -102,6 +103,9 @@ func TestLobbyChatHighlightValidationAndDedup(t *testing.T) {
 	_, reason = hub.processHighlight(&HighlightEvent{Kind: "tier", Tier: 1}, steam, "饼饼", now)
 	if reason != "already announced this tier" {
 		t.Fatalf("expected duplicate tier to be rejected, got %s", reason)
+	}
+	if _, reason := hub.processHighlight(&HighlightEvent{Kind: "tier", Tier: 1}, steam, "饼饼", now.Add(48*time.Hour)); reason != "already announced this tier" {
+		t.Fatalf("expected tier dedup after 48h, got %s", reason)
 	}
 	kind, _ = hub.processHighlight(&HighlightEvent{Kind: "tier", Tier: 2}, steam, "饼饼", now)
 	if kind != "tier" {
@@ -283,5 +287,48 @@ func TestLobbyChatHistoryPersistAndSeqResume(t *testing.T) {
 	h2.appendAndBroadcastLocked(chatWireMessage{Kind: "player", ID: "76561198000000002", Name: "B", M: "after-restart"})
 	if h2.seq != lastSeqBefore+1 || h2.history[len(h2.history)-1].Seq != lastSeqBefore+1 {
 		t.Fatalf("new message after restart must continue seq, got %d", h2.seq)
+	}
+}
+
+func TestLobbyChatTierHighlightPersistAndBackfill(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "chat-history.json")
+	now := time.Now()
+	steam := "76561198000000001"
+
+	h1 := NewLobbyChatHub(LobbyChatConfig{HistoryFile: file})
+	h1.nowFn = func() time.Time { return now }
+	if kind, _ := h1.processHighlight(&HighlightEvent{Kind: "tier", Tier: 1}, steam, "饼饼", now); kind != "tier" {
+		t.Fatal("expected first alpinist highlight")
+	}
+	h1.Close()
+
+	h2 := NewLobbyChatHub(LobbyChatConfig{HistoryFile: file})
+	defer h2.Close()
+	h2.nowFn = func() time.Time { return now.Add(72 * time.Hour) }
+	if _, reason := h2.processHighlight(&HighlightEvent{Kind: "tier", Tier: 1}, steam, "饼饼", now.Add(72*time.Hour)); reason != "already announced this tier" {
+		t.Fatalf("expected persisted tier dedup after restart, got %s", reason)
+	}
+	if kind, _ := h2.processHighlight(&HighlightEvent{Kind: "tier", Tier: 2}, steam, "饼饼", now); kind != "tier" {
+		t.Fatalf("expected sherpa tier still allowed, got %q", kind)
+	}
+
+	// 模拟旧版落盘文件只有聊天历史、没有 tier_announced 字段: 加载时应从消息里回填
+	raw, err := json.Marshal(chatDiskState{
+		Seq: 5,
+		Items: []chatWireMessage{
+			{Seq: 5, Kind: "highlight", T: "m", At: now.UnixMilli(), Ev: &HighlightEvent{Kind: "tier", Tier: 1, ActorSteamID: steam}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file2 := filepath.Join(t.TempDir(), "legacy-chat-history.json")
+	if err := os.WriteFile(file2, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	h3 := NewLobbyChatHub(LobbyChatConfig{HistoryFile: file2})
+	defer h3.Close()
+	if _, reason := h3.processHighlight(&HighlightEvent{Kind: "tier", Tier: 1}, steam, "饼饼", now.Add(72*time.Hour)); reason != "already announced this tier" {
+		t.Fatalf("expected tier dedup backfilled from history items, got %s", reason)
 	}
 }
