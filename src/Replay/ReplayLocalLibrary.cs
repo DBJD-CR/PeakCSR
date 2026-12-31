@@ -25,6 +25,9 @@ namespace PeakCSR
             [JsonProperty("seed")] public int Seed;
             [JsonProperty("lv")] public int LevelIndex;
             [JsonProperty("asc")] public int Ascent;
+            [JsonProperty("fmt")] public int Format;
+            [JsonProperty("ps")] public int Playstyle;
+            [JsonProperty("fmtset")] public bool FormatInfoSet;
             [JsonProperty("dur")] public long DurationMs;
             [JsonProperty("startAt")] public long MatchStartAtUnixMs;
             [JsonProperty("size")] public long SizeBytes;
@@ -43,9 +46,10 @@ namespace PeakCSR
                 {
                     if (!string.IsNullOrEmpty(Player1Name) || !string.IsNullOrEmpty(Player2Name))
                     {
+                        if (TrackCount < 2 || string.IsNullOrEmpty(Player2Name))
+                            return string.IsNullOrEmpty(Player1Name) ? Player2Name : Player1Name;
                         string a = string.IsNullOrEmpty(Player1Name) ? "?" : Player1Name;
-                        string b = string.IsNullOrEmpty(Player2Name) ? "?" : Player2Name;
-                        return a + " vs " + b;
+                        return a + " vs " + Player2Name;
                     }
                     return string.IsNullOrEmpty(Title) ? MatchKey : Title;
                 }
@@ -256,6 +260,9 @@ namespace PeakCSR
             e.Seed = pkg.Meta.Seed;
             e.LevelIndex = pkg.Meta.LevelIndex;
             e.Ascent = pkg.Meta.Ascent;
+            e.Format = pkg.Meta.Format;
+            e.Playstyle = pkg.Meta.Playstyle;
+            e.FormatInfoSet = true;
             e.DurationMs = pkg.Meta.DurationMs;
             e.MatchStartAtUnixMs = pkg.Meta.MatchStartAtUnixMs;
             e.SavedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -274,6 +281,26 @@ namespace PeakCSR
                 if (i == 0) { e.Player1SteamId = t.SteamId; e.Player1Name = t.PlayerName; }
                 if (i == 1) { e.Player2SteamId = t.SteamId; e.Player2Name = t.PlayerName; }
             }
+        }
+
+        // 旧版本地索引没有赛制/玩法字段, 首次展示时按需从包内 meta 回填一次并持久化
+        public static void EnsureFormatInfo(Entry e)
+        {
+            if (e == null || e.FormatInfoSet) return;
+            try
+            {
+                if (string.IsNullOrEmpty(e.FullPath) || !File.Exists(e.FullPath)) return;
+                ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(File.ReadAllBytes(e.FullPath));
+                if (pkg != null && pkg.Meta != null)
+                {
+                    e.Format = pkg.Meta.Format;
+                    e.Playstyle = pkg.Meta.Playstyle;
+                    e.Ascent = pkg.Meta.Ascent;
+                    e.FormatInfoSet = true;
+                    SaveIndex();
+                }
+            }
+            catch { }
         }
 
         public static void SaveOwnTrackToLibrary(ReplayPackage pkg)
@@ -543,7 +570,14 @@ namespace PeakCSR
                     try
                     {
                         ReplayPackage pkg = ReplayIncrementalCheckpoint.ReadCheckpointFile(files[i]);
-                        if (pkg == null || pkg.Meta == null) { try { File.Delete(files[i]); } catch { } continue; }
+                        // 非 PCSR 魔数 / 非 1v1 (人数上限非 2) 的遗留 checkpoint 直接清理，不恢复不上传
+                        if (pkg == null || pkg.Meta == null
+                            || !pkg.Meta.IsPcsr || !RoomMagicCodec.IsCurrentCsrMagicMs(pkg.Meta.AutoEndMs)
+                            || pkg.Meta.MaxPlayers != 2)
+                        {
+                            try { File.Delete(files[i]); } catch { }
+                            continue;
+                        }
                         if (pkg.Tracks.Count > 0 && pkg.Tracks[0].FrameCount >= 20)
                         {
                             SaveOwnTrackToLibrary(pkg);
