@@ -39,7 +39,8 @@ namespace PeakCSR
         private int _downloadSeq;
 
 
-        private static bool Zh => CsrLoc.Current == CsrLanguage.ZhCn;
+        private string _lastStatusText = "";
+        private bool _lastStatusError;
 
         private sealed class RowModel
         {
@@ -61,19 +62,20 @@ namespace PeakCSR
                     if (IsRemote)
                     {
                         string mode = Remote.Complete
-                            ? (Zh ? "双人完整回放" : "Full 2P")
-                            : (Zh ? ("仅 " + Remote.TrackCount + " 人视角") : (Remote.TrackCount + " POV only"));
-                        CachedSub = FormatMatchDate(Remote.SettledAtMs > 0 ? Remote.SettledAtMs : Remote.UpdatedAtMs)
-                            + "  ·  " + (Zh ? "种子 " : "Seed ") + Remote.Seed + "  ·  " + mode + "  ·  "
-                            + (Zh ? "用时 " : "") + FormatMs(Remote.DurationMs) + "  ·  " + FormatMb(Remote.TotalBytes);
+                            ? CsrLoc.T("replay.lib.sub_full_2p")
+                            : CsrLoc.T("replay.lib.sub_pov_only", Remote.TrackCount);
+                        CachedSub = CsrLoc.T("replay.lib.sub_remote",
+                            FormatMatchDate(Remote.SettledAtMs > 0 ? Remote.SettledAtMs : Remote.UpdatedAtMs),
+                            Remote.Seed, mode, FormatMs(Remote.DurationMs), FormatMb(Remote.TotalBytes))
+                            + "  ·  " + CsrLoc.T("replay.lib.downloads", Remote.Downloads);
                     }
                     else
                     {
-                        string ownTag = Local.OwnRecording ? (Zh ? "  ·  本机录制" : "  ·  Own") : "";
+                        string ownTag = Local.OwnRecording ? CsrLoc.T("replay.lib.sub_own_tag") : "";
                         long when = Local.MatchStartAtUnixMs > 0 ? Local.MatchStartAtUnixMs : Local.SavedAtUnixMs;
-                        CachedSub = FormatMatchDate(when)
-                            + "  ·  " + (Zh ? "种子 " : "Seed ") + Local.Seed + "  ·  " + Local.TrackCount + (Zh ? " 人视角" : " POV") + ownTag
-                            + "  ·  " + FormatMb(Local.SizeBytes) + "  ·  " + FormatMs(Local.DurationMs);
+                        CachedSub = CsrLoc.T("replay.lib.sub_local",
+                            FormatMatchDate(when), Local.Seed, Local.TrackCount, ownTag,
+                            FormatMb(Local.SizeBytes), FormatMs(Local.DurationMs));
                     }
                     return CachedSub;
                 }
@@ -102,12 +104,36 @@ namespace PeakCSR
             _instance.OpenInternal(presetMatchKey);
         }
 
-        private void Awake() { _instance = this; }
+        private void Awake()
+        {
+            _instance = this;
+            CsrLoc.OnLanguageChanged += OnLanguageChanged;
+        }
+
+        private void OnLanguageChanged()
+        {
+            if (!_built || _root == null) return;
+            LocalizedTextBinder.RefreshAll();
+            RefreshStaticTexts();
+            if (_window != null)
+            {
+                if (_window.Title != null) _window.Title.text = CsrLoc.T("replay.lib.window_title");
+                if (_window.Subtitle != null) _window.Subtitle.text = CsrLoc.T("replay.lib.window_subtitle");
+            }
+            for (int i = 0; i < _items.Count; i++)
+            {
+                _items[i].CachedSub = null;
+                _items[i].DisplayTitle = null;
+            }
+            FillList();
+            SetStatus(CsrLoc.LocalizeStored(_lastStatusText), _lastStatusError);
+        }
 
         private bool _cursorOverrideActive;
 
         private void OnDestroy()
         {
+            CsrLoc.OnLanguageChanged -= OnLanguageChanged;
             if (ReferenceEquals(_instance, this)) _instance = null;
             if (_open) CloseInternal();
             else if (_cursorOverrideActive) { _cursorOverrideActive = false; PcsrCursorUnlockHelper.RestoreAfterClose(); }
@@ -222,31 +248,29 @@ namespace PeakCSR
 
         private void RefreshStaticTexts()
         {
-            SetButtonText(_tabServerBtn, Zh ? "全服公开回放" : "Server Replays");
-            SetButtonText(_btnRefresh, Zh ? "刷新列表" : "Refresh");
-            SetButtonText(_btnHelp, Zh ? "使用说明" : "Help");
-            SetButtonText(_btnSearch, Zh ? "搜索全服" : "Search");
-            SetButtonText(_btnByKey, Zh ? "下载并观看" : "Get & Play");
-            SetButtonText(_btnImportPath, Zh ? "导入文件" : "Import");
-            SetButtonText(_btnImportDir, Zh ? "批量导入 import 目录" : "Batch Import Folder");
-            SetButtonText(_btnOpenImport, Zh ? "打开导入目录" : "Import Folder");
-            SetButtonText(_btnOpenExport, Zh ? "打开导出目录" : "Export Folder");
+            SetButtonText(_tabServerBtn, CsrLoc.T("replay.lib.tab_server_full"));
+            SetButtonText(_btnRefresh, CsrLoc.T("replay.lib.refresh"));
+            SetButtonText(_btnHelp, CsrLoc.T("replay.lib.help"));
+            SetButtonText(_btnSearch, CsrLoc.T("replay.lib.search"));
+            SetButtonText(_btnByKey, CsrLoc.T("replay.lib.get_play"));
+            SetButtonText(_btnImportPath, CsrLoc.T("replay.lib.import_file"));
+            SetButtonText(_btnImportDir, CsrLoc.T("replay.lib.import_batch"));
+            SetButtonText(_btnOpenImport, CsrLoc.T("replay.lib.open_import"));
+            SetButtonText(_btnOpenExport, CsrLoc.T("replay.lib.open_export"));
 
             Transform body = _window.Body;
-            SetLabelIfExists(body, "BoxServer/Heading", Zh ? "在线搜索与编号下载" : "Browse & Download by ID");
-            SetLabelIfExists(body, "BoxImport/Heading", Zh ? "本地导入与导出分享" : "Import & Share Local Files");
+            SetLabelIfExists(body, "BoxServer/Heading", CsrLoc.T("replay.lib.box_server"));
+            SetLabelIfExists(body, "BoxImport/Heading", CsrLoc.T("replay.lib.box_import"));
             TextMeshProUGUI importTip = body.Find("BoxImport/Tip")?.GetComponent<TextMeshProUGUI>();
-            if (importTip != null) importTip.text = Zh
-                ? "支持导入好友发来的 .pcrep 单轨或双轨包（导入后自动加入收藏保护）"
-                : "Import .pcrep tracks from friends (auto-favorited to protect from LRU cleanup)";
+            if (importTip != null) importTip.text = CsrLoc.T("replay.lib.import_tip");
             TextMeshProUGUI colHeadL = body.Find("ListHeaderCol")?.GetComponent<TextMeshProUGUI>();
-            if (colHeadL != null) colHeadL.text = Zh ? "对局双方 / 视角与用时信息" : "Players / Track & Time Info";
+            if (colHeadL != null) colHeadL.text = CsrLoc.T("replay.lib.col_main");
             TextMeshProUGUI colHeadR = body.Find("ListHeaderRight")?.GetComponent<TextMeshProUGUI>();
-            if (colHeadR != null) colHeadR.text = Zh ? "操作" : "Actions";
+            if (colHeadR != null) colHeadR.text = CsrLoc.T("replay.lib.col_actions");
 
-            SetPlaceholder(_searchInput, Zh ? "输入玩家昵称或 17 位 SteamID 搜索…" : "Player name or 17-digit SteamID...");
-            SetPlaceholder(_matchKeyInput, Zh ? "粘贴回放编号：房号|种子 (例 ABC123|12345)" : "Match key: ROOM|SEED (e.g. ABC123|12345)");
-            SetPlaceholder(_filePathInput, Zh ? "粘贴 .pcrep 文件完整路径 (例如 D:\\Replays\\abc.pcrep)…" : "Full path to a .pcrep file...");
+            SetPlaceholder(_searchInput, CsrLoc.T("replay.lib.ph_search"));
+            SetPlaceholder(_matchKeyInput, CsrLoc.T("replay.lib.ph_matchkey"));
+            SetPlaceholder(_filePathInput, CsrLoc.T("replay.lib.ph_filepath"));
             RefreshTabsAndBadges();
         }
 
@@ -274,11 +298,13 @@ namespace PeakCSR
             PeakWindowStyle.CreateBackdrop(_root, "Backdrop");
             _window = PeakWindowStyle.CreateWindow(
                 _root, "ReplayLibWin", WinW, WinH, TitleBarH,
-                Zh ? "PCSR 对局回放库" : "PCSR Replay Library",
-                Zh ? "双人幽灵 · 第一人称回放" : "Dual Ghost Replay");
+                CsrLoc.T("replay.lib.window_title"),
+                CsrLoc.T("replay.lib.window_subtitle"));
             NativeUiFactory.Place((RectTransform)_window.Title.transform, 30f, 0f, 340f, TitleBarH);
             NativeUiFactory.Place((RectTransform)_window.Subtitle.transform, 380f, 0f, 360f, TitleBarH);
             _window.Subtitle.fontSize = 20f;
+            LocalizedTextBinder.Bind(_window.Title, "replay.lib.window_title");
+            LocalizedTextBinder.Bind(_window.Subtitle, "replay.lib.window_subtitle");
 
             Button closeX = PeakWindowStyle.CreatePill(_window.TitleBar, "CloseX", "X", WinW - 14f - 66f, 19f, 48f, 42f, 24f);
             UiKit.TintOnBar(closeX);
@@ -290,17 +316,17 @@ namespace PeakCSR
             Image segBg = PeakWindowStyle.CreateSurface(body, "TabSegmentBg", new Color(0.86f, 0.9f, 0.89f, 1f), 16);
             NativeUiFactory.Place((RectTransform)segBg.transform, 24f, 14f, 456f, 54f);
 
-            _tabServerBtn = MakePill(segBg.rectTransform, "TabServer", Zh ? "全服公开回放" : "Server", 6f, 7f, 218f, 40f, 18f, SwitchTabServer);
-            _tabLocalBtn = MakePill(segBg.rectTransform, "TabLocal", Zh ? "我的本地回放" : "Local", 232f, 7f, 218f, 40f, 18f, SwitchTabLocal);
+            _tabServerBtn = MakePill(segBg.rectTransform, "TabServer", CsrLoc.T("replay.lib.tab_server"), 6f, 7f, 218f, 40f, 18f, SwitchTabServer);
+            _tabLocalBtn = MakePill(segBg.rectTransform, "TabLocal", CsrLoc.T("replay.lib.tab_local"), 232f, 7f, 218f, 40f, 18f, SwitchTabLocal);
 
             _btnUploadNow = MakePill(body, "BtnUploadQueue", "", WinW - 24f - 174f, 19f, 174f, 44f, 16f, OnUploadNowClicked);
-            _btnRefresh = MakePill(body, "BtnRefresh", Zh ? "刷新列表" : "Refresh", WinW - 24f - 174f - 12f - 140f, 19f, 140f, 44f, 17f, () => { if (_tab == 0) RefreshServerList(); else RebuildLocalRows(); });
-            _btnHelp = MakePill(body, "BtnReplayHelp", Zh ? "使用说明" : "Help", WinW - 24f - 174f - 12f - 140f - 12f - 124f, 19f, 124f, 44f, 17f, OnHelpClicked);
+            _btnRefresh = MakePill(body, "BtnRefresh", CsrLoc.T("replay.lib.refresh"), WinW - 24f - 174f - 12f - 140f, 19f, 140f, 44f, 17f, () => { if (_tab == 0) RefreshServerList(); else RebuildLocalRows(); });
+            _btnHelp = MakePill(body, "BtnReplayHelp", CsrLoc.T("replay.lib.help"), WinW - 24f - 174f - 12f - 140f - 12f - 124f, 19f, 124f, 44f, 17f, OnHelpClicked);
             SetButtonSelected(_btnHelp, false, PeakWindowStyle.PillIdle);
 
             // 2) 双卡片工具区: 左搜索/编号 (w=612), 右导入/分享 (w=602)
             float boxY = 82f, boxH = 168f, leftW = 612f, rightX = 24f + leftW + 18f, rightW = WinW - 24f - rightX;
-            PeakWindowStyle.CreateBox(body, "BoxServer", Zh ? "在线搜索与编号下载" : "Browse & Download by ID", 24f, boxY, leftW, boxH);
+            PeakWindowStyle.CreateBox(body, "BoxServer", CsrLoc.T("replay.lib.box_server"), 24f, boxY, leftW, boxH);
 
             _searchInput = MakeLabeledInput(body.Find("BoxServer"), "SearchInput", 22f, 52f, 448f, 44f, 256);
             _btnSearch = MakePill(body.Find("BoxServer"), "BtnSearch", "", 22f + 448f + 10f, 52f, 110f, 44f, 17f, RefreshServerList);
@@ -308,8 +334,11 @@ namespace PeakCSR
             _matchKeyInput = MakeLabeledInput(body.Find("BoxServer"), "MatchKeyInput", 22f, 110f, 388f, 44f, 64);
             _btnByKey = MakePill(body.Find("BoxServer"), "BtnByKey", "", 22f + 388f + 10f, 110f, 170f, 44f, 17f, DownloadByKeyInput);
             SetButtonSelected(_btnByKey, true, PeakWindowStyle.Positive);
+            // 用 TMP onSubmit 提交回车: 输入法拼音组合态下的回车是上屏选词, TMP 不会触发 onSubmit, 不会误搜
+            _searchInput.onSubmit.AddListener(OnSearchSubmit);
+            _matchKeyInput.onSubmit.AddListener(OnMatchKeySubmit);
 
-            PeakWindowStyle.CreateBox(body, "BoxImport", Zh ? "本地导入与导出分享" : "Import & Share Local Files", rightX, boxY, rightW, boxH);
+            PeakWindowStyle.CreateBox(body, "BoxImport", CsrLoc.T("replay.lib.box_import"), rightX, boxY, rightW, boxH);
             Transform boxImport = body.Find("BoxImport");
             TextMeshProUGUI tip = UiKit.CreateText(boxImport, "Tip", "", 13f, PeakWindowStyle.TextMuted, 22f, 44f, rightW - 44f, 20f);
             tip.name = "Tip";
@@ -454,26 +483,52 @@ namespace PeakCSR
 
             int pending = ReplayUploadQueue.PendingCount;
             SetButtonText(_btnUploadNow, pending > 0
-                ? (Zh ? ("补传录像 (" + pending + ")") : ("Retry Queue (" + pending + ")"))
-                : (Zh ? "补传我的录像" : "Retry Uploads"));
+                ? CsrLoc.T("replay.lib.upload_btn_count", pending)
+                : CsrLoc.T("replay.lib.upload_btn"));
             int localCount = ReplayLocalLibrary.Items.Count;
-            SetButtonText(_tabLocalBtn, Zh ? ("我的本地回放 (" + localCount + ")") : ("My Local (" + localCount + ")"));
+            SetButtonText(_tabLocalBtn, CsrLoc.T("replay.lib.tab_local_count", localCount));
+        }
+
+        private void OnSearchSubmit(string _)
+        {
+            if (!_open || PeakCsrPrompt.IsOpen) return;
+            if (_tab != 0) SwitchTab(0); else RefreshServerList();
+        }
+
+        private void OnMatchKeySubmit(string _)
+        {
+            if (!_open || PeakCsrPrompt.IsOpen) return;
+            DownloadByKeyInput();
         }
 
         private void RefreshServerList()
         {
             string q = _searchInput != null && _searchInput.text != null ? _searchInput.text.Trim() : "";
             bool isSteamId = q.Length == 17 && ulong.TryParse(q, out _);
-            string steamFilter = isSteamId ? q : "";
-            string nameQuery = isSteamId ? "" : q;
-            SetStatus(Zh ? "正在从服务器获取全服回放列表..." : "Loading server replay list...", false);
+            SetStatus(CsrLoc.T("replay.lib.loading_server"), false);
             int seq = ++_downloadSeq;
-            StartCoroutine(ReplayServerClient.FetchList(steamFilter, nameQuery, 80, (ok, list, err) =>
+            if (isSteamId || q.Length == 0)
+            {
+                FetchServerListWithCandidates(seq, q, isSteamId ? q : "", null);
+            }
+            else
+            {
+                // 先解析 PCSR 昵称 -> 候选 SteamId (并查 Steam 名模糊匹配兜底), 再查回放列表
+                StartCoroutine(ReplayServerClient.ResolvePlayerSteamIds(q, ids =>
+                {
+                    FetchServerListWithCandidates(seq, q, "", ids);
+                }));
+            }
+        }
+
+        private void FetchServerListWithCandidates(int seq, string rawQuery, string steamFilter, List<string> candidateSteamIds)
+        {
+            StartCoroutine(ReplayServerClient.FetchList(steamFilter, steamFilter.Length == 0 ? rawQuery : "", 80, (ok, list, err) =>
             {
                 if (!_open || _tab != 0 || seq != _downloadSeq) return;
                 if (!ok)
                 {
-                    SetStatus((Zh ? "获取全服回放列表失败：" : "Failed to load server list: ") + err, true);
+                    SetStatus(CsrLoc.T("replay.lib.load_fail", err), true);
                     return;
                 }
                 _items.Clear();
@@ -481,9 +536,9 @@ namespace PeakCSR
                     foreach (var r in list) _items.Add(BuildRemoteRowModel(r));
                 FillList();
                 SetStatus(list == null || list.Count == 0
-                    ? (Zh ? "全服回放列表加载完成，暂无符合条件的公开回放" : "Server replay list loaded: no public replays found")
-                    : (Zh ? ("已加载 " + list.Count + " 场全服公开回放") : ("Loaded " + list.Count + " public replays")), false);
-            }));
+                    ? CsrLoc.T("replay.lib.loaded_empty")
+                    : CsrLoc.T("replay.lib.loaded_count", list.Count), false);
+            }, candidateSteamIds));
         }
 
         private void RebuildLocalRows()
@@ -505,20 +560,35 @@ namespace PeakCSR
             return string.IsNullOrEmpty(nick) ? (rawName ?? "") : nick;
         }
 
-        private static string PairTitle(string id1, string name1, string id2, string name2, string fallback)
+        // 单轨半轨未收到第二人上传时显示「某某（单人视角）」，不再拼无意义的 "vs ?"
+        private static string PairTitle(string id1, string name1, string id2, string name2, string fallback, bool complete)
         {
             string a = DisplayNameOf(id1, name1);
             string b = DisplayNameOf(id2, name2);
-            if (string.IsNullOrEmpty(a) && string.IsNullOrEmpty(b)) return fallback ?? (a + " vs " + b);
+            if (!complete || string.IsNullOrEmpty(b))
+            {
+                if (string.IsNullOrEmpty(a)) a = !string.IsNullOrEmpty(b) ? b : (fallback ?? "");
+                if (!string.IsNullOrEmpty(a)) return CsrLoc.T("replay.lib.solo_pov_title", a);
+                return fallback ?? "";
+            }
             if (string.IsNullOrEmpty(a)) a = "?";
-            if (string.IsNullOrEmpty(b)) b = "?";
             return a + " vs " + b;
+        }
+
+        private static string ModeTagSuffix(int format, int ascent, int playstyle)
+        {
+            string fmt = format == (int)PcsrRuleFormat.BiomeSprint ? CsrLoc.T("format.short.sprint")
+                : format == (int)PcsrRuleFormat.HardcoreAscent4 ? CsrLoc.T("format.short.hardcore")
+                : CsrLoc.T("format.short.standard");
+            string ps = playstyle == (int)PcsrPlaystyle.PureBody ? CsrLoc.T("playstyle.short.purebody") : CsrLoc.T("playstyle.standard");
+            return ps + " · " + fmt + " · " + MatchNaming.GetAscentShortName(ascent);
         }
 
         private static RowModel BuildRemoteRowModel(ReplayServerClient.RemoteEntry r)
         {
             var m = new RowModel { Remote = r };
-            m.DisplayTitle = PairTitle(r.Player1SteamId, r.Player1Name, r.Player2SteamId, r.Player2Name, r.DisplayTitle);
+            m.DisplayTitle = PairTitle(r.Player1SteamId, r.Player1Name, r.Player2SteamId, r.Player2Name, r.DisplayTitle, r.Complete)
+                + "   ·   " + ModeTagSuffix(r.Format, r.Ascent, r.Playstyle);
             m.AccentColor = ComputeRowAccentColor(m);
             string _ = m.Sub;
             return m;
@@ -526,8 +596,10 @@ namespace PeakCSR
 
         private static RowModel BuildLocalRowModel(ReplayLocalLibrary.Entry e)
         {
+            ReplayLocalLibrary.EnsureFormatInfo(e);
             var m = new RowModel { Local = e };
-            m.DisplayTitle = PairTitle(e.Player1SteamId, e.Player1Name, e.Player2SteamId, e.Player2Name, e.DisplayTitle);
+            m.DisplayTitle = PairTitle(e.Player1SteamId, e.Player1Name, e.Player2SteamId, e.Player2Name, e.DisplayTitle, e.TrackCount >= 2)
+                + "   ·   " + ModeTagSuffix(e.Format, e.Ascent, e.Playstyle);
             m.AccentColor = ComputeRowAccentColor(m);
             string _ = m.Sub;
             return m;
@@ -615,15 +687,14 @@ namespace PeakCSR
             {
                 _lblEmpty.gameObject.SetActive(empty);
                 _lblEmpty.text = empty
-                    ? (_tab == 0 ? (Zh ? "没有找到符合条件的全服回放" : "No server replays found") : (Zh ? "本地还没有回放" : "No local replays yet"))
+                    ? CsrLoc.T(_tab == 0 ? "replay.lib.empty_server" : "replay.lib.empty_local")
                     : "";
             }
             if (_lblEmptySub != null)
             {
                 _lblEmptySub.gameObject.SetActive(empty);
-                _lblEmptySub.text = !empty ? "" : (_tab == 0
-                    ? (Zh ? "可以按玩家名/SteamID 搜索，或在下方粘贴回放编号直接下载\n打完对局后，上传完成的回放会自动收录到这里" : "Search by player name or SteamID, or paste a match key above.")
-                    : (Zh ? "打完排位赛会自动录制保存在这里\n也可以在上方「导入与导出分享」卡片中导入好友发来的 .pcrep 文件" : "Finished matches are recorded automatically. Import .pcrep files above."));
+                _lblEmptySub.text = !empty ? "" : CsrLoc.T(
+                    _tab == 0 ? "replay.lib.empty_server_sub" : "replay.lib.empty_local_sub");
             }
             FillVisibleRows();
 
@@ -632,8 +703,8 @@ namespace PeakCSR
             if (_summaryLabel != null)
             {
                 _summaryLabel.text = _tab == 0
-                    ? (Zh ? ("共 " + _items.Count + " 场公开回放") : (_items.Count + " public replays"))
-                    : (Zh ? ("本地 " + ReplayLocalLibrary.Items.Count + " 场  ·  待上传 " + pending + " 条") : ("Local " + ReplayLocalLibrary.Items.Count + "  ·  Pending " + pending));
+                    ? CsrLoc.T("replay.lib.summary_server", _items.Count)
+                    : CsrLoc.T("replay.lib.summary_local", ReplayLocalLibrary.Items.Count, pending);
             }
         }
 
@@ -647,8 +718,10 @@ namespace PeakCSR
                 if (dataIdx < 0 || dataIdx >= _items.Count) continue;
                 RowModel m = _items[dataIdx];
                 string next = m.IsRemote
-                    ? PairTitle(m.Remote.Player1SteamId, m.Remote.Player1Name, m.Remote.Player2SteamId, m.Remote.Player2Name, m.Remote.DisplayTitle)
-                    : PairTitle(m.Local.Player1SteamId, m.Local.Player1Name, m.Local.Player2SteamId, m.Local.Player2Name, m.Local.DisplayTitle);
+                    ? PairTitle(m.Remote.Player1SteamId, m.Remote.Player1Name, m.Remote.Player2SteamId, m.Remote.Player2Name, m.Remote.DisplayTitle, m.Remote.Complete)
+                        + "   ·   " + ModeTagSuffix(m.Remote.Format, m.Remote.Ascent, m.Remote.Playstyle)
+                    : PairTitle(m.Local.Player1SteamId, m.Local.Player1Name, m.Local.Player2SteamId, m.Local.Player2Name, m.Local.DisplayTitle, m.Local.TrackCount >= 2)
+                        + "   ·   " + ModeTagSuffix(m.Local.Format, m.Local.Ascent, m.Local.Playstyle);
                 if (!string.Equals(next, m.DisplayTitle, StringComparison.Ordinal))
                 {
                     m.DisplayTitle = next;
@@ -679,14 +752,14 @@ namespace PeakCSR
             NativeUiFactory.Place(bar.rectTransform, 8f, 10f, 6f, CardH - 20f);
             w.AccentBar = bar;
 
-            w.Title = UiKit.CreateText(cardBg.rectTransform, "Title", "", 19f, PeakWindowStyle.Heading, 26f, 8f, 720f, 28f);
-            w.Sub = UiKit.CreateText(cardBg.rectTransform, "Sub", "", 14f, PeakWindowStyle.TextMuted, 26f, 40f, 740f, 24f);
+            w.Title = UiKit.CreateText(cardBg.rectTransform, "Title", "", 18f, PeakWindowStyle.Heading, 26f, 8f, 820f, 28f);
+            w.Sub = UiKit.CreateText(cardBg.rectTransform, "Sub", "", 14f, PeakWindowStyle.TextMuted, 26f, 40f, 820f, 24f);
 
             // 使用右侧锚点排布按钮 (anchor = (1, 0.5)), 与列表实际宽度解耦, 永不错位
-            w.BtnDelete = CreateRightPill(cardBg.rectTransform, "Delete", 0f, 76f, Zh ? "删除" : "Delete", () => OnRowButtonAt(w, 3));
-            w.BtnRight = CreateRightPill(cardBg.rectTransform, "Export", 86f, 76f, Zh ? "导出" : "Export", () => OnRowButtonAt(w, 2));
+            w.BtnDelete = CreateRightPill(cardBg.rectTransform, "Delete", 0f, 76f, CsrLoc.T("replay.lib.btn_delete"), () => OnRowButtonAt(w, 3));
+            w.BtnRight = CreateRightPill(cardBg.rectTransform, "Export", 86f, 76f, CsrLoc.T("replay.lib.btn_export"), () => OnRowButtonAt(w, 2));
             w.BtnMid = CreateRightPill(cardBg.rectTransform, "Mid", 172f, 98f, "", () => OnRowButtonAt(w, 1));
-            w.BtnPlay = CreateRightPill(cardBg.rectTransform, "Play", 280f, 110f, Zh ? "观看" : "Watch", () => OnRowButtonAt(w, 0));
+            w.BtnPlay = CreateRightPill(cardBg.rectTransform, "Play", 280f, 110f, CsrLoc.T("replay.lib.btn_watch"), () => OnRowButtonAt(w, 0));
             // 播放主按钮略微加宽到 112: 右锚点 x 从右边距起算
             PlaceRightPill(w.BtnPlay, 282f, 110f);
             CacheWidgetRefs(w);
@@ -772,9 +845,9 @@ namespace PeakCSR
                 {
                     bool completeLocal = ReplayLocalLibrary.HasCompleteLocal(m.Remote.MatchKey);
                     bool hasLocal = !completeLocal && ReplayLocalLibrary.Find(m.Remote.MatchKey) != null;
-                    SetTextIfChanged(w.TxtPlay, completeLocal ? (Zh ? "直接观看" : "Play Local") : (hasLocal ? (Zh ? "补齐观看" : "Update") : (Zh ? "观看" : "Watch")));
+                    SetTextIfChanged(w.TxtPlay, completeLocal ? CsrLoc.T("replay.lib.btn_play_local") : (hasLocal ? CsrLoc.T("replay.lib.btn_update_watch") : CsrLoc.T("replay.lib.btn_watch")));
                     SetColorIfChanged(w.ImgPlay, PeakWindowStyle.Positive);
-                    SetTextIfChanged(w.TxtMid, completeLocal ? (Zh ? "已下载" : "Cached") : (hasLocal ? (Zh ? "补双轨" : "Get 2nd") : (Zh ? "仅下载" : "Download")));
+                    SetTextIfChanged(w.TxtMid, completeLocal ? CsrLoc.T("replay.lib.btn_cached") : (hasLocal ? CsrLoc.T("replay.lib.btn_get_2nd") : CsrLoc.T("replay.lib.btn_download_only")));
                     SetColorIfChanged(w.ImgMid, completeLocal ? PeakWindowStyle.Pill : PeakWindowStyle.PillIdle);
                     if (!w.AppliedMidOn) { w.BtnMid.gameObject.SetActive(true); w.AppliedMidOn = true; }
                     if (w.AppliedRightOn) { w.BtnRight.gameObject.SetActive(false); w.AppliedRightOn = false; }
@@ -782,13 +855,13 @@ namespace PeakCSR
                 }
                 else
                 {
-                    SetTextIfChanged(w.TxtPlay, Zh ? "观看" : "Watch");
+                    SetTextIfChanged(w.TxtPlay, CsrLoc.T("replay.lib.btn_watch"));
                     SetColorIfChanged(w.ImgPlay, PeakWindowStyle.Positive);
-                    SetTextIfChanged(w.TxtMid, m.Local.Favorite ? (Zh ? "已收藏" : "Saved") : (Zh ? "收藏" : "Save"));
+                    SetTextIfChanged(w.TxtMid, m.Local.Favorite ? CsrLoc.T("replay.lib.btn_favorited") : CsrLoc.T("replay.lib.btn_favorite"));
                     SetColorIfChanged(w.ImgMid, m.Local.Favorite ? PeakWindowStyle.Gold : PeakWindowStyle.PillIdle);
-                    SetTextIfChanged(w.TxtRight, Zh ? "导出" : "Export");
+                    SetTextIfChanged(w.TxtRight, CsrLoc.T("replay.lib.btn_export"));
                     SetColorIfChanged(w.ImgRight, PeakWindowStyle.PillIdle);
-                    SetTextIfChanged(w.TxtDelete, Zh ? "删除" : "Delete");
+                    SetTextIfChanged(w.TxtDelete, CsrLoc.T("replay.lib.btn_delete"));
                     SetColorIfChanged(w.ImgDelete, PeakWindowStyle.Danger);
                     if (!w.AppliedMidOn) { w.BtnMid.gameObject.SetActive(true); w.AppliedMidOn = true; }
                     if (!w.AppliedRightOn) { w.BtnRight.gameObject.SetActive(true); w.AppliedRightOn = true; }
@@ -815,7 +888,7 @@ namespace PeakCSR
                     bool oldFav = m.Local.Favorite;
                     ReplayLocalLibrary.SetFavorite(m.Local, !oldFav);
                     RebuildLocalRows();
-                    SetStatus(!oldFav ? (Zh ? "已加入收藏，不会被自动清理" : "Favorited against auto-cleanup") : (Zh ? "已取消收藏" : "Removed from favorites"), false);
+                    SetStatus(!oldFav ? CsrLoc.T("replay.lib.fav_added") : CsrLoc.T("replay.lib.fav_removed"), false);
                 }
             }
             else if (buttonIndex == 2 && !m.IsRemote)
@@ -823,7 +896,7 @@ namespace PeakCSR
                 string exported = ReplayLocalLibrary.ExportEntryToFile(m.Local);
                 if (exported != null)
                 {
-                    SetStatus((Zh ? "已导出回放包：" : "Exported: ") + exported, false);
+                    SetStatus(CsrLoc.T("replay.lib.exported", exported), false);
                     OpenFolder(ReplayLocalLibrary.ExportDir, false);
                 }
             }
@@ -832,13 +905,12 @@ namespace PeakCSR
                 string label = m.Local.DisplayTitle;
                 string mk = m.Local.MatchKey;
                 PeakCsrPrompt.Confirm(
-                    Zh ? ("确定要从本地删除这场回放吗？\n" + label + " (" + mk + ")")
-                       : ("Delete this local replay?\n" + label + " (" + mk + ")"),
+                    CsrLoc.T("replay.lib.confirm_delete", label, mk),
                     () =>
                     {
                         ReplayLocalLibrary.Delete(m.Local);
                         RebuildLocalRows();
-                        SetStatus((Zh ? "已删除本地回放 " : "Deleted local replay ") + mk, false);
+                        SetStatus(CsrLoc.T("replay.lib.deleted", mk), false);
                     });
             }
         }
@@ -848,12 +920,12 @@ namespace PeakCSR
             if (!m.IsRemote)
             {
                 ReplayPackage pkg = LoadPackageFromEntry(m.Local);
-                if (pkg == null) { SetStatus(Zh ? "本地回放文件读取失败或已损坏，请尝试删除后重新下载。" : "Local replay file is missing or corrupted.", true); return; }
+                if (pkg == null) { SetStatus(CsrLoc.T("replay.lib.corrupted"), true); return; }
                 CloseInternal();
                 if (PcsrMenuWindow.Instance != null && PcsrMenuWindow.Instance.IsOpen) PcsrMenuWindow.Instance.Close();
                 ReplayPlaybackService.StartReplay(pkg);
                 if (!string.IsNullOrEmpty(ReplayPlaybackService.LastLaunchError))
-                    PeakCsrPrompt.Info(Zh ? "无法开始回放" : "Cannot Play Replay", ReplayPlaybackService.LastLaunchError);
+                    PeakCsrPrompt.Info(CsrLoc.T("replay.lib.launch_fail_title"), CsrLoc.LocalizeStored(ReplayPlaybackService.LastLaunchError));
                 return;
             }
 
@@ -867,7 +939,7 @@ namespace PeakCSR
                     if (PcsrMenuWindow.Instance != null && PcsrMenuWindow.Instance.IsOpen) PcsrMenuWindow.Instance.Close();
                     ReplayPlaybackService.StartReplay(pkg);
                     if (!string.IsNullOrEmpty(ReplayPlaybackService.LastLaunchError))
-                        PeakCsrPrompt.Info(Zh ? "无法开始回放" : "Cannot Play Replay", ReplayPlaybackService.LastLaunchError);
+                        PeakCsrPrompt.Info(CsrLoc.T("replay.lib.launch_fail_title"), CsrLoc.LocalizeStored(ReplayPlaybackService.LastLaunchError));
                     return;
                 }
             }
@@ -876,29 +948,33 @@ namespace PeakCSR
 
         private void DownloadThenOptionalPlay(ReplayServerClient.RemoteEntry r, bool playAfter)
         {
-            if (string.IsNullOrEmpty(r.MatchKey)) { SetStatus(Zh ? "回放编号为空" : "Empty match key", true); return; }
-            SetStatus((Zh ? "正在下载回放 " : "Downloading replay ") + r.DisplayTitle + " ...", false);
+            if (string.IsNullOrEmpty(r.MatchKey)) { SetStatus(CsrLoc.T("replay.lib.empty_key"), true); return; }
+            SetStatus(CsrLoc.T("replay.lib.downloading", r.DisplayTitle), false);
             StartCoroutine(ReplayServerClient.DownloadAndCache(r.MatchKey, (ok, entry, err) =>
             {
                 if (!ok)
                 {
-                    SetStatus((Zh ? "下载失败：" : "Download failed: ") + err, true);
+                    SetStatus(CsrLoc.T("replay.lib.download_fail", CsrLoc.LocalizeStored(err)), true);
                     if (_tab == 1) RebuildLocalRows();
                     return;
                 }
+                r.Downloads++;
+                foreach (var m in _items)
+                    if (m.IsRemote && string.Equals(m.Remote.MatchKey, r.MatchKey, StringComparison.OrdinalIgnoreCase))
+                        m.CachedSub = null;
                 if (playAfter && entry != null)
                 {
                     ReplayPackage pkg = LoadPackageFromEntry(entry);
-                    if (pkg == null) { SetStatus(Zh ? "下载后的回放包读取失败" : "Downloaded package unreadable", true); return; }
+                    if (pkg == null) { SetStatus(CsrLoc.T("replay.lib.pkg_unreadable"), true); return; }
                     CloseInternal();
                     if (PcsrMenuWindow.Instance != null && PcsrMenuWindow.Instance.IsOpen) PcsrMenuWindow.Instance.Close();
                     ReplayPlaybackService.StartReplay(pkg);
                     if (!string.IsNullOrEmpty(ReplayPlaybackService.LastLaunchError))
-                        PeakCsrPrompt.Info(Zh ? "无法开始回放" : "Cannot Play Replay", ReplayPlaybackService.LastLaunchError);
+                        PeakCsrPrompt.Info(CsrLoc.T("replay.lib.launch_fail_title"), CsrLoc.LocalizeStored(ReplayPlaybackService.LastLaunchError));
                 }
                 else
                 {
-                    SetStatus((Zh ? "已下载到本地回放库：" : "Saved to local library: ") + r.DisplayTitle, false);
+                    SetStatus(CsrLoc.T("replay.lib.saved_local", r.DisplayTitle), false);
                     if (_tab == 0) FillVisibleRows();
                     if (_tab == 1) RebuildLocalRows();
                     RefreshTabsAndBadges();
@@ -911,7 +987,7 @@ namespace PeakCSR
             string mk = _matchKeyInput != null && _matchKeyInput.text != null ? _matchKeyInput.text.Trim().ToUpperInvariant() : "";
             if (mk.Length < 4 || mk.IndexOf('|') < 0)
             {
-                SetStatus(Zh ? "请输入有效的「房号|种子」编号（可在网站战报详情页点击「复制回放编号」获取）。" : "Enter a valid ROOM|SEED match key.", true);
+                SetStatus(CsrLoc.T("replay.lib.invalid_key"), true);
                 return;
             }
             DownloadThenOptionalPlay(new ReplayServerClient.RemoteEntry { MatchKey = mk, TotalBytes = 1024 * 1024 }, true);
@@ -922,13 +998,13 @@ namespace PeakCSR
             try
             {
                 string p = _filePathInput != null && _filePathInput.text != null ? _filePathInput.text.Trim().Trim('"') : "";
-                if (p.Length == 0 || !File.Exists(p)) { SetStatus((Zh ? "找不到该文件：" : "File not found: ") + p, true); return; }
+                if (p.Length == 0 || !File.Exists(p)) { SetStatus(CsrLoc.T("replay.lib.file_not_found", p), true); return; }
                 ReplayLocalLibrary.Entry e = ReplayLocalLibrary.ImportFromFile(p);
                 _filePathInput.text = "";
-                SetStatus((Zh ? "导入成功并已加入收藏保护：" : "Imported & favorited: ") + e.DisplayTitle, false);
+                SetStatus(CsrLoc.T("replay.lib.imported_ok", e.DisplayTitle), false);
                 SwitchTab(1);
             }
-            catch (Exception ex) { SetStatus((Zh ? "导入失败：" : "Import failed: ") + ex.Message, true); }
+            catch (Exception ex) { SetStatus(CsrLoc.T("replay.lib.import_fail", ex.Message), true); }
         }
 
         private void BatchImportFolder()
@@ -938,13 +1014,14 @@ namespace PeakCSR
             int n = ReplayLocalLibrary.ImportFromDirectory(out string err);
             if (n > 0)
             {
-                SetStatus((Zh ? ("成功导入 " + n + " 个回放文件！") : ("Imported " + n + " replay files!")) + (err != null ? ("  (" + err + ")") : ""), false);
+                string okText = CsrLoc.T("replay.lib.import_batch_ok", n);
+                SetStatus(err != null ? okText + "  (" + err + ")" : okText, false);
             }
             else
             {
                 SetStatus(err != null
-                    ? (Zh ? "导入失败：" : "Import error: ") + err
-                    : (Zh ? "import 目录里还没有 .pcrep 文件，已为你打开该目录。" : "No .pcrep files in import folder yet — opening it now."), err != null);
+                    ? CsrLoc.T("replay.lib.import_fail", err)
+                    : CsrLoc.T("replay.lib.import_empty"), err != null);
             }
             OpenFolder(dir, false);
             SwitchTab(1);
@@ -954,15 +1031,12 @@ namespace PeakCSR
         {
             ReplayUploadQueue.DrainNow();
             RefreshTabsAndBadges();
-            SetStatus((Zh ? "已触发补传队列，当前待上传 " : "Upload pump triggered. Pending items: ") + ReplayUploadQueue.PendingCount + (Zh ? " 条半轨。" : " half-track(s)."), false);
+            SetStatus(CsrLoc.T("replay.lib.upload_pump", ReplayUploadQueue.PendingCount), false);
         }
 
         private void OnHelpClicked()
         {
-            string msg = Zh
-                ? "【观看操作】\nSpace 暂停/继续   ·   Tab 切换跟随的选手   ·   F 附着视角 / 自由飞行切换   ·   H 隐藏/显示控制条\n滚轮推拉 0~80m 视距（0 视距即第一人称）   ·   右键拖动环视   ·   ←/→ 快退快进 5 秒   ·   Esc 退出回放\n自由飞行：W/S 沿视线方向移动（抬头按 W 即上升）   ·   Q/E 或 Ctrl 升降\n\n【怎么拿到双人完整回放】\n每场排位由两名玩家各自录制并上传半轨，服务器会自动按「房号|种子」配对。若只显示 1 人视角，说明另一人尚未上传，稍后再下载补齐即可。本地只存了半轨时点击「补齐观看」或「补双轨」即可合并第二人视角。\n\n【回放文件分享】\n「导出」会在本地库 export 目录生成 .pcrep 文件，直接发给好友，好友在上方输入路径导入或丢进 import 目录批量导入即可离线观看。"
-                : "[Controls]\nSpace Pause · Tab Switch racer · F Attach/Free cam · H Toggle bar · Scroll 0-80m zoom (0 = 1st person) · Right-drag Look · Left/Right Arrows ±5s · Esc Exit\nFree fly: W/S move along view direction · Q/E or Ctrl up/down\n\n[Two-player Tracks]\nEach racer uploads their own half-track, paired by ROOM|SEED. If only 1 POV is listed, the other player hasn't uploaded yet. Use 'Get 2nd' later to merge it.\n\n[Sharing .pcrep]\nExport saves a .pcrep file in your export folder. Share it with friends — they can paste the path or drop it into the import folder.";
-            PeakCsrPrompt.Info(Zh ? "回放库使用说明" : "Replay Library Guide", msg);
+            PeakCsrPrompt.Info(CsrLoc.T("replay.lib.help_title"), CsrLoc.T("replay.lib.help_msg"));
         }
 
         private static void OpenFolder(string path, bool createOnly)
@@ -995,8 +1069,10 @@ namespace PeakCSR
 
         private void SetStatus(string text, bool isError)
         {
+            _lastStatusText = text ?? "";
+            _lastStatusError = isError;
             if (_statusLabel == null) return;
-            _statusLabel.text = text;
+            _statusLabel.text = text ?? "";
             _statusLabel.color = isError ? new Color(0.73f, 0.196f, 0.176f, 1f) : PeakWindowStyle.TextMuted;
         }
 
