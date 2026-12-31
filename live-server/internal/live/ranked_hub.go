@@ -115,7 +115,7 @@ func copyInt64Ptr(v *int64) *int64 {
 }
 
 func (p *rankedParticipant) toJSON() rankedParticipantJSON {
-	return rankedParticipantJSON{
+	out := rankedParticipantJSON{
 		SteamID:       p.steamID,
 		PlayerName:    p.name,
 		State:         p.state,
@@ -135,6 +135,10 @@ func (p *rankedParticipant) toJSON() rankedParticipantJSON {
 		BackpackSlots: copyIntPtr(p.backpackSlot),
 		Pack:          p.pack,
 	}
+	if !p.lastSeen.IsZero() {
+		out.LastSeenAt = p.lastSeen.UnixMilli()
+	}
+	return out
 }
 
 type rankedPlacedItem struct {
@@ -160,9 +164,13 @@ type rankedConn struct {
 }
 
 func (c *rankedConn) close() {
+	c.closeWithReason("server_close")
+}
+
+func (c *rankedConn) closeWithReason(reason string) {
 	c.closeOnce.Do(func() {
 		close(c.closed)
-		_ = c.ws.Close()
+		_ = c.ws.CloseWithReason(reason)
 	})
 }
 
@@ -174,7 +182,7 @@ func (c *rankedConn) trySendText(b []byte) {
 	case c.send <- wsOutMsg{text: b}:
 	case <-c.closed:
 	default:
-		go c.close()
+		go c.closeWithReason("queue_full_slow_consumer")
 	}
 }
 
@@ -186,7 +194,7 @@ func (c *rankedConn) trySendBinary(b []byte) {
 	case c.send <- wsOutMsg{binary: b}:
 	case <-c.closed:
 	default:
-		go c.close()
+		go c.closeWithReason("queue_full_slow_consumer")
 	}
 }
 
@@ -303,7 +311,7 @@ func (r *rankedRoom) markRemovedLocked(p *rankedParticipant, now time.Time) {
 		// 给 writeLoop 留一点时间把已入队的 kicked 帧发出去再断连
 		go func(conn *rankedConn) {
 			time.Sleep(300 * time.Millisecond)
-			conn.close()
+			conn.closeWithReason("participant_removed_leave_or_kick")
 		}(c)
 	}
 }
@@ -692,7 +700,7 @@ func (h *RankedHub) removeRoomLocked(r *rankedRoom) {
 	}
 	r.conns = make(map[string]*rankedConn)
 	for _, c := range conns {
-		go c.close()
+		go c.closeWithReason("room_removed_or_hub_closed")
 	}
 }
 
@@ -1003,7 +1011,8 @@ func (h *RankedHub) CreateRoom(req *rankedRequest, now time.Time) (string, []byt
 		levelIndex:        req.LevelIndex,
 		ascent:            clampInt(req.Ascent, -1, 8),
 		route:             clampInt(req.Route, 0, 16),
-		maxPlayers:        clampInt(req.MaxPlayers, 1, 32),
+		// PCSR VPS 只托管 1v1 对局房，无论客户端传什么人数上限一律固定为 2 (观战人数不受此限)
+		maxPlayers:        2,
 		autoStart:         req.AutoStart,
 		ghostsVisible:     req.GhostsVisible,
 		secretSeed:        req.SecretSeed,
@@ -1527,12 +1536,8 @@ func (h *RankedHub) UpdateConfig(code, steamID string, raw map[string]json.RawMe
 				r.route = clampInt(n, 0, 16)
 			}
 		}
-		if v, ok := raw["maxPlayers"]; ok {
-			var n int
-			if json.Unmarshal(v, &n) == nil {
-				r.maxPlayers = clampInt(n, 1, 32)
-			}
-		}
+		// 魔数 1v1 房人数上限恒为 2，忽略外部把 maxPlayers 改成多人的请求
+		r.maxPlayers = 2
 		if v, ok := raw["autoEndMs"]; ok {
 			var n int
 			if json.Unmarshal(v, &n) == nil && isPcsrMagic(n) {
@@ -1671,7 +1676,7 @@ func (h *RankedHub) AttachLive(code, steamID, name string, ws *wsConn) (*rankedC
 		return nil, errNotFound
 	}
 	if old := r.conns[steamID]; old != nil {
-		go old.close()
+		go old.closeWithReason("replaced_by_new_connection_same_steam")
 	}
 	if name != "" && p.name == "" {
 		p.name = sanitizeDisplayName(name)
