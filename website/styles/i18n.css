@@ -1,0 +1,161 @@
+/* 语言切换按钮与 EN 模式排版降噪 */
+
+/* 跳页/找名次表单：站内样式错误提示，替代浏览器原生校验气泡 */
+.lb-jump-form {
+  flex-wrap: wrap;
+}
+.lb-jump-form input[aria-invalid="true"] {
+  border-color: var(--loss);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--loss) 16%, transparent);
+}
+.lb-jump-error.field-error {
+  flex: 0 0 100%;
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.lang-toggle {
+  min-height: 42px;
+  padding: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 180ms ease-out, background-color 180ms ease-out;
+}
+.lang-toggle:hover {
+  border-color: var(--accent);
+  background: var(--inset-hi);
+  color: var(--ink);
+}
+.lang-toggle .lang-opt {
+  min-width: 26px;
+  padding: 6px 7px;
+  border-radius: 999px;
+  text-align: center;
+  transition: background-color 160ms ease-out, color 160ms ease-out;
+}
+.lang-toggle .lang-opt[data-lang-opt="zh"] {
+  font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.lang-toggle .lang-opt.is-active {
+  background: var(--paper);
+  color: var(--accent-hi);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .18);
+}
+:root[data-theme="light"] .lang-toggle .lang-opt.is-active {
+  background: #fff;
+  color: var(--band);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, .12);
+}
+
+/* EN 模式下中文标题旁原有的英文眉题/英文角标会变成重复信息，收起以保持干净层级 */
+:root[data-lang="en"] .section-heading .eyebrow,
+:root[data-lang="en"] .page-masthead .eyebrow,
+:root[data-lang="en"] .chart-head .eyebrow,
+:root[data-lang="en"] .stat-tag,
+:root[data-lang="en"] .pass-head .field.wide > span {
+  display: none;
+}
+
+/* 战报结局胶囊在英文短词下收紧留白，避免在双栏窄列挤压 */
+:root[data-lang="en"] .mcard-reason {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+/* 排行行副信息略收紧字距，保持单行可读 */
+:root[data-lang="en"] .rank-player small {
+  font-size: 10.5px;
+  letter-spacing: -.01em;
+}
+
+/* 下载页底部插画说明避免长英文挤压折行 */
+:root[data-lang="en"] .dl-hero-art-caption {
+  flex-wrap: nowrap;
+  gap: 10px;
+  font-size: 10.5px;
+}
+:root[data-lang="en"] .dl-hero-art-caption span:first-child {
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+/* PB 卡片标题中的 Ascent 胶囊避免被假定的紧凑宽度截断 */
+:root[data-lang="en"] .pb-caption-grade .grade-pill {
+  overflow: visible;
+}
+:root[data-lang="en"] .pb-caption-grade .grade-label {
+  white-space: nowrap;
+}
+:root[data-lang="en"] h1,
+:root[data-lang="en"] h2,
+:root[data-lang="en"] h3 {
+  letter-spacing: -.01em;
+}
+
+/* 宽屏下给英文表头留足列宽 */
+@media (min-width: 1001px) {
+  :root[data-lang="en"] .rank-labels,
+  :root[data-lang="en"] .rank-row {
+    grid-template-columns: 48px minmax(180px, 1.55fr) minmax(92px, .75fr) 76px minmax(96px, .85fr) minmax(112px, .95fr) minmax(92px, .85fr);
+    gap: 10px;
+  }
+  :root[data-lang="en"] .rank-labels span:nth-child(n+3),
+  :root[data-lang="en"] .sr-labels span:nth-child(n+3),
+  :root[data-lang="en"] .pb-table-head span:nth-child(n+2) {
+    letter-spacing: .03em;
+  }
+}
+
+@media (min-width: 701px) {
+  :root[data-lang="en"] .sr-labels:not(.is-bpt),
+  :root[data-lang="en"] .sr-row:not(.is-bpt) {
+    grid-template-columns: 50px minmax(140px, 1.4fr) minmax(110px, .9fr) minmax(130px, 1fr);
+  }
+  :root[data-lang="en"] .pb-table-head,
+  :root[data-lang="en"] .pb-row {
+    grid-template-columns: minmax(96px, 1.05fr) minmax(104px, .95fr) minmax(118px, 1.05fr) minmax(104px, .95fr) minmax(118px, 1.05fr);
+  }
+}
+
+:root[data-lang="en"] .podium-modes,
+:root[data-lang="en"] .rank-player small {
+  letter-spacing: -.02em;
+}
+:root[data-lang="en"] .live-bag-tag,
+:root[data-lang="en"] .live-inv-label {
+  font-size: 10px;
+}
+
+@media (max-width: 700px) {
+  :root[data-lang="en"] .hero-metric-name {
+    white-space: normal;
+    line-height: 1.35;
+    min-height: 27px;
+  }
+  .header-actions {
+    margin-left: auto;
+    gap: 6px;
+  }
+  .theme-toggle { padding: 7px 11px; }
+  .theme-toggle-label { display: none; }
+  .lang-toggle { min-height: 40px; padding: 3px; }
+  .lang-toggle .lang-opt { min-width: 24px; padding: 6px 6px; font-size: 10.5px; }
+}
