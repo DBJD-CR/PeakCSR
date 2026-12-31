@@ -51,6 +51,7 @@ namespace PeakCSR
 
         private void OnLanguageChanged()
         {
+            LocalizedTextBinder.RefreshAll();
             if (_open && _data != null) RenderFull(false);
         }
 
