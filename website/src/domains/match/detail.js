@@ -372,9 +372,11 @@ async function hydrateReplayTier(root, meta) {
   if (st && st.ok) {
     tier.dataset.replayFound = "1";
     const tracks = Number(st.tracks || 1);
+    const downloads = Math.max(0, Number(st.downloads || 0));
     const sizeMb = Math.max(0.01, Number(st.bytes || 0) / (1024 * 1024)).toFixed(2);
     const dlUrl = `/dl/replays/download?matchKey=${encodeURIComponent(mk)}`;
-    pill.outerHTML = `<a class="info-cap cap-t3 cap-action replay-download-btn" href="${esc(dlUrl)}" download data-tip="下载本局 ${tracks >= 2 ? "双人完整" : "单视角"} 幽灵回放包（约 ${sizeMb} MB）。下载后在模组 F10 → 回放库 → 导入该文件观看；也可直接点右侧复制编号在模组内一键在线观看。">${icon("download") || "⬇"}<span>下载回放${tracks >= 2 ? "" : "(单视角)"}</span></a>`;
+    const dlLabel = downloads > 0 ? `下载回放 · ${downloads} 次` : `下载回放${tracks >= 2 ? "" : "(单视角)"}`;
+    pill.outerHTML = `<a class="info-cap cap-t3 cap-action replay-download-btn" href="${esc(dlUrl)}" download data-tip="下载本局 ${tracks >= 2 ? "双人完整" : "单视角"} 幽灵回放包（约 ${sizeMb} MB，已下载 ${downloads} 次）。下载后在模组 F10 → 回放库 → 导入该文件观看；也可直接点右侧复制编号在模组内一键在线观看。">${icon("download") || "⬇"}<span>${esc(dlLabel)}</span></a>`;
   } else {
     tier.dataset.replayFound = "0";
     pill.textContent = "回放未收录 / 整理中";
