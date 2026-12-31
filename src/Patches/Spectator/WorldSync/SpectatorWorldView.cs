@@ -286,6 +286,15 @@ namespace PeakCSR
             return Worlds.TryGetValue(focusSlot, out sw) && sw != null ? (byte)(sw.AmuletBits & 0xFF) : (byte)0;
         }
 
+        // 选手当前是否处于骸骨之书骷髅形态 (回放 ownerSlot=轨道索引, 实时观战 ownerSlot=选手槽位; 2s 保活刷新)
+        public static bool IsPlayerSkeleton(byte slot)
+        {
+            if (slot == 255) return false;
+            SlotWorld sw;
+            return Worlds.TryGetValue(slot, out sw) && sw != null
+                && (sw.FxFlags & SpectatorWorldProtocol.FxFlagSkeleton) != 0;
+        }
+
         public static void TryGetFocusFx(byte focusSlot, out byte fxFlags, out float blindRemain, out float age)
         {
             fxFlags = 0; blindRemain = 0f; age = 999f;
