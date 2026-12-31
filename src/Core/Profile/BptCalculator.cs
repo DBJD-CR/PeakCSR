@@ -122,7 +122,7 @@ namespace PeakCSR
             System.Text.StringBuilder sb = new System.Text.StringBuilder();
             for (int c = 0; c < candidates.Length; c++)
             {
-                if (c > 0) sb.Append(chinese ? " 或 " : " or ");
+                if (c > 0) sb.Append(CsrLoc.T("win.pbb.rule_or"));
                 int[] path = candidates[c];
                 for (int s = 0; s < path.Length; s++)
                 {
