@@ -66,7 +66,7 @@ namespace PeakCSR
         public static void Postfix(NativeTimerPanel __instance)
         {
             if (!ReplayPlaybackService.Active || __instance == null) return;
-            if (SpectatorNoUi.NoUiEnabled && SpectatorNoUi.HideTopUi) return;
+            if (SpectatorNoUi.ShouldHideTop) return;
             try
             {
                 if (_panelField == null) _panelField = AccessTools.Field(typeof(NativeTimerPanel), "_panel");
@@ -148,13 +148,7 @@ namespace PeakCSR
             if (__instance == null) return;
             try
             {
-                if (ReplayPlaybackService.Active && SpectatorNoUi.NoUiEnabled && SpectatorNoUi.HideTopUi)
-                {
-                    if (_panelField == null) _panelField = AccessTools.Field(typeof(RaceHudOverlay), "_panel");
-                    RectTransform hiddenRt = _panelField != null ? _panelField.GetValue(__instance) as RectTransform : null;
-                    if (hiddenRt != null && hiddenRt.gameObject.activeSelf) hiddenRt.gameObject.SetActive(false);
-                    return;
-                }
+                if (ReplayPlaybackService.Active && SpectatorNoUi.ShouldHideTop) return;
 
                 if (!ReplayPlaybackService.Active)
                 {
