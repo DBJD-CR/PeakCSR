@@ -323,7 +323,9 @@ PCSR 采用与原版 `PEAK RANKED` 完全一致的原生视觉语言（蓝白标
 | 观战设置 | `[Spectator]` | `PlacementShowAll` | `false` | 同时显示全部选手的放置物：开启后全场显示并按选手轻微混色区分 |
 | 观战设置 | `[Spectator]` | `NumbHudMask` | `true` | 同步麻木状态屏蔽：被跟随选手处于麻木时隐藏原生体力条并显示蘑菇幻觉层 |
 | 观战设置 | `[Spectator]` | `BlindWhiteout` | `false` | 同步致盲白光效果：被跟随选手被致盲时在第一人称附着视角显示白光遮罩（自动受游戏光敏保护减弱） |
-| 回放设置 | `[Replay]` | `DefogEnabled` | `true` | 回放去雾：回放期间持续清除遮挡远景的浓雾与远山幻影；关闭可保留原生雾效 |
+| 观战设置 | `[Spectator]` | `NoUi` | `false` | 无 UI 模式：观战与回放时隐藏左下原生状态条与右下道具栏/背包（回放隐藏控制条后的小字提示也一并隐藏） |
+| 观战设置 | `[Spectator]` | `NoUiHideTop` | `true` | 无 UI 时同时隐藏计时卡与状态同步：无 UI 开启时连左上计时卡和右上状态同步面板一起隐藏 |
+| 回放设置 | `[Replay]` | `DefogEnabled` | `true` | 回放去雾：开启时持续清除浓雾与远山幻影；关闭时保留原生雾效，并同步跟随选手所在群系与开营火后的去雾状态 |
 | 全服聊天室 | `[ChatRoom]` | `EnableGlobalChat` | `true` | 连接全服公共聊天室，在主菜单或对局中均可与全服玩家实时聊天 |
 | 全服聊天室 | `[ChatRoom]` | `EnableGlobalChatSfx` | `true` | 大厅他人发言和高光播报播放提示音 |
 | 全服聊天室 | `[ChatRoom]` | `EnableGlobalHighlightDisplay` | `true` | 在全服频道显示高光播报 |
