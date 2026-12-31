@@ -116,6 +116,17 @@ namespace PeakCSR
                 return;
             }
 
+            // 若异常主要由 Live WS 断开引起, 但本机到房间服务的 HTTP 仍在正常 200 返回, 不确认掉线
+            if (IsOnlyLiveSocketDownButHttpAlive(session))
+            {
+                if (session.ConnectivityDownSince >= 0f)
+                {
+                    PcsrLog.LogInfo("[PeakCSR] 本机对局 WS 仍在重连，但 HTTP 通道保持正常，撤销本机掉线计时。");
+                }
+                session.ConnectivityDownSince = -1f;
+                return;
+            }
+
             if (session.ConnectivityDownSince < 0f)
             {
                 session.ConnectivityDownSince = Time.realtimeSinceStartup;
@@ -126,12 +137,9 @@ namespace PeakCSR
             if (Time.realtimeSinceStartup - session.ConnectivityDownSince < MatchSession.ConnectivityDownGraceSeconds) return;
             if (session.DisconnectConfirmed) return;
 
-            // 断线确认: 先冻结胜负判定并进入观察窗
-            // 不在这一刻直接作废, 是因为网络瞬断十几秒后恢复的情况很常见,
-            // 一断就作废会把本来能打完的好局白白扔掉; 观察窗到期仍未恢复才真正作废
+            // 断线确认: 先冻结胜负判定并进入观察窗 (注意此刻并未作废, 文案必须明确告知"暂未作废")
             session.DisconnectConfirmed = true;
             PcsrLog.LogWarning("[PeakCSR] 本机连接中断超过 " + MatchSession.ConnectivityDownGraceSeconds + "s，冻结胜负判定并进入观察窗。");
-            _gw.PushSystemChat(CsrLoc.T("chat.void.announced"));
             BeginDisconnectObservation(session, "local connection lost");
         }
 
@@ -166,7 +174,23 @@ namespace PeakCSR
                 liveOk = false;
             }
 
+            // Live WS 重连期间, 只要本机到 VPS 的 HTTP 快照/进度上报仍在正常 200 返回,
+            // 就不视为"本机掉线" (避免 HTTP 走代理畅通而 WS 直连被掐时把正常对局误判作废)
+            if (!liveOk && IsLocalHttpChannelAlive()) liveOk = true;
             return photonOk && liveOk;
+        }
+
+        private bool IsOnlyLiveSocketDownButHttpAlive(MatchSession session)
+        {
+            if (!session.EnteredMatchSceneOnce || session.State != CsMatchState.Running) return false;
+            if (!PhotonConnectivityProbe.IsPhotonHealthy()) return false;
+            if (_gw.LiveConnected) return false;
+            return IsLocalHttpChannelAlive();
+        }
+
+        private static bool IsLocalHttpChannelAlive()
+        {
+            return PcsrRelayFailover.IsLocalHttpFresh();
         }
 
         // ===== VOID 协议补发 =====
@@ -388,6 +412,15 @@ namespace PeakCSR
             }
 
             // 已确认对手掉线: 冻结胜负判定并进入观察窗
+            // 若对手在服务端快照里的 HTTP 最后活跃时间仍很新鲜, 说明对手只是 WS 重连中, 无需进入冻结观察窗
+            if (IsLocalHttpChannelAlive() && PcsrRelayFailover.IsOpponentHttpActive(session.OpponentSteamId))
+            {
+                session.OpponentHeartbeatStaleSince = -1f;
+                session.OpponentHeartbeatStaleProbeCount = 0;
+                PcsrLog.LogInfo("[PeakCSR] 对手实时 WS 心跳停滞，但服务端确认对手 HTTP 仍活跃，暂不判对手掉线。");
+                return;
+            }
+
             session.DisconnectConfirmed = true;
             PcsrLog.LogWarning("[PeakCSR] 对手实时心跳与 PING 通道同时停滞超过"
                 + MatchSession.OpponentHeartbeatStaleSeconds
@@ -471,9 +504,39 @@ namespace PeakCSR
             session.DisconnectObserveUntil = Time.realtimeSinceStartup + MatchSession.DisconnectObserveSeconds;
             // 内部 reason 码保持英文便于排查, 播报时再转成中文
             session.DisconnectReason = reason ?? "";
-            session.StatusMessage = CsrLoc.T("status.reconnecting", Mathf.CeilToInt(MatchSession.DisconnectObserveSeconds));
+            int secs = Mathf.CeilToInt(MatchSession.DisconnectObserveSeconds);
+            bool httpAlive = IsLocalHttpChannelAlive();
+
+            if (string.Equals(reason, "local connection lost", StringComparison.Ordinal))
+            {
+                session.ObservingWithHttpAlive = httpAlive;
+                if (httpAlive)
+                {
+                    session.StatusMessage = CsrLoc.T("status.reconnecting.ws_only", secs);
+                    _gw.PushSystemChat(CsrLoc.T("chat.void.observing_local_ws_only", secs));
+                }
+                else
+                {
+                    session.StatusMessage = CsrLoc.T("status.reconnecting", secs);
+                    _gw.PushSystemChat(CsrLoc.T("chat.void.observing_local", secs));
+                }
+            }
+            else if (!string.IsNullOrEmpty(reason) && reason.StartsWith("opponent ", StringComparison.OrdinalIgnoreCase))
+            {
+                session.ObservingWithHttpAlive = false;
+                session.StatusMessage = CsrLoc.T("status.reconnecting.opp", secs);
+                _gw.PushSystemChat(CsrLoc.T("chat.void.observing_opp", secs));
+            }
+            else
+            {
+                session.ObservingWithHttpAlive = false;
+                session.StatusMessage = CsrLoc.T("status.reconnecting", secs);
+                _gw.PushSystemChat(CsrLoc.T("chat.void.observing_generic",
+                    PlayerFacingReason.Describe(session.DisconnectReason), secs));
+            }
+
             PcsrLog.LogWarning("[PeakCSR] 对局连接疑似中断 (" + PlayerFacingReason.Describe(session.DisconnectReason)
-                + ")，进入 " + MatchSession.DisconnectObserveSeconds + " 秒观察窗，暂不结算。");
+                + ")，进入 " + secs + " 秒观察窗（暂未作废），httpAlive=" + httpAlive + "。");
             session.Notify();
         }
 
@@ -536,11 +599,19 @@ namespace PeakCSR
             if (!IsLocalConnectivityHealthy(session)) return false;
 
             // 本机健康 + 服务端快照存在都不足以证明对端还在
-            // 必须拿到对端自己的实时证据, 否则不放行
-            if (!HasOpponentLivenessEvidence(session)) return false;
+            // 必须拿到对端自己的实时证据 (WS 心跳 / 协议包 / 服务端确认的对手 HTTP 活跃时间), 否则不放行
+            if (!HasOpponentLivenessEvidence(session))
+            {
+                // 对手 HTTP 仍活跃时, 若只是 WS 未恢复, 不撤销观察窗以免误判,
+                // 但在观察窗尚未到期前持续重试 (TickDisconnectObserver 每帧都在跑)
+                return false;
+            }
 
-            // 反复撤销说明对端其实一直不在, 不能无限循环, 直接放行给到期判定
-            if (session.DisconnectRecoverCount >= MatchSession.MaxDisconnectRecovers)
+            // 反复撤销说明对端其实一直不在, 不能无限循环, 直接放行给到期判定;
+            // 例外: 由服务端 lastSeenAt 确认双方 HTTP 均存活的恢复属于硬证据, 不计入虚假恢复次数
+            bool confirmedByHttpLiveness = !_gw.LiveConnected && IsLocalHttpChannelAlive()
+                && PcsrRelayFailover.IsOpponentHttpActive(session.OpponentSteamId);
+            if (!confirmedByHttpLiveness && session.DisconnectRecoverCount >= MatchSession.MaxDisconnectRecovers)
             {
                 PcsrLog.LogWarning("[PeakCSR] 观察窗已撤销 " + session.DisconnectRecoverCount
                     + " 次仍反复中断，不再撤销，交由观察窗到期收场。");
@@ -550,10 +621,12 @@ namespace PeakCSR
             session.ObservingDisconnect = false;
             session.ObservationNeedsLiveEvidence = false;
             session.DisconnectReason = "";
-            session.DisconnectRecoverCount++;
+            if (!confirmedByHttpLiveness) session.DisconnectRecoverCount++;
+            bool viaHttpOnly = !_gw.LiveConnected;
             ClearDisconnectFreeze(session);
             PcsrLog.LogInfo("[PeakCSR] 观察窗内连接已恢复，继续对局，不做任何结算。");
-            _gw.PushSystemChat(CsrLoc.T("chat.void.recovered"));
+            _gw.PushSystemChat(CsrLoc.T(viaHttpOnly ? "chat.void.recovered_ws_http" : "chat.void.recovered"));
+            session.Notify();
             return true;
         }
 
@@ -572,8 +645,23 @@ namespace PeakCSR
             PhotonConnectivityProbe.OpponentSlotState slot =
                 PhotonConnectivityProbe.ProbeOpponentSlot(session.OpponentSteamId);
             if (IsHeartbeatFreshWithSlot(session, slot)) return true;
-            return session.OpponentLastPacketAt > 0f
-                && Time.realtimeSinceStartup - session.OpponentLastPacketAt < MatchSession.OpponentPingStaleSeconds;
+            if (session.OpponentLastPacketAt > 0f
+                && Time.realtimeSinceStartup - session.OpponentLastPacketAt < MatchSession.OpponentPingStaleSeconds)
+            {
+                return true;
+            }
+            // HTTP 交叉验证: 服务端快照 lastSeenAt 显示对手仍在活跃 (进程活着只是 WS 没重连回来),
+            // 且本机 HTTP 也通畅时允许恢复, 避免双方 HTTP 均正常却因 WS 互连不上而观察窗到期作废
+            if (session.DisconnectReason != null
+                && (session.DisconnectReason.StartsWith("local connection lost", StringComparison.Ordinal)
+                    || session.DisconnectReason.StartsWith("opponent heartbeat stale", StringComparison.Ordinal))
+                && IsLocalHttpChannelAlive()
+                && PcsrRelayFailover.IsOpponentHttpActive(session.OpponentSteamId))
+            {
+                PcsrLog.LogInfo("[PeakCSR] 双方实时 WS 仍在重连，但服务端快照确认对手 HTTP 仍活跃，撤销观察窗继续对局。");
+                return true;
+            }
+            return false;
         }
 
         public void TickDisconnectObserver(MatchSession session)
@@ -598,7 +686,11 @@ namespace PeakCSR
 
             if (Time.realtimeSinceStartup < session.DisconnectObserveUntil)
             {
-                session.StatusMessage = CsrLoc.T("status.reconnecting", Mathf.CeilToInt(session.DisconnectObserveUntil - Time.realtimeSinceStartup));
+                int left = Mathf.CeilToInt(session.DisconnectObserveUntil - Time.realtimeSinceStartup);
+                string statusKey = !string.IsNullOrEmpty(session.DisconnectReason) && session.DisconnectReason.StartsWith("opponent ", StringComparison.OrdinalIgnoreCase)
+                    ? "status.reconnecting.opp"
+                    : (session.ObservingWithHttpAlive && !_gw.LiveConnected ? "status.reconnecting.ws_only" : "status.reconnecting");
+                session.StatusMessage = CsrLoc.T(statusKey, left);
                 return;
             }
 
@@ -618,16 +710,19 @@ namespace PeakCSR
             }
 
             PcsrLog.LogWarning("[PeakCSR] 观察窗到期仍未恢复，按本机掉线处理（落后超门槛判负，其余作废）。");
-            _gw.PushSystemChat(CsrLoc.T("chat.void.announced"));
+            string reasonLabel = PlayerFacingReason.Describe(session.DisconnectReason);
+            if (string.IsNullOrEmpty(reasonLabel)) reasonLabel = CsrLoc.T("error.connection_lost");
+            _gw.PushSystemChat(CsrLoc.T("chat.void.expired_disconnect", Mathf.RoundToInt(MatchSession.DisconnectObserveSeconds), reasonLabel));
             PcsrSfx.Play(PcsrSfxId.Disconnect);
             _owner.Settlement.ConcludeDisconnect(session,
-                CsrLoc.T("status.void_disconnect", PlayerFacingReason.Describe(session.DisconnectReason)), true,
+                CsrLoc.T("status.void_disconnect", reasonLabel), true,
                 string.IsNullOrEmpty(session.DisconnectReason) ? "disconnect" : "disconnect_" + session.DisconnectReason);
         }
         private bool IsRecoveryEvidenced(MatchSession session)
         {
             if (!session.ObservationNeedsLiveEvidence) return true;
             if (session.LiveEverConnected || _gw.LiveConnected) return true;
+            if (IsLocalHttpChannelAlive()) return true;
             // 观察窗内收到过对手的实时包: 这条证据比 socket 标志更硬
             return session.OpponentLastPacketAt > 0f
                 && Time.realtimeSinceStartup - session.OpponentLastPacketAt < MatchSession.OpponentPingStaleSeconds;

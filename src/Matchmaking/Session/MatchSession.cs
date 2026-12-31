@@ -22,9 +22,14 @@ namespace PeakCSR
         // LoadingLevel 卡死超时: 超时后主动提示并允许重试
         public const float LoadingWatchdogSeconds = 45f;
         // 断线观察窗: race 消失/连接中断后先观察这么久, 期间不判负
-        public const float DisconnectObserveSeconds = 30f;
-        // 本机连接异常持续这么久才确认掉线, 避开 socket 1~2 秒的重连抖动
-        public const float ConnectivityDownGraceSeconds = 8f;
+        // 60s 覆盖跨境链路常见的 30~60s 间歇性阻断窗口, 避免一次链路抖动就把对局作废
+        public const float DisconnectObserveSeconds = 60f;
+        // 本机连接异常持续这么久才确认掉线, 避开 socket 瞬断重连抖动
+        public const float ConnectivityDownGraceSeconds = 25f;
+        // 本机 HTTP 轮询/上报仍新鲜成功时, 不因其 WebSocket 重连而判"本机连接异常"
+        public const float LocalHttpAliveGraceSeconds = 20f;
+        // 观察窗内对手无实时心跳但服务端快照仍显示对手 HTTP 活跃时, 允许撤销观察窗继续对局
+        public const float OpponentHttpAliveWindowSeconds = 25f;
         // 本机连接状态轮询间隔
         public const float ConnectivityCheckIntervalSeconds = 1f;
         // 存活探测 (PING) 发送间隔: 开赛前用来确认对手真的还挂在实时通道上
@@ -351,6 +356,8 @@ namespace PeakCSR
         // 本局是否成功连上过实时通道: 从没连上就不拿它的断线当信号
         public bool LiveEverConnected;
         public float ConnectivityDownSince = -1f;
+        // 进入观察窗时本机 HTTP 是否仍存活 (仅 Live WS 异常): 影响恢复文案展示
+        public bool ObservingWithHttpAlive;
         public float NextConnectivityCheck;
         // 当前观察阶段与其进入时间, 用于阶段切换后的静默期
         public CsMatchState WatchedPhase = CsMatchState.Idle;
