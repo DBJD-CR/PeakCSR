@@ -616,6 +616,14 @@ namespace PeakCSR
                         delegate { return plugin.SpectatorBlindWhiteout != null && plugin.SpectatorBlindWhiteout.Value; },
                         delegate (bool v) { if (plugin.SpectatorBlindWhiteout != null) plugin.SpectatorBlindWhiteout.Value = v; });
 
+                    g.Toggle(CsrLoc.T("handbook.set.spec.noui.title"), CsrLoc.T("handbook.set.spec.noui.desc"),
+                        delegate { return plugin.SpectatorNoUi != null && plugin.SpectatorNoUi.Value; },
+                        delegate (bool v) { if (plugin.SpectatorNoUi != null) plugin.SpectatorNoUi.Value = v; });
+
+                    g.Toggle(CsrLoc.T("handbook.set.spec.nouitop.title"), CsrLoc.T("handbook.set.spec.nouitop.desc"),
+                        delegate { return plugin.SpectatorNoUiHideTop == null || plugin.SpectatorNoUiHideTop.Value; },
+                        delegate (bool v) { if (plugin.SpectatorNoUiHideTop != null) plugin.SpectatorNoUiHideTop.Value = v; });
+
                     g.Toggle(CsrLoc.T("handbook.set.replay.defog.title"), CsrLoc.T("handbook.set.replay.defog.desc"),
                         delegate { return plugin.ReplayDefogEnabled == null || plugin.ReplayDefogEnabled.Value; },
                         delegate (bool v) { if (plugin.ReplayDefogEnabled != null) plugin.ReplayDefogEnabled.Value = v; });
