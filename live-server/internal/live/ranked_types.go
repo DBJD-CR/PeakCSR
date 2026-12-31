@@ -69,6 +69,8 @@ type rankedParticipantJSON struct {
 	BackpackType   *int     `json:"backpackType,omitempty"`
 	BackpackSlots  *int     `json:"backpackSlots,omitempty"`
 	Pack           []int    `json:"pack,omitempty"`
+	// LastSeenAt: 该参与者最近一次 HTTP/WS 活跃的服务端 Unix 毫秒时间, 供客户端在 WS 抖动时交叉验证对手是否仍在线
+	LastSeenAt     int64    `json:"lastSeenAt,omitempty"`
 	HiddenProgress bool     `json:"-"`
 }
 
