@@ -624,17 +624,9 @@ namespace PeakCSR
 
         private static string DescribeExploitKinds(string kinds)
         {
-            string[] parts = kinds.Split('+');
-            List<string> labels = new List<string>();
-            for (int i = 0; i < parts.Length; i++)
-            {
-                string p = parts[i];
-                if (string.IsNullOrEmpty(p)) continue;
-                string key = "exploit.kind." + p;
-                string localized = CsrLoc.T(key);
-                labels.Add(localized != key ? localized : p);
-            }
-            return labels.Count > 0 ? string.Join(CsrLoc.T("hl.list.separator"), labels.ToArray()) : kinds;
+            // 与战报/档案的漏洞名共用同一套 IntegrityReasonLabels 文案, 避免同一漏洞两种叫法
+            if (string.IsNullOrWhiteSpace(kinds)) return "";
+            return IntegrityReasonLabels.DescribeList(kinds, "+", CsrLoc.Current == CsrLanguage.ZhCn);
         }
 
         private const int StreakEndMin = 5;
