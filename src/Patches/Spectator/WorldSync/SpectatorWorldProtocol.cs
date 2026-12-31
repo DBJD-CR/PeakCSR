@@ -24,7 +24,10 @@ namespace PeakCSR
         public const byte KindCannon = 0x05;      // C 类: 玩家摆出的童子军大炮
         public const byte KindAntiSphere = 0x06;  // C 类: 反重力炮打出的反重力球
         public const byte KindLuggage = 0x07;     // 原生设施: 该选手世界里已开启的行李箱 (id = 场景 PhotonView ViewID)
-        public const byte KindPlayerFx = 0x08;    // 选手级状态: 致盲/麻木/护符光环 (id 固定 0)
+        public const byte KindPlayerFx = 0x08;    // 选手级状态: 麻木/致盲/骷髅形态/护符光环 (id 固定 0)
+        public const byte FxFlagNumb = 0x01;
+        public const byte FxFlagBlind = 0x02;
+        public const byte FxFlagSkeleton = 0x04;  // 骸骨之书骷髅形态: flags bit2
         public const byte KindProp = 0x09;        // 静态放置设施: 绳锚 (RopeAnchor) / 锤入岩钉等纯外观 prefab
         public const byte KindHook = 0x0A;        // 救援钩爪 (RescueHook) 拉拽中的钩爪链 (startPos + endPos)
         public const byte KindBalloon = 0x0B;     // 选手身上绑的气球 (TiedBalloon 位置 + 颜色索引)
