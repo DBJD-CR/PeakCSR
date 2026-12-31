@@ -49,6 +49,8 @@ namespace PeakCSR
         public BepInEx.Configuration.ConfigEntry<bool> SpectatorPlacementShowAll;
         public BepInEx.Configuration.ConfigEntry<bool> SpectatorNumbHudMask;
         public BepInEx.Configuration.ConfigEntry<bool> SpectatorBlindWhiteout;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorNoUi;
+        public BepInEx.Configuration.ConfigEntry<bool> SpectatorNoUiHideTop;
         public BepInEx.Configuration.ConfigEntry<bool> ReplayDefogEnabled;
 
 #if PCSR_DEV
@@ -92,6 +94,8 @@ namespace PeakCSR
             SpectatorPlacementShowAll = _config.SpectatorPlacementShowAll;
             SpectatorNumbHudMask = _config.SpectatorNumbHudMask;
             SpectatorBlindWhiteout = _config.SpectatorBlindWhiteout;
+            SpectatorNoUi = _config.SpectatorNoUi;
+            SpectatorNoUiHideTop = _config.SpectatorNoUiHideTop;
             ReplayDefogEnabled = _config.ReplayDefogEnabled;
 #if PCSR_DEV
             LogWindowAutoOpen = _config.LogWindowAutoOpen;
@@ -209,6 +213,8 @@ namespace PeakCSR
             go.AddComponent<ReplayRecorderDriver>();
             // 房间归属路由宿主: Join/Spectate 未知房号探测 + 原版大厅双源合并协程宿主
             go.AddComponent<RankedRoomRouteHost>();
+            // 实时中继健康度与备用直连中转自动切换驱动
+            PcsrRelayFailoverDriver.Ensure(go);
             LiveChatChannelController.TryApplyOutsideRaceConfigOnce();
             chatSvc.OnServerAnnounce += delegate (string title, string msg, bool sound, float dur)
             {
