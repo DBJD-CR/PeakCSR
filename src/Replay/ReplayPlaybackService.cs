@@ -239,7 +239,7 @@ namespace PeakCSR
             LastLaunchError = "";
             if (pkg == null || pkg.Tracks.Count == 0)
             {
-                LastLaunchError = "回放包为空或不含有效轨道";
+                LastLaunchError = CsrLoc.T("replay.err.empty_pkg");
                 PcsrLog.LogWarning("[PeakCSR] " + LastLaunchError);
                 return;
             }
@@ -268,7 +268,7 @@ namespace PeakCSR
             }
             catch (Exception ex)
             {
-                LastLaunchError = "从文件启动回放失败: " + ex.Message;
+                LastLaunchError = CsrLoc.T("replay.err.file_launch", ex.Message);
                 PcsrLog.LogWarning("[PeakCSR] " + LastLaunchError);
             }
         }
@@ -293,7 +293,7 @@ namespace PeakCSR
             _pkg = ReplayPackage.Merge(new[] { pkg });
             if (_pkg.Tracks.Count == 0)
             {
-                LastLaunchError = "合并后无有效回放轨道";
+                LastLaunchError = CsrLoc.T("replay.err.merged_empty");
                 _preparing = false;
                 yield break;
             }
@@ -348,7 +348,7 @@ namespace PeakCSR
                 && !string.Equals(meta.MapSetHash, MapCatalog.MapSetHash, StringComparison.OrdinalIgnoreCase);
             if (mapSetMismatch || (meta.LevelIndex > 0 && !MapCatalog.IsSlotAuthentic(meta.LevelIndex)))
             {
-                LastLaunchError = "该回放地图集与当前游戏版本不一致 (跨版本地图槽位已变化)，为保证轨迹对齐已停止加载。";
+                LastLaunchError = CsrLoc.T("replay.err.mapset_mismatch");
                 PcsrLog.LogWarning("[PeakCSR] " + LastLaunchError);
                 _preparing = false;
                 yield break;
@@ -394,7 +394,7 @@ namespace PeakCSR
             RankedGameLauncher.ForceLevelIndex(meta.LevelIndex);
             if (!RankedRunGate.SelectForReplay(meta.LevelIndex))
             {
-                LastLaunchError = "地图槽位校验拒绝回放: " + RankedRunGate.LastRefusal;
+                LastLaunchError = CsrLoc.T("replay.err.slot_refused", RankedRunGate.LastRefusal);
                 PcsrLog.LogWarning("[PeakCSR] " + LastLaunchError);
                 RankedGameLauncher.ClearForcedLevel();
                 _preparing = false;
@@ -409,7 +409,7 @@ namespace PeakCSR
             }
             if (!hasMainPage)
             {
-                LastLaunchError = "未找到主菜单场景实例，无法启动离线回放地图";
+                LastLaunchError = CsrLoc.T("replay.err.no_main_menu");
                 PcsrLog.LogWarning("[PeakCSR] " + LastLaunchError);
                 RankedRunGate.Disarm();
                 RankedGameLauncher.ClearForcedLevel();
@@ -440,7 +440,7 @@ namespace PeakCSR
             if (!ready || token != _sessionToken || !SceneManager.GetActiveScene().name.StartsWith("Level_", StringComparison.Ordinal))
             {
                 PcsrLog.LogWarning("[PeakCSR] 回放加载地图超时或已取消。");
-                LastLaunchError = "回放地图加载超时";
+                LastLaunchError = CsrLoc.T("replay.err.map_timeout");
                 StopAndExit(true);
                 yield break;
             }
@@ -608,7 +608,26 @@ namespace PeakCSR
             SpectatorWorldView.ReplayElapsedSeconds = ElapsedSeconds;
             SpectatorWorldView.ShowAllPlacementsOverride = _showAllWorld;
             SpectatorWorldView.SetReplayFocus(_attached ? (byte)Mathf.Clamp(_focusIndex, 0, 1) : (byte)255, _attached);
+            ApplySkeletonVisualsLate();
             ApplyReplayFogLateLock();
+        }
+
+        private void ApplySkeletonVisualsLate()
+        {
+            try
+            {
+                SpectatorSkeletonVisual.PruneIfNeeded();
+                for (int i = 0; i < _actors.Count; i++)
+                {
+                    GhostActor a = _actors[i];
+                    if (a.Model == null || a.Model.Root == null) continue;
+                    bool bodyOnly = i == _focusIndex && _attached && _followDistance < 1.4f;
+                    byte slot = (byte)Mathf.Clamp(a.SlotIndex, 0, 1);
+                    SpectatorSkeletonVisual.ApplyGhost(a.Model.Root, a.Model,
+                        SpectatorWorldView.IsPlayerSkeleton(slot), bodyOnly);
+                }
+            }
+            catch { }
         }
 
         private RaceInfo _syntheticRace;
@@ -811,11 +830,12 @@ namespace PeakCSR
             }
 
             bool rightHeld = Input.GetMouseButton(1);
-            bool middleHeld = Input.GetMouseButton(2);
             bool uiCursorFree = IsUiCursorMode;
+            bool fpAutoFollow = _attached && _followDistance < 0.05f && SpectatorFollowZoom.FirstPersonLookEnabled;
 
-            // 只有按住右键/中键环视、或在锁光标的自由飞行下才转视角; 自由光标解锁期间绝不偷转视角
-            if (!uiCursorFree && (rightHeld || middleHeld || !_attached))
+            // 非第一人称 (及自由飞行) 下光标锁定时鼠标自由转动, 无需按住右键/中键;
+            // 第一人称默认跟随选手视角, 按住右键仍可临时环视; 解锁光标点 UI 时不偷转视角
+            if (!uiCursorFree && (!fpAutoFollow || rightHeld))
             {
                 float mx = Input.GetAxisRaw("Mouse X");
                 float my = Input.GetAxisRaw("Mouse Y");
@@ -823,7 +843,28 @@ namespace PeakCSR
                 _camPitch = Mathf.Clamp(_camPitch - my * 2.2f, -89f, 89f);
             }
 
+            // 右键单击: 复位到当前跟随选手的朝向 (第一人称同时重置平滑锚点)
+            if (!uiCursorFree && Input.GetMouseButtonDown(1))
+            {
+                ResetViewAngle();
+            }
+
             ApplyReplayCursorState(uiCursorFree);
+        }
+
+        private void ResetViewAngle()
+        {
+            _fpAnchorReady = false;
+            GhostActor focus = (_focusIndex >= 0 && _focusIndex < _actors.Count) ? _actors[_focusIndex] : null;
+            if (focus != null)
+            {
+                _camYaw = focus.CurrentYawDeg;
+                _camPitch = Mathf.Clamp(-focus.CurrentPitchDeg, -89f, 89f);
+            }
+            else
+            {
+                _camPitch = 0f;
+            }
         }
 
         // 自由光标在按住 Alt (点击底部进度条/按钮)、确认弹窗/其他窗口/聊天打开时开启; 平时锁定隐藏杜绝中心光标闪烁
@@ -880,8 +921,6 @@ namespace PeakCSR
             }
         }
 
-        private bool _attachedMouseLook { get { return _attached && (Input.GetMouseButton(1) || (_followDistance >= 0.05f && Input.GetMouseButton(2))); } }
-
         private static bool IsPointerOverBar()
         {
             RectTransform bar = ReplayHudOverlay.BarRect;
@@ -904,7 +943,7 @@ namespace PeakCSR
             bool wasPaused = _paused;
             _paused = true;
             PeakCsrPrompt.Confirm(
-                "确定要退出当前回放吗？",
+                CsrLoc.T("replay.err.confirm_exit"),
                 () =>
                 {
                     _confirmExitPending = false;
@@ -1375,6 +1414,7 @@ namespace PeakCSR
             {
                 if (want)
                 {
+                    ReplayNativeFogSync.Reset();
                     _hazards.Suppress();
                     _hazards.SuppressLate();
                     _defogApplied = true;
@@ -1386,32 +1426,7 @@ namespace PeakCSR
                         _defogApplied = false;
                         _hazards.Restore();
                     }
-                    ApplyNativeFogStableBaseline();
                 }
-            }
-            catch { }
-        }
-
-        // 原生雾效模式: 每帧固定写入同一组基准参数 (不再调用 0.5s 周期的 Suppress, 也不让 FogHeight/雾球开关每帧来回跳), 保留自然雾感且不闪烁
-        private void ApplyNativeFogStableBaseline()
-        {
-            try
-            {
-                AmbienceManager am = AmbienceManager.instance;
-                if (am != null)
-                {
-                    float maxFog = am.maxFog;
-                    if (maxFog > 2600f || maxFog < 200f) maxFog = 2000f;
-                    am.maxFog = maxFog;
-                    Shader.SetGlobalFloat("MAXFOG", maxFog);
-                }
-                else if (Shader.GetGlobalFloat("MAXFOG") <= 0f)
-                    Shader.SetGlobalFloat("MAXFOG", 2000f);
-
-                float extraFog = Shader.GetGlobalFloat("EXTRAFOG");
-                if (extraFog < 0.02f) Shader.SetGlobalFloat("EXTRAFOG", 0.06f);
-                if (Shader.GetGlobalFloat("FogHeight") > 800f || Shader.GetGlobalFloat("FogHeight") < -2000f)
-                    Shader.SetGlobalFloat("FogHeight", -100f);
             }
             catch { }
         }
@@ -1428,15 +1443,42 @@ namespace PeakCSR
                     {
                         _defogApplied = false;
                         _hazards.Restore();
-                        // 恢复时还原雾球, 由下方稳定基线固定它, 防止 OrbFogHandler 每帧写回造成闪动
                     }
-                    ApplyNativeFogStableBaseline();
+                    ReplayNativeFogSync.Tick(this);
                     return;
                 }
+                ReplayNativeFogSync.Reset();
                 _hazards.SuppressLate();
                 _defogApplied = true;
             }
             catch { }
+        }
+
+        // 供原生雾同步读取焦点选手的进度点索引与世界位置: 优先按进度点 flags, 打卡记录推进可补齐高点回退场景
+        public bool TryGetFocusProgressPoint(out int progressPointIdx, out Vector3 position)
+        {
+            progressPointIdx = 0;
+            position = Vector3.zero;
+            if (!_running || _actors.Count == 0) return false;
+            int idx = Mathf.Clamp(_focusIndex, 0, _actors.Count - 1);
+            GhostActor a = _actors[idx];
+            if (a == null || a.SampleBuf == null) return false;
+            position = a.SampleBuf.Position;
+            progressPointIdx = Mathf.Max(0, a.SampleBuf.Flags >> 4);
+
+            ReplayTrack t = a.Track;
+            if (t != null && t.Splits != null && t.Splits.Count > 0)
+            {
+                // 已完成的第 k 个打卡点至少说明选手已离开海岸前段, 取两者较大者防止 Flags 进度点滞后
+                int completedSplits = 0;
+                for (int i = 0; i < t.Splits.Count; i++)
+                {
+                    ReplaySplit sp = t.Splits[i];
+                    if (sp != null && ElapsedMs >= sp.CumMs) completedSplits++;
+                }
+                progressPointIdx = Mathf.Max(progressPointIdx, completedSplits);
+            }
+            return true;
         }
 
         // 回放焦点选手的头部世界坐标 (slot 对应轨道下标, 未找到返回 false)
@@ -1628,6 +1670,7 @@ namespace PeakCSR
 
         private void DestroyActors()
         {
+            SpectatorSkeletonVisual.ClearAll();
             foreach (GhostActor a in _actors)
             {
                 if (a.HeldItemObj != null) { Destroy(a.HeldItemObj); a.HeldItemObj = null; }
