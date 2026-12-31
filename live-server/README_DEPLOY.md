@@ -7,7 +7,7 @@
 3. **全服大厅聊天室 + 赛后高光播报 + 管理员秒级喊话**（`/api/chat/*`，WebSocket + HTTP）；
 4. **全服实时在线状态 presence**（`/api/presence*`：纯内存四态互斥聚合 `lobby` 在大厅 / `queued` 匹配中 / `active` 激战中 / `spectating` 观战中，零 D1 写入；5 分钟趋势桶内存聚合 + 本地 JSON 落盘）。
 
-- **VPS 只承接 PCSR 房间**：客户端 `RankedRelayPatch` 只把带 PCSR 魔数（`autoEndMs` 150000~150179 且结构自洽）的房间 HTTP/WS 改道到 `/rp/*`；原版 RANKED 普通 Live Race 房、榜单、积分、成绩上传一律由客户端直连 RANKED 官方，不再消耗 VPS 流量。本服务端二次强制校验：非魔数或结构洞位魔数的建房一律拒绝（`pcsr_room_only`），非 PCSR 房间的辅助接口已移除。`HandleLive` 与状态快照提供权威房间状态，供结算交叉核验使用。
+- **VPS 只承接 PCSR 房间与模组白名单**：客户端 `RankedRelayPatch` 只把带 PCSR 魔数（`autoEndMs` 150000~150179 且结构自洽）的房间 HTTP/WS 改道到 `/rp/*`；原版 RANKED 普通 Live Race 房、榜单、积分、成绩上传一律由客户端直连 RANKED 官方，不再消耗 VPS 流量。本服务端二次强制校验：非魔数或结构洞位魔数的建房一律拒绝（`pcsr_room_only`）。`/ranked/mods/allowlist`（经 `/rp/ranked/mods/allowlist` 访问）由 VPS 直接下发内置白名单（24 条官方对齐 GUID），PCSR 客户端的 `ModAllowlistSourcePatch` 优先拉取自该路径，失败或超时再回退 RANKED 官方接口；其余非 PCSR 房间辅助接口不在 VPS 提供。`HandleLive` 与状态快照提供权威房间状态，供结算交叉核验使用。
 - **赛中遥测与 SSE 绕过 Workers**：赛中进度、体力条、物品栏、分段打卡与 SSE 直播流全在 VPS 内存聚合并扇出；仅当玩家档案未命中或 8 分钟缓存过期时，异步向上游 `PCSR_PROFILE_API_BASE` 请求一次 `/api/profile`（同一 `steamId` 过期后回流会再次触发刷新）。
 - **不暴露房间邀请码**：客户端上报的 `roomCode` 在服务端立刻转为单向 SHA-256 匿名 ID（`m_xxxxxxxxxxxx`），绝不泄露给前端。
 - **严守盲打红线**：协议不含 `seed`、`levelIndex` 或未到达的后续群系路线。
@@ -174,7 +174,7 @@ sudo systemctl reload caddy
 | `PCSR_MAX_CONNS_PER_IP` | `5` | 单 IP 最大并发 SSE 连接数 |
 | `PCSR_RANKED_REQUIRE_KEY` | `true` | 是否校验 RANKED 客户端自带的 `X-API-Key` |
 | `PCSR_PRESENCE_STATE_FILE` | `/var/lib/pcsr-live/presence-trend.json` | 5 分钟在线趋势桶落盘路径（配合 systemd `StateDirectory=pcsr-live` 自动授权给 `www-data`） |
-| `PCSR_CHAT_HISTORY_FILE` | `/var/lib/pcsr-live/chat-history.json` | 全服聊天历史与最大序号 `seq` 落盘路径（15 秒脏数据自动落盘 + 停机 `Close()` 强制落盘，重启自动恢复最近 120 条 7 天内的记录） |
+| `PCSR_CHAT_HISTORY_FILE` | `/var/lib/pcsr-live/chat-history.json` | 全服聊天历史、最大序号 `seq` 与段位晋升永久已播记录（`tier_announced`）落盘路径（15 秒脏数据自动落盘 + 停机 `Close()` 强制落盘，重启自动恢复最近 120 条 7 天内的记录；登山家/夏尔巴晋升每玩家终身只播一次） |
 | `PCSR_TRAFFIC_MONTHLY_GB` | `300` | VPS 月度双向流量套餐总量（GB） |
 | `PCSR_TRAFFIC_RESET_DAY` | `17` | 每月账期重置日（默认 17 号） |
 | `PCSR_TRAFFIC_TZ_OFFSET_HOURS` | `8` | 重置时刻所属时区（默认 UTC+8 北京时间 00:00） |
