@@ -38,7 +38,7 @@ namespace PeakCSR
         // 内置开启, 不外置配置
         public static bool Enabled { get { return true; } }
 
-        public static string Base { get { return ModConfig.DefaultRankedRelayUrl; } }
+        public static string Base { get { return PcsrRelayFailover.ActiveRelayBase; } }
 
         public static string BaseWs
         {
