@@ -32,9 +32,9 @@
 
 | 接口 | 方法 | 说明 |
 | --- | --- | --- |
-| `/dl/replays/upload` | POST (raw bytes) | 客户端赛后上传半轨 `.pcrep`。Query: `matchKey`(房号\|种子)、`steamId`(17位)、`sha256`、`sig`。单轨上限 16MB，严格校验 `matchKey` 与包内房号/种子一致；签名 = `SHA256(steamId\|matchKey\|sha256\|PEAKCSR_CLOUD_V1_2026)` 前 16 hex；同 matchKey 的两名选手自动配成双人局 |
+| `/dl/replays/upload` | POST (raw bytes) | 客户端赛后上传半轨 `.pcrep`。Query: `matchKey`(房号\|种子)、`steamId`(17位)、`sha256`、`sig`。单轨上限 16MB，严格校验 `matchKey` 与包内房号/种子一致，并校验包内 `isPcsr`/`autoEnd` 为本版本 PCSR 魔数、`mp` 人数上限为 2（拒绝非 1v1 魔数房回放）；签名 = `SHA256(steamId\|matchKey\|sha256\|PEAKCSR_CLOUD_V1_2026)` 前 16 hex；同 matchKey 的两名选手自动配成双人局 |
 | `/dl/replays/status` | GET | 查询某 `matchKey` 是否已收录、轨道数与体积，网站详情页「下载回放」按钮用 |
-| `/dl/replays/list` | GET | 全服公开回放列表，支持 `steamId`、`q`（昵称模糊搜索）、`limit` 参数 |
+| `/dl/replays/list` | GET | 全服公开回放列表，支持 `steamId`、`steamIds`（逗号分隔的候选 SteamID，与 `q` 取并集，供 PCSR 昵称解析后搜索）、`q`（Steam 名模糊搜索）、`limit` 参数 |
 | `/dl/replays/download` | GET | 下载指定 `matchKey` 回放：单人时返回 `.pcrep`，双人到齐时返回 zip 包（内嵌两份轨道 + manifest.json），限速/并发/月度预算全生效 |
 | `/dl/replays/keep` | POST | 管理员收藏保护（Header `X-Admin-Token` 需与 `PCSR_ADMIN_TOKEN` 一致；`?matchKey=...&keep=true`），收藏局不会被自动过期清理 |
 
