@@ -43,8 +43,8 @@ namespace PeakCSR
         private RectTransform _bar;
         private Slider _slider;
         private bool _suppressCallback;
-        private TextMeshProUGUI _titleLabel, _timeLabel, _hintLabel, _focusLabel, _segLabel;
-        private Button _playBtn, _focusBtn, _attachBtn, _worldBtn;
+        private TextMeshProUGUI _titleLabel, _timeLabel, _hintLabel, _focusLabel, _segLabel, _hiddenHintLabel;
+        private Button _playBtn, _focusBtn, _attachBtn, _worldBtn, _hideBtn, _exitBtn;
         private Button[] _speedBtns;
         private float _nextRefresh;
         private bool _built;
@@ -95,13 +95,24 @@ namespace PeakCSR
 
         public void HideBar()
         {
+            bool noUi = SpectatorNoUi.NoUiEnabled;
             if (_bar != null) _bar.gameObject.SetActive(false);
             if (_hiddenHintRect != null && _instance != null && ReferenceEquals(this, _instance)
-                && ReplayPlaybackService.Active)
+                && ReplayPlaybackService.Active && !noUi)
             {
                 _hiddenHintRect.gameObject.SetActive(true);
                 _hiddenHintRect.SetAsLastSibling();
             }
+            else if (_hiddenHintRect != null && _hiddenHintRect.gameObject.activeSelf)
+            {
+                _hiddenHintRect.gameObject.SetActive(false);
+            }
+        }
+
+        private void LateUpdate()
+        {
+            if (_hiddenHintRect != null && _hiddenHintRect.gameObject.activeSelf && SpectatorNoUi.NoUiEnabled)
+                _hiddenHintRect.gameObject.SetActive(false);
         }
 
         public void ToggleBar()
@@ -111,8 +122,30 @@ namespace PeakCSR
             else ShowBar();
         }
 
+        private void OnEnable()
+        {
+            CsrLoc.OnLanguageChanged += OnLanguageChanged;
+        }
+
+        private void OnDisable()
+        {
+            CsrLoc.OnLanguageChanged -= OnLanguageChanged;
+        }
+
+        private void OnLanguageChanged()
+        {
+            if (!_built) return;
+            if (_hintLabel != null) _hintLabel.text = CsrLoc.T("replay.hud.hint");
+            if (_hiddenHintLabel != null) _hiddenHintLabel.text = CsrLoc.T("replay.hud.hidden_hint");
+            PeakWindowStyle.SetPillText(_hideBtn, CsrLoc.T("replay.hud.hide"));
+            PeakWindowStyle.SetPillText(_exitBtn, CsrLoc.T("replay.hud.exit"));
+            ReplayPlaybackService svc = ReplayPlaybackService.Instance;
+            if (svc != null && svc.Meta != null) RefreshBarTexts(svc);
+        }
+
         private void OnDestroy()
         {
+            CsrLoc.OnLanguageChanged -= OnLanguageChanged;
             if (ReferenceEquals(_instance, this)) _instance = null;
             if (_hiddenHintRect != null)
             {
@@ -139,7 +172,7 @@ namespace PeakCSR
 
             _titleLabel = MakeText("Title", "", 18f, new Color(0.55f, 0.8f, 1f), 24f, 8f, 1120f, 28f);
             _timeLabel = MakeText("Time", "", 20f, Color.white, 1190f, 8f, 346f, 28f, TextAlignmentOptions.MidlineRight);
-            _hintLabel = MakeText("Hint", "Space 暂停 · Tab 切人 · F 附着/自由飞 · 右键环视 · 按住 Alt 点按钮/进度条 · W/S 飞行 · Q/E 升降 · 滚轮视距 · H 隐藏 · Esc 退出", 13.5f, new Color(0.78f, 0.82f, 0.88f), 24f, 184f, 1512f, 24f);
+            _hintLabel = MakeText("Hint", CsrLoc.T("replay.hud.hint"), 13.5f, new Color(0.78f, 0.82f, 0.88f), 24f, 184f, 1512f, 24f);
             _segLabel = MakeText("SegRoute", "", 14f, Color.white, 24f, 38f, 948f, 24f);
             _segLabel.raycastTarget = false;
             _focusLabel = MakeText("Focus", "", 15f, new Color(1f, 0.85f, 0.35f), 980f, 38f, 556f, 24f, TextAlignmentOptions.MidlineRight);
@@ -163,7 +196,7 @@ namespace PeakCSR
 
             // 按钮行 y=144, 高 32; 上方留出独立图标展示带 (y 66~108)
             float bx = 24f, by = 144f, bh = 32f;
-            _playBtn = MakePill("Play", "暂停", bx, by, 96f, bh, () => ReplayPlaybackService.Instance?.TogglePause()); bx += 106f;
+            _playBtn = MakePill("Play", CsrLoc.T("replay.hud.pause"), bx, by, 96f, bh, () => ReplayPlaybackService.Instance?.TogglePause()); bx += 106f;
             _speedBtns = new Button[5];
             float[] sp = { 0.25f, 0.5f, 1f, 2f, 4f };
             for (int i = 0; i < sp.Length; i++)
@@ -174,15 +207,15 @@ namespace PeakCSR
                 bx += 72f;
             }
             bx += 10f;
-            _focusBtn = MakePill("Focus", "切人 Tab", bx, by, 150f, bh, () => ReplayPlaybackService.Instance?.SwitchFocus()); bx += 160f;
-            _attachBtn = MakePill("Attach", "自由飞 F", bx, by, 124f, bh, () => ReplayPlaybackService.Instance?.ToggleAttach()); bx += 134f;
-            _worldBtn = MakePill("World", "放置物: 跟随者", bx, by, 164f, bh, () => ReplayPlaybackService.Instance?.ToggleShowAllWorld()); bx += 174f;
+            _focusBtn = MakePill("Focus", CsrLoc.T("replay.hud.focus_init"), bx, by, 150f, bh, () => ReplayPlaybackService.Instance?.SwitchFocus()); bx += 160f;
+            _attachBtn = MakePill("Attach", CsrLoc.T("replay.hud.attach_off"), bx, by, 124f, bh, () => ReplayPlaybackService.Instance?.ToggleAttach()); bx += 134f;
+            _worldBtn = MakePill("World", CsrLoc.T("replay.hud.world_focus"), bx, by, 164f, bh, () => ReplayPlaybackService.Instance?.ToggleShowAllWorld()); bx += 174f;
             MakePill("Back5", "-5s", bx, by, 68f, bh, () => ReplayPlaybackService.Instance?.SeekRelative(-5000)); bx += 76f;
             MakePill("Fwd5", "+5s", bx, by, 68f, bh, () => ReplayPlaybackService.Instance?.SeekRelative(5000));
-            MakePill("HideBar", "隐藏 H", 1124f, by, 104f, bh, () => HideBar());
+            _hideBtn = MakePill("HideBar", CsrLoc.T("replay.hud.hide"), 1124f, by, 104f, bh, () => HideBar());
 
-            Button exit = PeakWindowStyle.CreatePill(_bar, "Exit", "退出回放", 1334f, 142f, 202f, 34f, 17f);
-            exit.onClick.AddListener(new UnityAction(() => ReplayPlaybackService.Instance?.RequestExitConfirm()));
+            _exitBtn = PeakWindowStyle.CreatePill(_bar, "Exit", CsrLoc.T("replay.hud.exit"), 1334f, 142f, 202f, 34f, 17f);
+            _exitBtn.onClick.AddListener(new UnityAction(() => ReplayPlaybackService.Instance?.RequestExitConfirm()));
 
             _built = true;
             _bar.gameObject.SetActive(false);
@@ -221,7 +254,8 @@ namespace PeakCSR
         private RectTransform MakeCanvasHint(Transform canvasTransform)
         {
             TextMeshProUGUI t = NativeUiFactory.CreateLabel(canvasTransform, "PCSR_ReplayHiddenHint",
-                "PCSR 回放控制条已隐藏 · 按 H 重新显示", 14f, new Color(0.85f, 0.9f, 0.95f, 0.85f), false, TextAlignmentOptions.Center, true);
+                CsrLoc.T("replay.hud.hidden_hint"), 14f, new Color(0.85f, 0.9f, 0.95f, 0.85f), false, TextAlignmentOptions.Center, true);
+            _hiddenHintLabel = t;
             if (t.font != null && _labelFontMat != null) t.fontSharedMaterial = _labelFontMat;
             RectTransform rt = (RectTransform)t.transform;
             rt.anchorMin = new Vector2(0.5f, 0f);
@@ -262,20 +296,41 @@ namespace PeakCSR
             _suppressCallback = false;
             RefreshTrackDecor(svc);
 
+            RefreshBarTexts(svc);
+        }
+
+        private void RefreshBarTexts(ReplayPlaybackService svc)
+        {
             string p1 = TrackName(0), p2 = TrackName(1);
-            string title = "PCSR 回放 · " + p1 + " vs " + p2 + "   <color=#9EA8B8>" + svc.Meta.InviteCode + " · 种子 " + svc.Meta.Seed + "</color>";
+            var meta = svc.Meta;
+            string ps = meta.Playstyle == (int)PcsrPlaystyle.PureBody ? CsrLoc.T("playstyle.short.purebody") : CsrLoc.T("playstyle.standard");
+            string fmt = meta.Format == (int)PcsrRuleFormat.BiomeSprint ? CsrLoc.T("format.short.sprint")
+                : meta.Format == (int)PcsrRuleFormat.HardcoreAscent4 ? CsrLoc.T("format.short.hardcore")
+                : CsrLoc.T("format.short.standard");
+            string modeTag = ps + " · " + fmt + " · " + MatchNaming.GetAscentShortName(meta.Ascent);
+            string title = CsrLoc.T("replay.hud.title", p1, p2, svc.Meta.InviteCode, svc.Meta.Seed)
+                + "   <color=#FFD56B>" + modeTag + "</color>";
+            _titleLabel.rectTransform.sizeDelta = new Vector2(1240f, 28f);
+            if (_timeLabel != null)
+            {
+                _timeLabel.rectTransform.anchoredPosition = new Vector2(1260f, 8f);
+                _timeLabel.rectTransform.sizeDelta = new Vector2(276f, 28f);
+            }
             if (_titleLabel.text != title) _titleLabel.text = title;
             string timeText = FormatMs(svc.ElapsedMs) + " / " + FormatMs(svc.LengthMs);
             if (_timeLabel.text != timeText) _timeLabel.text = timeText;
 
-            PeakWindowStyle.SetPillText(_playBtn, svc.Paused ? "播放" : "暂停");
+            PeakWindowStyle.SetPillText(_playBtn, svc.Paused ? CsrLoc.T("replay.hud.play") : CsrLoc.T("replay.hud.pause"));
             for (int i = 0; i < _speedBtns.Length; i++)
                 PeakWindowStyle.SetPillSelected(_speedBtns[i], svc.SpeedLabel == SpeedLabelOf(i));
-            PeakWindowStyle.SetPillText(_focusBtn, "跟随: " + (svc.FocusIndex == 0 ? p1 : p2));
-            PeakWindowStyle.SetPillText(_attachBtn, svc.Attached ? "附着中 F" : "自由飞 F");
-            PeakWindowStyle.SetPillText(_worldBtn, svc.ShowAllWorld ? "放置物: 双方" : "放置物: 跟随者");
+            PeakWindowStyle.SetPillText(_focusBtn, CsrLoc.T("replay.hud.focus_follow", svc.FocusIndex == 0 ? p1 : p2));
+            PeakWindowStyle.SetPillText(_attachBtn, svc.Attached ? CsrLoc.T("replay.hud.attach_on") : CsrLoc.T("replay.hud.attach_off"));
+            PeakWindowStyle.SetPillText(_worldBtn, svc.ShowAllWorld ? CsrLoc.T("replay.hud.world_all") : CsrLoc.T("replay.hud.world_focus"));
             string fp = svc.Attached && svc.Tracks.Count > 0 ? FormatMs((long)(svc.Tracks[Mathf.Clamp(svc.FocusIndex, 0, svc.Tracks.Count - 1)].TotalMs)) : "";
-            string focusText = "当前视角: " + (svc.FocusIndex == 0 ? p1 : p2) + (svc.Attached ? (string.IsNullOrEmpty(fp) ? "" : " (时长 " + fp + ")") : " · 自由飞行视角");
+            string suffix = svc.Attached
+                ? (string.IsNullOrEmpty(fp) ? "" : CsrLoc.T("replay.hud.view_duration", fp))
+                : CsrLoc.T("replay.hud.free_look_suffix");
+            string focusText = CsrLoc.T("replay.hud.focus_view", svc.FocusIndex == 0 ? p1 : p2, suffix);
             if (_focusLabel.text != focusText) _focusLabel.text = focusText;
         }
 
@@ -484,7 +539,7 @@ namespace PeakCSR
                 else
                     sb.Append("<color=#7E8896>").Append(label).Append("</color>");
             }
-            if (finished) sb.Append(" <color=#FFD166>[登顶]</color>");
+            if (finished) sb.Append(CsrLoc.T("replay.hud.summit_tag"));
             return sb.ToString();
         }
 
