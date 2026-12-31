@@ -183,7 +183,7 @@ namespace PeakCSR
                 {
                     parts.Add(CsrLoc.T("report.scoring.weight", d.AntiBoostWeight.ToString("F2")));
                 }
-                if (!string.IsNullOrEmpty(d.AntiBoostNote)) parts.Add(d.AntiBoostNote);
+                if (!string.IsNullOrEmpty(d.AntiBoostNote)) parts.Add(CsrLoc.LocalizeStored(d.AntiBoostNote));
                 if (d.IsPlacement) parts.Add(CsrLoc.T("report.scoring.placement"));
             }
             if (d.ModeMultiplier > 0)
@@ -321,9 +321,11 @@ namespace PeakCSR
                 reason = DescribeVoidReason(d.VerifyMethod);
             else
                 reason = DescribeVoidReason(d.LocalDetail);
-            string extra = d.LocalDetail ?? "";
-            // 若本地详细文案与翻译结果差异明显且更具体 (含对手名/比例等), 一并带上
-            if (extra.Length > 0 && extra != reason && extra.IndexOf(':') < 0 && reason.IndexOf(extra, StringComparison.Ordinal) < 0)
+            // 只拼接能被词典重译成当前语言的补充句, 避免归档里的中文旧句混进英文战报(或反之)
+            string rawExtra = d.LocalDetail ?? "";
+            string extra = CsrLoc.LocalizeStored(rawExtra);
+            if (!string.IsNullOrEmpty(extra) && !string.Equals(extra, rawExtra, StringComparison.Ordinal)
+                && extra != reason && reason.IndexOf(extra, StringComparison.Ordinal) < 0)
             {
                 reason += "  |  " + extra;
             }
@@ -335,9 +337,10 @@ namespace PeakCSR
         {
             if (d == null || d.IsVoid) return "";
             string main = DescribeEndReason(d.EndReason, false, d.IWon, d.SelfSummited);
-            string detail = d.LocalDetail ?? "";
-            if (!string.IsNullOrEmpty(detail) && detail.IndexOf(':') < 0 && main.IndexOf(detail, StringComparison.Ordinal) < 0
-                && detail.Length <= 48)
+            string rawDetail = d.LocalDetail ?? "";
+            string detail = CsrLoc.LocalizeStored(rawDetail);
+            if (!string.IsNullOrEmpty(detail) && !string.Equals(detail, rawDetail, StringComparison.Ordinal)
+                && main.IndexOf(detail, StringComparison.Ordinal) < 0)
             {
                 return main + "  (" + detail + ")";
             }
