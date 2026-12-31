@@ -195,6 +195,32 @@ namespace PeakCSR
             }
         }
 
+        // PCSR 1v1 回放资格: 本版本魔数 + MaxPlayers==2 + 活跃选手恰好 2 人 + 与当前房匹配的有效排位会话
+        // 防止带魔数的多人房/非会话房被当成 1v1 录进全服回放库
+        internal static bool IsEligible1v1Match(RaceInfo race, bool forStart, out string reason)
+        {
+            reason = "";
+            if (race == null) { reason = "no_race"; return false; }
+            if (race.AutoEndMs <= 0 || !RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs))
+            { reason = "not_pcsr_magic"; return false; }
+            if (race.MaxPlayers != 2) { reason = "max_players_not_2"; return false; }
+
+            int activeRunners = PcsrLiveRaceGate.CountActiveRunners(race);
+            if (forStart && activeRunners != 2) { reason = "active_runners_not_2"; return false; }
+            if (activeRunners > 2) { reason = "active_runners_gt_2"; return false; }
+
+            MatchCoordinator mc = MatchCoordinator.Instance;
+            MatchSession session = mc != null ? mc.CurrentSession : null;
+            string code = (race.InviteCode ?? "").Trim();
+            if (session == null || session.State == CsMatchState.Idle || code.Length == 0
+                || !string.Equals((session.InviteCode ?? "").Trim(), code, StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "no_matching_session";
+                return false;
+            }
+            return true;
+        }
+
         private void TryStartRecording()
         {
             if (!ReplayConfigFlags.RecordingEnabled) return;
@@ -202,7 +228,7 @@ namespace PeakCSR
             RaceInfo race = rs != null ? rs.CurrentRace : null;
             if (rs == null || race == null || rs.IsSpectator || race.IsSpectatorPlaceholder()) return;
             if (PcsrLiveRaceGate.IsWatchingOthers()) return;
-            if (race.AutoEndMs <= 0 || !RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs)) return;
+            if (!IsEligible1v1Match(race, true, out _)) return;
             if (race.Status != "running" && race.Status != "countdown") return;
 
             RaceTimer rt = RaceTimer.Instance;
@@ -250,6 +276,7 @@ namespace PeakCSR
                 GameVersion = MapCatalog.GameVersion ?? "",
                 MapSetHash = MapCatalog.MapSetHash ?? "",
                 PcsrVersion = Plugin.PluginVersion,
+                MaxPlayers = race.MaxPlayers,
                 AutoEndMs = _autoEndMs,
                 CreatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 CustomRulesJson = race.HasCustomRules && race.CustomRules != null ? race.CustomRules.ToJson().ToString(Formatting.None) : ""
@@ -339,6 +366,14 @@ namespace PeakCSR
                 && string.Equals(race.InviteCode ?? "", _roomCode, StringComparison.OrdinalIgnoreCase)
                 && rs != null && !rs.IsSpectator
                 && (race.Status == "running" || race.Status == "countdown");
+
+            // 录制途中房间变成非 1v1（人数上限被改/活跃选手超 2 人/魔数或会话失效）: 立即丢弃本局轨迹且不入队上传
+            if (!IsEligible1v1Match(race, false, out string invalidReason))
+            {
+                PcsrLog.LogWarning("[PeakCSR] 本局不再满足 PCSR 1v1 条件 (" + invalidReason + ")，丢弃回放轨迹且不上传: " + _meta.MatchKey);
+                StopAndSeal(false, "non_1v1_discarded");
+                return;
+            }
 
             bool runEnded = rt != null && rt.State == TimerState.Finished && _recordedFrameCount > 0;
             bool raceSettledForUs = race != null && (race.Status == "finished" || race.Status == "lobby");
