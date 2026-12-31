@@ -1,5 +1,6 @@
 import { api } from "./core/api.js";
 import { mountThemeToggle } from "./core/theme.js";
+import { mountI18n, currentLangValue, translateString } from "./core/i18n.js";
 import { mountPerforations } from "./core/perforation.js";
 import { mountTooltipSystem } from "./core/tooltip.js";
 import { mountGradeStars } from "./core/grade.js";
@@ -71,7 +72,7 @@ function beginPage(routeName, title, { scrollTop = true } = {}) {
   cleanup = () => {};
   const version = ++renderVersion;
   setActive(routeName);
-  document.title = `${title}｜PeakCSR 天梯`;
+  document.title = currentLangValue() === "en" ? `${translateString(title)} | PeakCSR Ladder` : `${title}｜PeakCSR 天梯`;
   if (scrollTop) window.scrollTo({ top: 0, behavior: "auto" });
   return { version, signal: pageController.signal };
 }
@@ -249,21 +250,44 @@ async function renderLeaderboard(params = new URLSearchParams()) {
       }
     });
 
+    const clearJumpError = (form, input) => {
+      const errEl = form.querySelector(".lb-jump-error");
+      if (errEl) errEl.hidden = true;
+      if (input) input.removeAttribute("aria-invalid");
+    };
+
+    content.addEventListener("input", (event) => {
+      const form = event.target instanceof Element ? event.target.closest("[data-lb-jump]") : null;
+      if (form) clearJumpError(form, form.querySelector("input"));
+    });
+
     content.addEventListener("submit", (event) => {
       const form = event.target instanceof Element ? event.target.closest("[data-lb-jump]") : null;
       if (!form) return;
       event.preventDefault();
       const kind = form.dataset.lbJump;
       const input = form.querySelector("input");
-      const value = Number(input?.value);
-      if (!input || !Number.isFinite(value) || value < 1) return;
-      const total = integer(document.getElementById("lb-total")?.textContent, 0);
+      const errEl = form.querySelector(".lb-jump-error");
+      const raw = String(input?.value || "").trim();
+      const value = Number(raw);
+      const total = Math.max(1, integer(document.getElementById("lb-total")?.textContent, 0));
       const pageCount = Math.max(1, Math.ceil(total / currentLimit));
+      const maxAllowed = kind === "page" ? pageCount : total;
+      if (!input || !raw || !Number.isFinite(value) || value < 1 || value > maxAllowed) {
+        if (errEl) {
+          errEl.textContent = kind === "page" ? `请输入 1–${pageCount} 之间的页码` : `请输入 1–${total} 之间的名次`;
+          errEl.hidden = false;
+        }
+        input?.setAttribute("aria-invalid", "true");
+        input?.focus();
+        return;
+      }
+      clearJumpError(form, input);
       if (kind === "page") {
         const page = clampPage(value, pageCount);
         fetchPage((page - 1) * currentLimit, currentLimit);
       } else {
-        const rank = Math.min(Math.max(1, Math.floor(value)), Math.max(1, total));
+        const rank = Math.min(Math.max(1, Math.floor(value)), total);
         fetchPage(Math.floor((rank - 1) / currentLimit) * currentLimit, currentLimit);
       }
       input.value = "";
@@ -842,7 +866,8 @@ function paintProfile(version) {
   const change = lastElo - firstElo;
   const visibleHistory = filterHistory(latestFirst, historyFilter);
 
-  document.title = `${player.nickname || player.player_name || "玩家档案"}｜PeakCSR 天梯`;
+  const playerTitle = player.nickname || player.player_name || (currentLangValue() === "en" ? "Player Profile" : "玩家档案");
+  document.title = `${playerTitle}${currentLangValue() === "en" ? " | PeakCSR Ladder" : "｜PeakCSR 天梯"}`;
   app.innerHTML = `<a class="text-link back-link profile-back" href="#/players">${icon("back")} 返回玩家名录</a>
     ${profileHero(player, rank)}
     ${accountStatusPanel(player)}
@@ -1067,9 +1092,11 @@ async function renderPresence() {
   const loadPresence = async (manual = false) => {
     if (refreshing || isStale(version)) return;
     refreshing = true;
+    let failed = false;
     const btn = document.getElementById("presence-refresh-btn");
     if (btn && manual) {
       btn.disabled = true;
+      btn.dataset.loading = "1";
       btn.textContent = "刷新中…";
     }
     try {
@@ -1081,6 +1108,7 @@ async function renderPresence() {
       paintPresence(summary, trend);
     } catch (error) {
       if (manual && !isStale(version) && !isAbortError(error)) {
+        failed = true;
         const nextBtn = document.getElementById("presence-refresh-btn");
         if (nextBtn) {
           nextBtn.disabled = false;
@@ -1091,8 +1119,11 @@ async function renderPresence() {
       refreshing = false;
       const nextBtn = document.getElementById("presence-refresh-btn");
       if (manual && nextBtn) {
+        delete nextBtn.dataset.loading;
         nextBtn.disabled = false;
-        if (nextBtn.textContent.includes("刷新中")) nextBtn.innerHTML = `${icon("retry")} 刷新`;
+        if (!failed && document.getElementById("presence-refresh-btn") === nextBtn) {
+          nextBtn.innerHTML = `${icon("retry")} 刷新`;
+        }
       }
     }
   };
@@ -1231,6 +1262,7 @@ window.addEventListener("hashchange", () => {
   if (hasNavigated) app.focus({ preventScroll: true });
   hasNavigated = true;
 });
+mountI18n(document.getElementById("lang-toggle"));
 mountThemeToggle(document.getElementById("theme-toggle"));
 mountTooltipSystem();
 mountPerforations(app);
