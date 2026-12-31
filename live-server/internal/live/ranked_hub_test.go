@@ -440,14 +440,33 @@ func TestRankedHandlerHTTPAndWS(t *testing.T) {
 	defer srv.Close()
 
 	key := "FMP_2024_PEAK_CLIMB_AUTH_v1_7B8C9D2E"
-	// 非 PCSR 房间辅助接口不再由 VPS 提供
+	// 模组白名单由 VPS 下发, 供 PCSR 门禁优先读取
 	resp, err := http.Get(srv.URL + "/ranked/mods/allowlist?key=" + key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var allowBody struct {
+		Mods []struct {
+			Guid string `json:"guid"`
+		} `json:"mods"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&allowBody); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("aux endpoints must not be served on VPS, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK || len(allowBody.Mods) == 0 || allowBody.Mods[0].Guid == "" {
+		t.Fatalf("allowlist must be served on VPS, got %d (%d mods)", resp.StatusCode, len(allowBody.Mods))
+	}
+	// 其余非房间辅助接口仍不由 VPS 提供
+	auxReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/ranked/items/blocklist?key="+key, nil)
+	auxResp, err := http.DefaultClient.Do(auxReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auxResp.Body.Close()
+	if auxResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("other aux endpoints must not be served on VPS, got %d", auxResp.StatusCode)
 	}
 	vreq, _ := http.NewRequest(http.MethodPost, srv.URL+"/ranked/races", strings.NewReader(`{"steamId":"76561198000000001","autoEndMs":0}`))
 	vreq.Header.Set("X-API-Key", key)
@@ -1283,6 +1302,51 @@ func TestRankedCrossRoomSpectateAndRoleSwitchCleanup(t *testing.T) {
 	}
 	if !foundB {
 		t.Fatalf("room B should appear in lobbies")
+	}
+}
+
+func TestRankedRoomMaxPlayersAlwaysTwoForRunners(t *testing.T) {
+	now := time.Now()
+	hub := NewRankedHub()
+	defer hub.Close()
+
+	// 客户端试图创建 maxPlayers=8 的非计分魔数房: 服务端强制压回 2，第 3 名选手被拒，但观战不限
+	code, snap, err := hub.CreateRoom(&rankedRequest{
+		HostSteamID: "76561198000009001", PlayerName: "H", MaxPlayers: 8,
+		AutoEndMs: 150031, SpectatorsAllowed: true, GameVersion: "3.2.0", MapSetHash: "h",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s rankedSnapshot
+	_ = json.Unmarshal(snap, &s)
+	if s.Race.MaxPlayers != 2 {
+		t.Fatalf("expected maxPlayers forced to 2, got %d", s.Race.MaxPlayers)
+	}
+
+	// UpdateConfig 试图改人数同样被忽略
+	upd, err := hub.UpdateConfig(code, "76561198000009001", map[string]json.RawMessage{
+		"maxPlayers": json.RawMessage("10"),
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.Unmarshal(upd, &s)
+	if s.Race.MaxPlayers != 2 {
+		t.Fatalf("expected maxPlayers locked to 2 after config update, got %d", s.Race.MaxPlayers)
+	}
+
+	if _, err := hub.Join(code, &rankedRequest{SteamID: "76561198000009002", GameVersion: "3.2.0", MapSetHash: "h"}, now); err != nil {
+		t.Fatalf("second runner join failed: %v", err)
+	}
+	if _, err := hub.Join(code, &rankedRequest{SteamID: "76561198000009003", GameVersion: "3.2.0", MapSetHash: "h"}, now); err == nil {
+		t.Fatal("third runner must be rejected when maxPlayers=2")
+	}
+	for i := 0; i < 5; i++ {
+		sid := strconv.Itoa(76561198000009100 + i)
+		if _, err := hub.Spectate(code, &rankedRequest{SteamID: sid, GameVersion: "3.2.0", MapSetHash: "h"}, now); err != nil {
+			t.Fatalf("spectator %d should not be limited by runner maxPlayers: %v", i, err)
+		}
 	}
 }
 
