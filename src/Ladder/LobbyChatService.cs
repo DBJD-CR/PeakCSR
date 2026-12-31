@@ -872,9 +872,17 @@ namespace PeakCSR
             return "";
         }
 
+        public void ForceReconnectForRelaySwitch()
+        {
+            if (!IsConnected && !_connecting) return;
+            CloseSocket();
+            _retryAt = 0f;
+            _attempt = 0;
+        }
+
         private string ResolveNextConnectBaseUrl()
         {
-            string primary = ResolveLiveBaseUrl();
+            string primary = PcsrRelayFailover.ActiveChatBaseUrl(ResolveLiveBaseUrl());
             string def = ModConfig.DefaultRelayUrl;
             if (!string.IsNullOrEmpty(def) && IsWorkersDev(def)) def = "";
             string other = (primary != null && def != null
@@ -882,8 +890,11 @@ namespace PeakCSR
                 ? def.TrimEnd('/') : primary;
 
             _connectRoundRobin++;
-            // 首次失败之后的重试在 primary / 备用非 workers 节点之间轮换
-            if (_connectRoundRobin > 1 && !string.IsNullOrEmpty(other) && _attempt % 2 == 0) return other;
+            // 首次失败之后的重试在 primary / 备用非 workers 节点之间轮换 (启用中继故障切换后始终跟随所选线路)
+            if (!PcsrRelayFailover.IsOnBackup && _connectRoundRobin > 1 && !string.IsNullOrEmpty(other) && _attempt % 2 == 0)
+            {
+                return other;
+            }
             return primary;
         }
 
