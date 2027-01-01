@@ -123,8 +123,8 @@ namespace PeakCSR
             return plan;
         }
 
-        // 全山直线代价轴版本: 与 LineProgressRoute 主进度共用同一把尺,
-        // 单群系不调用本方法, 仍走上面的 Build (避免单群系止步比例回归)。
+        // 主山直线代价轴版本: 与主山 LineProgressRoute 主进度共用同一把尺,
+        // 单群系主进度走锚点链, 不调用本方法, 仍走上面的 Build (避免单群系止步比例回归)。
         public static SegmentProgressPlan BuildLinear(List<BiomeSegment> segments, LineProgressAxis axis)
         {
             if (!axis.Valid || axis.Total <= 1f || segments == null || segments.Count == 0) return Invalid;
