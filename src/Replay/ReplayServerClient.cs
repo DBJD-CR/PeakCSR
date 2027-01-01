@@ -42,6 +42,9 @@ namespace PeakCSR
             public long Downloads;
             public string WinnerSteamId = "";
             public bool IsVoid;
+            public string EndReason = "";
+            public string BiomeCode = "";
+            public int Route;
             public bool Complete => TrackCount >= 2;
 
             public string DisplayTitle
@@ -93,8 +96,19 @@ namespace PeakCSR
                     }
                     if (parts.Count == 0) throw new InvalidDataException("zip has no .pcrep tracks");
                     ReplayPackage merged = ReplayPackage.Merge(parts);
-                    if (metaFromJson != null && (string.IsNullOrEmpty(merged.Meta.InviteCode) || merged.Meta.DurationMs <= 0))
-                        merged.Meta = metaFromJson;
+                    if (metaFromJson != null)
+                    {
+                        if (string.IsNullOrEmpty(merged.Meta.InviteCode) || merged.Meta.DurationMs <= 0)
+                            merged.Meta = metaFromJson;
+                        else
+                        {
+                            if (string.IsNullOrEmpty(merged.Meta.EndReason) && !string.IsNullOrEmpty(metaFromJson.EndReason))
+                                merged.Meta.EndReason = metaFromJson.EndReason;
+                            if (string.IsNullOrEmpty(merged.Meta.BiomeCode) && !string.IsNullOrEmpty(metaFromJson.BiomeCode))
+                                merged.Meta.BiomeCode = metaFromJson.BiomeCode;
+                            if (merged.Meta.Route == 0) merged.Meta.Route = metaFromJson.Route;
+                        }
+                    }
                     return merged;
                 }
             }
@@ -104,14 +118,16 @@ namespace PeakCSR
         }
 
         public static IEnumerator FetchList(string steamIdFilter, string playerNameQuery, int limit,
-            Action<bool, List<RemoteEntry>, string> onDone, List<string> candidateSteamIds = null)
+            Action<bool, List<RemoteEntry>, string> onDone, List<string> candidateSteamIds = null, string roomFilter = null)
         {
             string url = ResolveDownloadBase() + "/dl/replays/list?limit=" + Mathf.Clamp(limit, 1, 100);
+            if (!string.IsNullOrEmpty(roomFilter))
+                url += "&room=" + UnityWebRequest.EscapeURL(roomFilter);
             if (!string.IsNullOrEmpty(steamIdFilter))
                 url += "&steamId=" + UnityWebRequest.EscapeURL(steamIdFilter);
-            else if (!string.IsNullOrEmpty(playerNameQuery))
+            else if (!string.IsNullOrEmpty(playerNameQuery) && string.IsNullOrEmpty(roomFilter))
                 url += "&q=" + UnityWebRequest.EscapeURL(playerNameQuery);
-            if (candidateSteamIds != null && candidateSteamIds.Count > 0 && string.IsNullOrEmpty(steamIdFilter))
+            if (candidateSteamIds != null && candidateSteamIds.Count > 0 && string.IsNullOrEmpty(steamIdFilter) && string.IsNullOrEmpty(roomFilter))
             {
                 string joined = string.Join(",", candidateSteamIds.ToArray());
                 url += "&steamIds=" + UnityWebRequest.EscapeURL(joined);
@@ -125,7 +141,7 @@ namespace PeakCSR
 
                 if (req.result != UnityWebRequest.Result.Success)
                 {
-                    onDone?.Invoke(false, null, "HTTP " + req.responseCode + " " + req.error);
+                    onDone?.Invoke(false, null, FormatHttpError(req));
                     yield break;
                 }
                 try
@@ -156,7 +172,10 @@ namespace PeakCSR
                                 TrackCount = t.Value<int?>("tracks") ?? 1,
                                 Downloads = t.Value<long?>("downloads") ?? 0,
                                 WinnerSteamId = t.Value<string>("winnerSteamId") ?? "",
-                                IsVoid = t.Value<bool?>("isVoid") ?? false
+                                IsVoid = t.Value<bool?>("isVoid") ?? false,
+                                EndReason = t.Value<string>("endReason") ?? "",
+                                BiomeCode = t.Value<string>("biomeCode") ?? "",
+                                Route = t.Value<int?>("route") ?? 0
                             });
                         }
                     }
@@ -269,6 +288,47 @@ namespace PeakCSR
             }
         }
 
+        // 清洗 HTTP 失败信息: req.error 常自带 "HTTP/1.1 404 Not Found", 直接拼 responseCode 会重复;
+        // 404 单独返回「服务器暂未收录」友好文案 (带词条原文, 外层 LocalizeStored 可随语言切换重译)
+        private static string FormatHttpError(UnityWebRequest req)
+        {
+            long code = req != null ? req.responseCode : 0;
+            if (code == 404) return CsrLoc.T("replay.err.not_found");
+
+            string detail = "";
+            try
+            {
+                string body = req != null && req.downloadHandler != null ? req.downloadHandler.text : "";
+                if (!string.IsNullOrEmpty(body) && body.TrimStart().StartsWith("{"))
+                {
+                    JObject obj = JObject.Parse(body);
+                    detail = obj.Value<string>("error") ?? "";
+                }
+            }
+            catch { }
+
+            if (string.IsNullOrEmpty(detail) && req != null && !string.IsNullOrEmpty(req.error))
+            {
+                string e = req.error.Trim();
+                if (e.StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase))
+                {
+                    int firstSpace = e.IndexOf(' ');
+                    string rest = firstSpace >= 0 ? e.Substring(firstSpace + 1).Trim() : "";
+                    string codePrefix = code.ToString();
+                    detail = rest.StartsWith(codePrefix, StringComparison.Ordinal)
+                        ? rest.Substring(codePrefix.Length).Trim()
+                        : rest;
+                }
+                else
+                {
+                    detail = e;
+                }
+            }
+
+            if (string.IsNullOrEmpty(detail)) return CsrLoc.T("replay.err.http_status", code);
+            return CsrLoc.T("replay.err.download_http", code, detail);
+        }
+
         // 下载并合并写入本地回放库, 返回本地条目
         public static IEnumerator DownloadAndCache(string matchKey, Action<bool, ReplayLocalLibrary.Entry, string> onDone)
         {
@@ -281,7 +341,7 @@ namespace PeakCSR
 
                 if (req.result != UnityWebRequest.Result.Success)
                 {
-                    onDone?.Invoke(false, null, CsrLoc.T("replay.err.download_http", req.responseCode, req.error));
+                    onDone?.Invoke(false, null, FormatHttpError(req));
                     yield break;
                 }
                 try
