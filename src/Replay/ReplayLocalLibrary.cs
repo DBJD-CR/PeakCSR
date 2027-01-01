@@ -37,6 +37,9 @@ namespace PeakCSR
             [JsonProperty("tracks")] public int TrackCount = 1;
             [JsonProperty("win")] public string WinnerSteamId = "";
             [JsonProperty("void")] public bool IsVoid;
+            [JsonProperty("er")] public string EndReason = "";
+            [JsonProperty("bio")] public string BiomeCode = "";
+            [JsonProperty("rt")] public int Route;
 
             [JsonIgnore] public string FullPath = "";
 
@@ -262,6 +265,9 @@ namespace PeakCSR
             e.Ascent = pkg.Meta.Ascent;
             e.Format = pkg.Meta.Format;
             e.Playstyle = pkg.Meta.Playstyle;
+            e.Route = pkg.Meta.Route;
+            if (!string.IsNullOrEmpty(pkg.Meta.EndReason)) e.EndReason = pkg.Meta.EndReason;
+            if (!string.IsNullOrEmpty(pkg.Meta.BiomeCode)) e.BiomeCode = pkg.Meta.BiomeCode;
             e.FormatInfoSet = true;
             e.DurationMs = pkg.Meta.DurationMs;
             e.MatchStartAtUnixMs = pkg.Meta.MatchStartAtUnixMs;
