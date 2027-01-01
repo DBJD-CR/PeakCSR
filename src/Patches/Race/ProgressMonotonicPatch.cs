@@ -7,8 +7,8 @@ namespace PeakCSR
 {
     // 修正 RANKED 原生 RaceProgress 的进度跳变与结算失真
     //
-    // 几何口径: 主山段与单群系统一用 LineProgressAxis (路线对应起终点 + 加权剩余代价),
-    //          仅在直线轴取点失败时回退 ProgressProjection 锚点链兜底
+    // 几何口径: 主山段用 LineProgressAxis (路线起终点 + 加权剩余代价), 单群系冲刺用 ProgressProjection 锚点链
+    //          主山在直线轴取点失败时回退锚点链兜底
     // 本补丁负责三件事:
     //   1) 用几何值替换 RANKED 的离散索引算法
     //   2) 补回 RANKED 自己的"零点归一化", 但带健全性护栏
@@ -236,18 +236,22 @@ namespace PeakCSR
 
                 LogNadirProbe(center, -1f, false, inNadir);
 
-                // 主山与单群系统一使用起终点直线代价轴: 消除跨群系/篝火锚点跳变。
-                // 直线轴在入口篝火处天然接近 0, 不再叠 geoBaseline 二次拉伸, 与段边界快照同尺。
-                LineProgressAxis lineAxis;
-                if (TryGetLineAxis(route, anchors, out lineAxis))
+                // 主山使用起终点直线代价轴: 消除跨群系/篝火锚点跳变
+                // 直线轴在入口篝火处天然接近 0, 不再叠 geoBaseline 二次拉伸, 与段边界快照同尺
+                // 单群系冲刺 (route > 0) 走下方原有锚点链算法, 贴合单段爬升地形
+                if (route <= 0)
                 {
-                    float lineNorm = lineAxis.Compute(center.x, center.y, center.z);
-                    lineNorm = ClampUntilFinish(lineNorm, anchors, center);
-                    LogLineProgress(lineAxis, center, lineNorm);
-                    return lineNorm;
+                    LineProgressAxis lineAxis;
+                    if (TryGetLineAxis(route, anchors, out lineAxis))
+                    {
+                        float lineNorm = lineAxis.Compute(center.x, center.y, center.z);
+                        lineNorm = ClampUntilFinish(lineNorm, anchors, center);
+                        LogLineProgress(lineAxis, center, lineNorm);
+                        return lineNorm;
+                    }
                 }
 
-                // 直线轴取点失败时的兜底: 回退原有锚点链算法
+                // 单群系冲刺与主山直线轴取点失败的兜底: 锚点链算法
                 ProgressSample sample = ComputeByPrepared(anchors, center);
                 if (!sample.Valid) return -1f;
 
@@ -371,11 +375,11 @@ namespace PeakCSR
         // 未点亮篝火前不给 100%
         //
         // 几何上走到终点区域后进度就会到 1.0, 但此时玩家还没点亮篝火/还没登顶完赛,
-        // 中间存在一段"显示 100% 却没结束"的窗口。这里把上限压到 0.99,
+        // 中间存在一段"显示 100% 却没结束"的窗口。这里把上限压到 0.999 (99.9%),
         // 真正的 100% 只由 HasSelfClimbedToPeak 触发。
         //
         // 只钳"已达终点"的情形, 不影响正常爬升途中的任何数值。
-        private const float PreFinishCap = 0.99f;
+        private const float PreFinishCap = 0.999f;
 
         // 终点钳制直接复用调用方已经拿到的锚点链
         private static float ClampUntilFinish(float norm, ProgressAnchor[] anchors, UnityEngine.Vector3 center)
