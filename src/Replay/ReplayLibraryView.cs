@@ -37,6 +37,7 @@ namespace PeakCSR
         private readonly List<RowModel> _items = new List<RowModel>();
         private readonly List<RowWidgets> _pool = new List<RowWidgets>();
         private int _downloadSeq;
+        private string _localFilter = "";
 
 
         private string _lastStatusText = "";
@@ -269,6 +270,7 @@ namespace PeakCSR
             if (colHeadR != null) colHeadR.text = CsrLoc.T("replay.lib.col_actions");
 
             SetPlaceholder(_searchInput, CsrLoc.T("replay.lib.ph_search"));
+            ApplyLocalFilterPlaceholder();
             SetPlaceholder(_matchKeyInput, CsrLoc.T("replay.lib.ph_matchkey"));
             SetPlaceholder(_filePathInput, CsrLoc.T("replay.lib.ph_filepath"));
             RefreshTabsAndBadges();
@@ -320,7 +322,7 @@ namespace PeakCSR
             _tabLocalBtn = MakePill(segBg.rectTransform, "TabLocal", CsrLoc.T("replay.lib.tab_local"), 232f, 7f, 218f, 40f, 18f, SwitchTabLocal);
 
             _btnUploadNow = MakePill(body, "BtnUploadQueue", "", WinW - 24f - 174f, 19f, 174f, 44f, 16f, OnUploadNowClicked);
-            _btnRefresh = MakePill(body, "BtnRefresh", CsrLoc.T("replay.lib.refresh"), WinW - 24f - 174f - 12f - 140f, 19f, 140f, 44f, 17f, () => { if (_tab == 0) RefreshServerList(); else RebuildLocalRows(); });
+            _btnRefresh = MakePill(body, "BtnRefresh", CsrLoc.T("replay.lib.refresh"), WinW - 24f - 174f - 12f - 140f, 19f, 140f, 44f, 17f, () => { if (_tab == 0) RefreshServerList(); else ApplyLocalSearch(); });
             _btnHelp = MakePill(body, "BtnReplayHelp", CsrLoc.T("replay.lib.help"), WinW - 24f - 174f - 12f - 140f - 12f - 124f, 19f, 124f, 44f, 17f, OnHelpClicked);
             SetButtonSelected(_btnHelp, false, PeakWindowStyle.PillIdle);
 
@@ -465,9 +467,54 @@ namespace PeakCSR
         private void SwitchTab(int tab)
         {
             _tab = tab;
+            ApplyLocalFilterPlaceholder();
             RefreshTabsAndBadges();
             if (_tab == 0) RefreshServerList();
             else RebuildLocalRows();
+        }
+
+        private void ApplyLocalFilterPlaceholder()
+        {
+            if (_searchInput == null) return;
+            SetPlaceholder(_searchInput, CsrLoc.T(_tab == 1
+                ? "replay.lib.ph_local_filter"
+                : "replay.lib.ph_search"));
+        }
+
+        private static string ExtractRoomQuery(string q)
+        {
+            q = (q ?? "").Trim();
+            if (q.Length == 0) return "";
+            string roomPart = q.Contains("|") ? q.Split('|')[0] : q;
+            // 房号为 2~16 位纯字母数字, 且不含完整 17 位纯数字 SteamID
+            if (roomPart.Length < 2 || roomPart.Length > 16) return "";
+            bool allDigit = true, allAlnum = true;
+            for (int i = 0; i < roomPart.Length; i++)
+            {
+                char c = roomPart[i];
+                bool digit = c >= '0' && c <= '9';
+                bool alnum = digit || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+                if (!digit) allDigit = false;
+                if (!alnum) allAlnum = false;
+            }
+            if (allDigit && roomPart.Length >= 10) return "";
+            return allAlnum ? roomPart.ToUpperInvariant() : "";
+        }
+
+        private void ApplyLocalSearch()
+        {
+            _localFilter = _searchInput != null && _searchInput.text != null ? _searchInput.text.Trim() : "";
+            RebuildLocalRows();
+            int n = _items.Count;
+            if (!string.IsNullOrEmpty(_localFilter))
+            {
+                SetStatus(CsrLoc.T("replay.lib.search_local_hint", _localFilter, n), false);
+                FillList();
+            }
+            else
+            {
+                FillList();
+            }
         }
 
         private void RefreshTabsAndBadges()
@@ -492,7 +539,8 @@ namespace PeakCSR
         private void OnSearchSubmit(string _)
         {
             if (!_open || PeakCsrPrompt.IsOpen) return;
-            if (_tab != 0) SwitchTab(0); else RefreshServerList();
+            if (_tab == 1) ApplyLocalSearch();
+            else RefreshServerList();
         }
 
         private void OnMatchKeySubmit(string _)
@@ -505,25 +553,26 @@ namespace PeakCSR
         {
             string q = _searchInput != null && _searchInput.text != null ? _searchInput.text.Trim() : "";
             bool isSteamId = q.Length == 17 && ulong.TryParse(q, out _);
+            string roomQuery = isSteamId ? "" : ExtractRoomQuery(q);
             SetStatus(CsrLoc.T("replay.lib.loading_server"), false);
             int seq = ++_downloadSeq;
-            if (isSteamId || q.Length == 0)
+            if (isSteamId || roomQuery.Length > 0 || q.Length == 0)
             {
-                FetchServerListWithCandidates(seq, q, isSteamId ? q : "", null);
+                FetchServerListWithCandidates(seq, q, isSteamId ? q : "", null, roomQuery);
             }
             else
             {
                 // 先解析 PCSR 昵称 -> 候选 SteamId (并查 Steam 名模糊匹配兜底), 再查回放列表
                 StartCoroutine(ReplayServerClient.ResolvePlayerSteamIds(q, ids =>
                 {
-                    FetchServerListWithCandidates(seq, q, "", ids);
+                    FetchServerListWithCandidates(seq, q, "", ids, "");
                 }));
             }
         }
 
-        private void FetchServerListWithCandidates(int seq, string rawQuery, string steamFilter, List<string> candidateSteamIds)
+        private void FetchServerListWithCandidates(int seq, string rawQuery, string steamFilter, List<string> candidateSteamIds, string roomQuery)
         {
-            StartCoroutine(ReplayServerClient.FetchList(steamFilter, steamFilter.Length == 0 ? rawQuery : "", 80, (ok, list, err) =>
+            StartCoroutine(ReplayServerClient.FetchList(steamFilter, roomQuery.Length > 0 ? "" : (steamFilter.Length == 0 ? rawQuery : ""), 80, (ok, list, err) =>
             {
                 if (!_open || _tab != 0 || seq != _downloadSeq) return;
                 if (!ok)
@@ -535,16 +584,36 @@ namespace PeakCSR
                 if (list != null)
                     foreach (var r in list) _items.Add(BuildRemoteRowModel(r));
                 FillList();
-                SetStatus(list == null || list.Count == 0
-                    ? CsrLoc.T("replay.lib.loaded_empty")
-                    : CsrLoc.T("replay.lib.loaded_count", list.Count), false);
-            }, candidateSteamIds));
+                if (!string.IsNullOrEmpty(roomQuery))
+                    SetStatus(CsrLoc.T("replay.lib.search_room_hint", roomQuery) + (list == null || list.Count == 0 ? " · " + CsrLoc.T("replay.lib.loaded_empty") : " · " + CsrLoc.T("replay.lib.loaded_count", list.Count)), false);
+                else
+                    SetStatus(list == null || list.Count == 0
+                        ? CsrLoc.T("replay.lib.loaded_empty")
+                        : CsrLoc.T("replay.lib.loaded_count", list.Count), false);
+            }, candidateSteamIds, roomQuery));
         }
 
         private void RebuildLocalRows()
         {
             _items.Clear();
-            foreach (var e in ReplayLocalLibrary.Items) _items.Add(BuildLocalRowModel(e));
+            string filter = (_localFilter ?? "").Trim();
+            string filterRoom = filter.Contains("|") ? filter.Split('|')[0].Trim() : filter;
+            foreach (var e in ReplayLocalLibrary.Items)
+            {
+                if (!string.IsNullOrEmpty(filter))
+                {
+                    string mk = e.MatchKey ?? "";
+                    string inv = (e.Player1SteamId != null ? mk.Split('|')[0] : "");
+                    if (mk.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0
+                        && inv.IndexOf(filterRoom, StringComparison.OrdinalIgnoreCase) < 0
+                        && (e.Player1Name ?? "").IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0
+                        && (e.Player2Name ?? "").IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+                }
+                _items.Add(BuildLocalRowModel(e));
+            }
+            if (_lblEmpty != null && _tab == 1 && _items.Count == 0 && !string.IsNullOrEmpty(filter))
+                _lblEmpty.text = CsrLoc.T("replay.lib.empty_local_filter");
             if (_open && _tab == 1) FillList();
             RefreshTabsAndBadges();
         }
@@ -584,11 +653,149 @@ namespace PeakCSR
             return ps + " · " + fmt + " · " + MatchNaming.GetAscentShortName(ascent);
         }
 
+        private static string RoomCodeOf(string matchKey, string inviteCode)
+        {
+            string code = (inviteCode ?? "").Trim();
+            if (string.IsNullOrEmpty(code) && !string.IsNullOrEmpty(matchKey))
+            {
+                int bar = matchKey.IndexOf('|');
+                code = (bar > 0 ? matchKey.Substring(0, bar) : matchKey).Trim();
+            }
+            return code.ToUpperInvariant();
+        }
+
+        private static string RoomTagPrefix(string matchKey, string inviteCode)
+        {
+            string code = RoomCodeOf(matchKey, inviteCode);
+            return string.IsNullOrEmpty(code) ? "" : CsrLoc.T("replay.lib.room_tag", code);
+        }
+
+        private static string BuildRowTitleText(RowModel m)
+        {
+            if (m.IsRemote)
+                return RoomTagPrefix(m.Remote.MatchKey, m.Remote.InviteCode)
+                    + PairTitle(m.Remote.Player1SteamId, m.Remote.Player1Name, m.Remote.Player2SteamId, m.Remote.Player2Name, m.Remote.DisplayTitle, m.Remote.Complete)
+                    + "   ·   " + ModeTagSuffix(m.Remote.Format, m.Remote.Ascent, m.Remote.Playstyle)
+                    + ExtraTagSuffix(m.Remote.BiomeCode, m.Remote.EndReason, m.Remote.LevelIndex, m.Remote.Route, m.Remote.IsVoid, m.Remote.MatchKey, m.Remote.InviteCode, m.Remote.Seed);
+            string mk = m.Local.MatchKey;
+            return RoomTagPrefix(mk, null)
+                + PairTitle(m.Local.Player1SteamId, m.Local.Player1Name, m.Local.Player2SteamId, m.Local.Player2Name, m.Local.DisplayTitle, m.Local.TrackCount >= 2)
+                + "   ·   " + ModeTagSuffix(m.Local.Format, m.Local.Ascent, m.Local.Playstyle)
+                + ExtraTagSuffix(m.Local.BiomeCode, m.Local.EndReason, m.Local.LevelIndex, m.Local.Route, m.Local.IsVoid, mk, null, m.Local.Seed);
+        }
+
+        // 标题尾部追加「群系路线签名 · 结束原因」: 旧包没有 bio/er 字段时回退本地战报归档或地图槽位签名
+        private static string ExtraTagSuffix(string bioCode, string endReason, int levelIndex, int route, bool isVoid, string matchKey, string inviteCode, int seed)
+        {
+            string code = (inviteCode ?? "").Trim();
+            if (string.IsNullOrEmpty(code) && !string.IsNullOrEmpty(matchKey))
+            {
+                int bar = matchKey.IndexOf('|');
+                code = bar > 0 ? matchKey.Substring(0, bar) : matchKey;
+            }
+            bool hasArchive = false;
+            CsrPostMatchData archiveData = null;
+            if (LocalReportArchive.Instance != null && code.Length > 0 && seed != 0)
+            {
+                CsrReportLookup lk = LocalReportArchive.Instance.TryFind(code, seed);
+                if (lk.Found && lk.Data != null)
+                {
+                    hasArchive = true;
+                    archiveData = lk.Data;
+                }
+            }
+
+            string bio = bioCode;
+            if (string.IsNullOrEmpty(bio) && hasArchive) bio = archiveData.BiomeLabel;
+            if (string.IsNullOrEmpty(bio))
+            {
+                try { bio = MapCatalogHelper.RawBiomeSignature(levelIndex) ?? ""; } catch { }
+            }
+
+            // 全山标题优先用真实路线 4 字母签名着色, 冲刺局直接标出本局路线群系名
+            string bioText = "";
+            bool zh = CsrLoc.Current == CsrLanguage.ZhCn;
+            if (!string.IsNullOrEmpty(bio))
+            {
+                if (route > 0)
+                {
+                    string rawSig = null;
+                    try { rawSig = MapCatalogHelper.RawBiomeSignature(levelIndex); } catch { }
+                    int sigIdx = route - 1;
+                    int biomeIdx = (!string.IsNullOrEmpty(rawSig) && sigIdx >= 0 && sigIdx < rawSig.Length)
+                        ? PcsrBiomes.IndexOfSig(rawSig[sigIdx]) : -1;
+                    if (biomeIdx < 0) biomeIdx = PcsrBiomes.IndexOfSig(bio.Length == 1 ? bio[0] : '\0');
+                    bioText = biomeIdx >= 0 ? PcsrBiomes.ColoredLabel(biomeIdx, zh) : bio;
+                }
+                else if (bio.IndexOf('X') < 0 || bio.Length <= 6)
+                {
+                    bioText = PcsrBiomes.ColorizeSignature(bio);
+                }
+            }
+
+            string er = endReason;
+            if (string.IsNullOrEmpty(er) && hasArchive)
+                er = archiveData.IsVoid ? "void" : (archiveData.EndReason ?? "");
+            string erText = ResolveEndReasonLabel(er, isVoid || (hasArchive && archiveData.IsVoid), matchKey, archiveData != null ? archiveData.SelfSummited : false);
+            if (string.IsNullOrEmpty(erText) && !isVoid) erText = ResolveTrackSummitFallback(matchKey, CsrLoc.T("replay.er.unknown"));
+
+            if (string.IsNullOrEmpty(bioText)) return "   ·   " + erText;
+            return "   ·   " + bioText + " · " + erText;
+        }
+
+        private static string ResolveTrackSummitFallback(string matchKey, string fallbackText)
+        {
+            try
+            {
+                if (ReplayLocalLibrary.Find(matchKey) is ReplayLocalLibrary.Entry e && File.Exists(e.FullPath))
+                {
+                    ReplayPackage pkg = ReplayPackage.DeserializeFileBytes(File.ReadAllBytes(e.FullPath));
+                    for (int i = 0; i < pkg.Tracks.Count; i++)
+                        if (pkg.Tracks[i] != null && pkg.Tracks[i].Summited)
+                            return CsrLoc.T("replay.er.summit");
+                }
+            }
+            catch { }
+            return fallbackText;
+        }
+
+        private static string ResolveEndReasonLabel(string er, bool isVoid, string matchKey, bool archiveSummited)
+        {
+            if (isVoid) return CsrLoc.T("replay.er.void");
+            string s = (er ?? "").Trim().ToLowerInvariant();
+            switch (s)
+            {
+                case "summit":
+                case "peak": return CsrLoc.T("replay.er.summit");
+                case "loser_died":
+                case "opp_died":
+                case "died":
+                case "death":
+                case "dnf":
+                case "loser_dnf": return CsrLoc.T("replay.er.died");
+                case "loser_forfeit":
+                case "forfeit":
+                case "surrender": return CsrLoc.T("replay.er.forfeit");
+                case "loser_left":
+                case "opp_left":
+                case "left":
+                case "quit":
+                case "loser_quit": return CsrLoc.T("replay.er.left");
+                case "loser_dc":
+                case "disconnect":
+                case "local_disconnect": return CsrLoc.T("replay.er.dc");
+                case "loser_timeout":
+                case "timeout": return CsrLoc.T("replay.er.timeout");
+                case "void": return CsrLoc.T("replay.er.void");
+            }
+            if (archiveSummited) return CsrLoc.T("replay.er.summit");
+            return ResolveTrackSummitFallback(matchKey, CsrLoc.T("replay.er.unknown"));
+        }
+
         private static RowModel BuildRemoteRowModel(ReplayServerClient.RemoteEntry r)
         {
             var m = new RowModel { Remote = r };
-            m.DisplayTitle = PairTitle(r.Player1SteamId, r.Player1Name, r.Player2SteamId, r.Player2Name, r.DisplayTitle, r.Complete)
-                + "   ·   " + ModeTagSuffix(r.Format, r.Ascent, r.Playstyle);
+            m.DisplayTitle = BuildRowTitleText(m);
             m.AccentColor = ComputeRowAccentColor(m);
             string _ = m.Sub;
             return m;
@@ -598,8 +805,7 @@ namespace PeakCSR
         {
             ReplayLocalLibrary.EnsureFormatInfo(e);
             var m = new RowModel { Local = e };
-            m.DisplayTitle = PairTitle(e.Player1SteamId, e.Player1Name, e.Player2SteamId, e.Player2Name, e.DisplayTitle, e.TrackCount >= 2)
-                + "   ·   " + ModeTagSuffix(e.Format, e.Ascent, e.Playstyle);
+            m.DisplayTitle = BuildRowTitleText(m);
             m.AccentColor = ComputeRowAccentColor(m);
             string _ = m.Sub;
             return m;
@@ -652,29 +858,26 @@ namespace PeakCSR
                 return PeakWindowStyle.Pill;
             }
 
-            // 全服公开回放: 优先用服务端下发赛果, 缺失时回退本机战报归档兜底
-            bool rVoid = m.Remote.IsVoid;
-            string rWinner = m.Remote.WinnerSteamId;
-            if (rVoid) return PeakWindowStyle.Silver;
-            if (!string.IsNullOrEmpty(rWinner))
+            // 全服公开回放: 只有与我自己相关的局才标胜绿/负红, 作废标灰, 其余一律默认蓝
+            if (m.Remote.IsVoid) return PeakWindowStyle.Silver;
+            string rp1 = m.Remote.Player1SteamId ?? "";
+            string rp2 = m.Remote.Player2SteamId ?? "";
+            bool rMine = !string.IsNullOrEmpty(myId)
+                && (string.Equals(myId, rp1, StringComparison.Ordinal) || string.Equals(myId, rp2, StringComparison.Ordinal));
+            if (!rMine)
             {
-                string p1id = m.Remote.Player1SteamId ?? "";
-                string p2id = m.Remote.Player2SteamId ?? "";
-                bool mine = !string.IsNullOrEmpty(myId)
-                    && (string.Equals(myId, p1id, StringComparison.Ordinal) || string.Equals(myId, p2id, StringComparison.Ordinal));
-                if (mine) return string.Equals(myId, rWinner, StringComparison.Ordinal) ? PeakWindowStyle.Positive : PeakWindowStyle.Danger;
-                return PeakWindowStyle.Positive;
+                if (!string.IsNullOrEmpty(code) && seed != 0 && LocalReportArchive.Instance != null
+                    && LocalReportArchive.Instance.TryGetOutcome(code, seed, out bool av, out bool _w))
+                    return av ? PeakWindowStyle.Silver : PeakWindowStyle.Pill;
+                return PeakWindowStyle.Pill;
             }
 
-            if (!string.IsNullOrEmpty(code) && seed != 0 && LocalReportArchive.Instance != null)
-            {
-                bool v, won;
-                if (LocalReportArchive.Instance.TryGetOutcome(code, seed, out v, out won))
-                {
-                    if (v) return PeakWindowStyle.Silver;
-                    return won ? PeakWindowStyle.Positive : PeakWindowStyle.Danger;
-                }
-            }
+            string rWinner = m.Remote.WinnerSteamId;
+            if (!string.IsNullOrEmpty(rWinner))
+                return string.Equals(myId, rWinner, StringComparison.Ordinal) ? PeakWindowStyle.Positive : PeakWindowStyle.Danger;
+            if (!string.IsNullOrEmpty(code) && seed != 0 && LocalReportArchive.Instance != null
+                && LocalReportArchive.Instance.TryGetOutcome(code, seed, out bool isV, out bool wonRemote))
+                return isV ? PeakWindowStyle.Silver : (wonRemote ? PeakWindowStyle.Positive : PeakWindowStyle.Danger);
             return PeakWindowStyle.Pill;
         }
 
@@ -687,7 +890,9 @@ namespace PeakCSR
             {
                 _lblEmpty.gameObject.SetActive(empty);
                 _lblEmpty.text = empty
-                    ? CsrLoc.T(_tab == 0 ? "replay.lib.empty_server" : "replay.lib.empty_local")
+                    ? CsrLoc.T(_tab == 0
+                        ? "replay.lib.empty_server"
+                        : (!string.IsNullOrEmpty(_localFilter) ? "replay.lib.empty_local_filter" : "replay.lib.empty_local"))
                     : "";
             }
             if (_lblEmptySub != null)
@@ -717,11 +922,7 @@ namespace PeakCSR
                 int dataIdx = start + i;
                 if (dataIdx < 0 || dataIdx >= _items.Count) continue;
                 RowModel m = _items[dataIdx];
-                string next = m.IsRemote
-                    ? PairTitle(m.Remote.Player1SteamId, m.Remote.Player1Name, m.Remote.Player2SteamId, m.Remote.Player2Name, m.Remote.DisplayTitle, m.Remote.Complete)
-                        + "   ·   " + ModeTagSuffix(m.Remote.Format, m.Remote.Ascent, m.Remote.Playstyle)
-                    : PairTitle(m.Local.Player1SteamId, m.Local.Player1Name, m.Local.Player2SteamId, m.Local.Player2Name, m.Local.DisplayTitle, m.Local.TrackCount >= 2)
-                        + "   ·   " + ModeTagSuffix(m.Local.Format, m.Local.Ascent, m.Local.Playstyle);
+                string next = BuildRowTitleText(m);
                 if (!string.Equals(next, m.DisplayTitle, StringComparison.Ordinal))
                 {
                     m.DisplayTitle = next;
@@ -752,8 +953,12 @@ namespace PeakCSR
             NativeUiFactory.Place(bar.rectTransform, 8f, 10f, 6f, CardH - 20f);
             w.AccentBar = bar;
 
-            w.Title = UiKit.CreateText(cardBg.rectTransform, "Title", "", 18f, PeakWindowStyle.Heading, 26f, 8f, 820f, 28f);
-            w.Sub = UiKit.CreateText(cardBg.rectTransform, "Sub", "", 14f, PeakWindowStyle.TextMuted, 26f, 40f, 820f, 24f);
+            w.Title = UiKit.CreateText(cardBg.rectTransform, "Title", "", 17.5f, PeakWindowStyle.Heading, 26f, 8f, 756f, 28f);
+            w.Title.textWrappingMode = TextWrappingModes.NoWrap;
+            w.Title.overflowMode = TextOverflowModes.Ellipsis;
+            w.Sub = UiKit.CreateText(cardBg.rectTransform, "Sub", "", 14f, PeakWindowStyle.TextMuted, 26f, 40f, 756f, 24f);
+            w.Sub.textWrappingMode = TextWrappingModes.NoWrap;
+            w.Sub.overflowMode = TextOverflowModes.Ellipsis;
 
             // 使用右侧锚点排布按钮 (anchor = (1, 0.5)), 与列表实际宽度解耦, 永不错位
             w.BtnDelete = CreateRightPill(cardBg.rectTransform, "Delete", 0f, 76f, CsrLoc.T("replay.lib.btn_delete"), () => OnRowButtonAt(w, 3));
@@ -954,7 +1159,9 @@ namespace PeakCSR
             {
                 if (!ok)
                 {
-                    SetStatus(CsrLoc.T("replay.lib.download_fail", CsrLoc.LocalizeStored(err)), true);
+                    // err 已是完整错误说明 (404 走未收录词条, 其它 HTTP 错误自带「下载失败」前缀), 直接本地化展示
+                    string msg = CsrLoc.LocalizeStored(err);
+                    SetStatus(string.IsNullOrEmpty(msg) ? CsrLoc.T("replay.lib.download_fail", "") : msg, true);
                     if (_tab == 1) RebuildLocalRows();
                     return;
                 }
