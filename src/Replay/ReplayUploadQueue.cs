@@ -421,9 +421,27 @@ namespace PeakCSR
                     }
                 }
 
-                if (!found) return body;
+                if (!found && string.IsNullOrEmpty(pkg.Meta.BiomeCode) == false && !string.IsNullOrEmpty(pkg.Meta.EndReason)) return body;
 
-                if (pkg.Meta.IsVoid == isVoid && (isVoid || string.Equals(pkg.Meta.WinnerSteamId ?? "", winner, StringComparison.Ordinal)))
+                string archiveEr = "";
+                string archiveBio = "";
+                if (parts.Length == 2 && int.TryParse(parts[1], out int seed2) && LocalReportArchive.Instance != null)
+                {
+                    CsrReportLookup lookup = LocalReportArchive.Instance.TryFind(parts[0], seed2);
+                    if (lookup.Found && lookup.Data != null)
+                    {
+                        archiveEr = lookup.Data.IsVoid ? "void" : (lookup.Data.EndReason ?? "");
+                        archiveBio = lookup.Data.BiomeLabel ?? "";
+                    }
+                }
+
+                string nextEr = isVoid ? "void" : (!string.IsNullOrEmpty(archiveEr) ? archiveEr : (pkg.Meta.EndReason ?? ""));
+                string nextBio = !string.IsNullOrEmpty(pkg.Meta.BiomeCode) ? pkg.Meta.BiomeCode : archiveBio;
+                bool sameOutcome = pkg.Meta.IsVoid == isVoid
+                    && (isVoid || string.Equals(pkg.Meta.WinnerSteamId ?? "", winner, StringComparison.Ordinal));
+                bool sameExtra = string.Equals(pkg.Meta.EndReason ?? "", nextEr, StringComparison.Ordinal)
+                    && string.Equals(pkg.Meta.BiomeCode ?? "", nextBio, StringComparison.Ordinal);
+                if (sameOutcome && sameExtra)
                 {
                     injectedState = isVoid ? "void" : winner;
                     return body;
@@ -431,6 +449,8 @@ namespace PeakCSR
 
                 pkg.Meta.IsVoid = isVoid;
                 pkg.Meta.WinnerSteamId = winner;
+                if (!string.IsNullOrEmpty(nextEr)) pkg.Meta.EndReason = nextEr;
+                if (!string.IsNullOrEmpty(nextBio)) pkg.Meta.BiomeCode = nextBio;
                 byte[] updated = pkg.SerializeToFileBytes();
                 try { File.WriteAllBytes(due.FullPath, updated); } catch { }
                 injectedState = isVoid ? "void" : winner;
@@ -474,19 +494,19 @@ namespace PeakCSR
             try
             {
                 if (pkg != null)
-                if (pkg != null)
-                {
-                    for (int i = 0; i < pkg.Tracks.Count; i++)
-                        if (pkg.Tracks[i] != null && !string.IsNullOrEmpty(pkg.Tracks[i].SteamId)
-                            && !string.Equals(pkg.Tracks[i].SteamId, selfSteamId, StringComparison.Ordinal))
-                            return pkg.Tracks[i].SteamId;
-                    if (!string.IsNullOrEmpty(pkg.Meta.Player2SteamId)
-                        && !string.Equals(pkg.Meta.Player2SteamId, selfSteamId, StringComparison.Ordinal))
-                        return pkg.Meta.Player2SteamId;
-                    if (!string.IsNullOrEmpty(pkg.Meta.Player1SteamId)
-                        && !string.Equals(pkg.Meta.Player1SteamId, selfSteamId, StringComparison.Ordinal))
-                        return pkg.Meta.Player1SteamId;
-                }
+                    if (pkg != null)
+                    {
+                        for (int i = 0; i < pkg.Tracks.Count; i++)
+                            if (pkg.Tracks[i] != null && !string.IsNullOrEmpty(pkg.Tracks[i].SteamId)
+                                && !string.Equals(pkg.Tracks[i].SteamId, selfSteamId, StringComparison.Ordinal))
+                                return pkg.Tracks[i].SteamId;
+                        if (!string.IsNullOrEmpty(pkg.Meta.Player2SteamId)
+                            && !string.Equals(pkg.Meta.Player2SteamId, selfSteamId, StringComparison.Ordinal))
+                            return pkg.Meta.Player2SteamId;
+                        if (!string.IsNullOrEmpty(pkg.Meta.Player1SteamId)
+                            && !string.Equals(pkg.Meta.Player1SteamId, selfSteamId, StringComparison.Ordinal))
+                            return pkg.Meta.Player1SteamId;
+                    }
             }
             catch { }
             return "";
