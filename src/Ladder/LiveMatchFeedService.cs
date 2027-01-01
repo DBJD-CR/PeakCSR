@@ -736,8 +736,10 @@ namespace PeakCSR
         }
 
         // 当前场景所在段, 仅上报玩家已经身处其中的群系, 不剧透后续未到达段
+        // 权威来源是 MapHandler.currentSegment: 点亮篝火时单调递增, 不受下山高度回落影响,
+        // 也不受直线代价轴边界与锚点链口径差异影响。绝不拿最高攀爬进度去越过段边界数组猜段
         // 注意: 城塞与雾沼共用 BiomeType.Swamp, 熔炉与火山共用 BiomeType.Volcano,
-        // 绝不能用 map.segments[cur].biome 去匹配 progressPoints (会把城塞误报成雾沼, 熔炉误报成火山)
+        // 同样不能拿 map.segments[cur].biome 去匹配 progressPoints 猜分支
         private static string ResolveSceneCurrentBiome(MatchSession s)
         {
             try
@@ -745,9 +747,8 @@ namespace PeakCSR
                 if (s == null) return "";
                 if (s.State != CsMatchState.Running && s.State != CsMatchState.Finished) return "";
 
-                // 优先按段边界快照反查当前段名 (与 s.SelfProgress 同一把代价轴, 段 Key 取自真实 title)
-                string planKey = ResolveBiomeFromSegmentPlan(s);
-                if (!string.IsNullOrEmpty(planKey)) return planKey;
+                string slotKey = ResolveBiomeFromCurrentSegmentSlot(s);
+                if (!string.IsNullOrEmpty(slotKey)) return slotKey;
 
                 // 兜底: maxProgressPointReached 指向的进度点 title 本身就是真实段名 (THE CITADEL / THE KILN)
                 MountainProgressHandler handler = MountainProgressHandler.Instance;
@@ -769,30 +770,42 @@ namespace PeakCSR
             }
         }
 
-        private static string ResolveBiomeFromSegmentPlan(MatchSession s)
+        private static string ResolveBiomeFromCurrentSegmentSlot(MatchSession s)
         {
-            SegmentProgressPlan plan = s.CurrentSegmentPlan;
-            if (plan == null || !plan.Valid) return "";
-            List<BiomeSegment> segs = s.BuildRouteSegments();
-            if (segs == null || segs.Count == 0) return "";
+            try
+            {
+                MapHandler map = MapHandler.Instance;
+                if (map == null || map.inNadir) return "";
+                int cur = (int)map.GetCurrentSegment();
+                if (cur < 0 || cur == (int)Segment.Void) return "";
+                return ResolveSegmentKeyForMapSlot(s.BuildRouteSegments(), cur);
+            }
+            catch
+            {
+                return "";
+            }
+        }
 
-            // 用历史最高进度判段: 下篝火进入下一地貌时高度回落, 不能退回前一槽位
-            float progress = Mathf.Max(Mathf.Clamp01(s.SelfProgress), Mathf.Clamp01(s.MyBestProgress));
-            int usable = Mathf.Min(plan.Count, segs.Count);
-            int chosen = 0;
-            for (int i = 0; i < usable; i++)
+        // currentSegment 槽位: 0=海岸 1=雨林/森蕈 2=雪山/方山 3=火山/雾沼 4=熔炉/城塞 5=顶峰(并入第5段)
+        // 全山段模型的非天底段顺序与上述槽位一一对应; 单群系段模型仅 1 段, 玩家在完赛/进天底前始终身处该段
+        internal static string ResolveSegmentKeyForMapSlot(List<BiomeSegment> segs, int mapSegmentSlot)
+        {
+            if (segs == null || segs.Count == 0 || mapSegmentSlot < 0) return "";
+            List<string> keys = new List<string>(segs.Count);
+            for (int i = 0; i < segs.Count; i++)
             {
-                float start01, end01;
-                if (!plan.TryGetProgressSpan(i, out start01, out end01)) continue;
-                if (progress >= start01 - 0.0005f) chosen = i;
-            }
-            for (int i = chosen; i >= 0; i--)
-            {
-                if (string.Equals(segs[i].Key, "NADIR", StringComparison.Ordinal)) continue;
                 string key = SplitCapturePatch.ResolveCaptureKey(segs[i].Key);
-                if (!string.IsNullOrEmpty(key)) return key;
+                if (string.IsNullOrEmpty(key) || string.Equals(key, "NADIR", StringComparison.Ordinal)) continue;
+                keys.Add(key);
             }
-            return "";
+            if (keys.Count == 0) return "";
+            if (keys.Count == 1) return keys[0];
+
+            int slot = mapSegmentSlot >= 4 ? 4 : mapSegmentSlot;
+            if (slot >= keys.Count) slot = keys.Count - 1;
+            string chosen = keys[slot];
+            if (string.Equals(chosen, "PEAK", StringComparison.Ordinal) && slot > 0) chosen = keys[slot - 1];
+            return chosen;
         }
 
         private static JArray ExportSplitsArray(MatchSession s, string steamId)
