@@ -353,20 +353,51 @@ export function historyCard(entry, selfName = "我方") {
   </article>`;
 }
 
+// 与模组端 MatchHistoryPanel 一致: 胜 / 负 / 作废 三个类别多选互不排斥, 默认只勾选胜负, 全不选视为全选
+export const DEFAULT_HISTORY_FILTER = "win,loss";
+export const ALL_HISTORY_FILTER = "win,loss,void";
+const HISTORY_FILTER_KEYS = ["win", "loss", "void"];
+
+export function normalizeHistoryFilter(raw) {
+  if (Array.isArray(raw)) raw = raw.join(",");
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || s === "all") {
+    if (s === "all") return ALL_HISTORY_FILTER;
+    return DEFAULT_HISTORY_FILTER;
+  }
+  const set = new Set(s.split(",").map((part) => part.trim()).filter((part) => HISTORY_FILTER_KEYS.includes(part)));
+  if (!set.size) return DEFAULT_HISTORY_FILTER;
+  return HISTORY_FILTER_KEYS.filter((k) => set.has(k)).join(",");
+}
+
+export function toggleHistoryFilter(current, key) {
+  if (!HISTORY_FILTER_KEYS.includes(key)) return normalizeHistoryFilter(current);
+  const norm = normalizeHistoryFilter(current);
+  const set = new Set(norm.split(","));
+  if (set.has(key)) set.delete(key);
+  else set.add(key);
+  if (!set.size) return ALL_HISTORY_FILTER;
+  return HISTORY_FILTER_KEYS.filter((k) => set.has(k)).join(",");
+}
+
 export function historyFilters(active) {
+  const activeSet = new Set(normalizeHistoryFilter(active).split(","));
   const items = [
-    { key: "all", label: "全部" },
     { key: "win", label: "胜" },
     { key: "loss", label: "负" },
     { key: "void", label: "作废" }
   ];
-  return `<div class="pill-group" role="group" aria-label="战绩筛选">${items.map((item) => `<button type="button" class="pill${item.key === active ? " selected" : ""}" aria-pressed="${item.key === active}" data-history-filter="${item.key}">${esc(item.label)}</button>`).join("")}</div>`;
+  return `<div class="pill-group" role="group" aria-label="战绩筛选">${items.map((item) => {
+    const on = activeSet.has(item.key);
+    return `<button type="button" class="pill${on ? " selected" : ""}" aria-pressed="${on}" data-history-filter="${item.key}">${esc(item.label)}</button>`;
+  }).join("")}</div>`;
 }
 
 export function filterHistory(history, filter) {
   const list = Array.isArray(history) ? history : [];
-  if (filter === "win") return list.filter((entry) => entry.won && !entry.isVoid);
-  if (filter === "loss") return list.filter((entry) => !entry.won && !entry.isVoid);
-  if (filter === "void") return list.filter((entry) => entry.isVoid);
-  return list;
+  const activeSet = new Set(normalizeHistoryFilter(filter).split(","));
+  return list.filter((entry) => {
+    if (entry.isVoid) return activeSet.has("void");
+    return entry.won ? activeSet.has("win") : activeSet.has("loss");
+  });
 }
