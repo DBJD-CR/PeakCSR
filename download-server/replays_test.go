@@ -123,6 +123,9 @@ func TestReplayUploadPairListAndDownloadBudget(t *testing.T) {
 	}
 
 	listRes := doReq(s, http.MethodGet, "/dl/replays/list", nil)
+	if !bytes.Contains(listRes.Body.Bytes(), []byte(`"endReason":"summit"`)) {
+		t.Fatalf("expected summit endReason inferred from track stats: %s", listRes.Body.String())
+	}
 	if listRes.Code != http.StatusOK || !bytes.Contains(listRes.Body.Bytes(), []byte("Alice")) || !bytes.Contains(listRes.Body.Bytes(), []byte("Bob")) {
 		t.Fatalf("list missing players: %d %s", listRes.Code, listRes.Body.String())
 	}
@@ -154,6 +157,18 @@ func TestReplayUploadPairListAndDownloadBudget(t *testing.T) {
 	missByIds := doReq(s, http.MethodGet, "/dl/replays/list?steamIds=111", nil)
 	if bytes.Contains(missByIds.Body.Bytes(), []byte("Bob")) {
 		t.Fatalf("invalid steamIds must not fall back to full list: %s", missByIds.Body.String())
+	}
+	roomHit := doReq(s, http.MethodGet, "/dl/replays/list?room=ABC123", nil)
+	if roomHit.Code != http.StatusOK || !bytes.Contains(roomHit.Body.Bytes(), []byte(mk)) {
+		t.Fatalf("room filter expected hit: %s", roomHit.Body.String())
+	}
+	roomMiss := doReq(s, http.MethodGet, "/dl/replays/list?room=ZZZZZZ", nil)
+	if bytes.Contains(roomMiss.Body.Bytes(), []byte(mk)) {
+		t.Fatalf("room filter must exclude other rooms: %s", roomMiss.Body.String())
+	}
+	roomKeyHit := doReq(s, http.MethodGet, "/dl/replays/list?room="+url.QueryEscape(mk), nil)
+	if !bytes.Contains(roomKeyHit.Body.Bytes(), []byte(mk)) {
+		t.Fatalf("room filter with ROOM|SEED should normalize room part: %s", roomKeyHit.Body.String())
 	}
 
 	before := s.usedBytes
