@@ -110,10 +110,10 @@ namespace PeakCSR
                 if (anchors == null || anchors.Length < 2) return;
 
                 SegmentProgressPlan plan;
-                // 主山与单群系主进度统一使用直线代价轴, 段边界快照用同一把尺投影, FractionWithin 公式不变
-                // 若直线轴存在而 BuildLinear 失败, 保持 Invalid 不做跨口径回退
+                // 主山主进度用直线代价轴, 段边界快照同样用 BuildLinear 保持同尺;
+                // 单群系冲刺 (route > 0) 主进度走锚点链, 段边界同步回退 Build 保持同一把尺
                 LineProgressAxis lineAxis;
-                if (LineProgressRoute.TryBuildAxis(anchors, route, out lineAxis))
+                if (route <= 0 && LineProgressRoute.TryBuildAxis(anchors, route, out lineAxis))
                 {
                     plan = SegmentProgressPlan.BuildLinear(segs, lineAxis);
                 }
