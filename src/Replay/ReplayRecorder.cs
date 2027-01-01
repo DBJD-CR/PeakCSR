@@ -367,12 +367,25 @@ namespace PeakCSR
                 && rs != null && !rs.IsSpectator
                 && (race.Status == "running" || race.Status == "countdown");
 
-            // 录制途中房间变成非 1v1（人数上限被改/活跃选手超 2 人/魔数或会话失效）: 立即丢弃本局轨迹且不入队上传
-            if (!IsEligible1v1Match(race, false, out string invalidReason))
+            // 录制途中只有真正变成多人污染/非本版本魔数才丢弃 (与服务端/上传队列拒收口径一致)
+            // 退房、断线、拆会话导致 race 或 session 先消失时不能丢弃: 走下方 left_room 正常封存并进上传队列,
+            // 否则非登顶/阵亡/对手退出的半轨会被本地直接删档且不出现在待补传里
+            if (race != null)
             {
-                PcsrLog.LogWarning("[PeakCSR] 本局不再满足 PCSR 1v1 条件 (" + invalidReason + ")，丢弃回放轨迹且不上传: " + _meta.MatchKey);
-                StopAndSeal(false, "non_1v1_discarded");
-                return;
+                string invalidReason = null;
+                if (race.AutoEndMs <= 0 || !RoomMagicCodec.IsCurrentCsrMagicMs(race.AutoEndMs))
+                    invalidReason = "not_pcsr_magic";
+                else if (race.MaxPlayers != 0 && race.MaxPlayers != 2)
+                    invalidReason = "max_players_not_2";
+                else if (PcsrLiveRaceGate.CountActiveRunners(race) > 2)
+                    invalidReason = "active_runners_gt_2";
+
+                if (invalidReason != null)
+                {
+                    PcsrLog.LogWarning("[PeakCSR] 本局不再满足 PCSR 1v1 条件 (" + invalidReason + ")，丢弃回放轨迹且不上传: " + _meta.MatchKey);
+                    StopAndSeal(false, "non_1v1_discarded");
+                    return;
+                }
             }
 
             bool runEnded = rt != null && rt.State == TimerState.Finished && _recordedFrameCount > 0;
@@ -983,6 +996,7 @@ namespace PeakCSR
                 RaceParticipant me = FindSelf(RaceService.Instance.CurrentRace);
                 if (me != null && string.Equals(me.State, "finished", StringComparison.OrdinalIgnoreCase)) summited = true;
             }
+            FillReplayRouteAndEndReason(metaSnap, endReason, summited);
             if (summited && metaSnap.DurationMs > lastFrameMs + 3000) metaSnap.DurationMs = lastFrameMs;
             long effectiveEndMs = metaSnap.DurationMs > 0 ? metaSnap.DurationMs : lastFrameMs;
 
@@ -1002,6 +1016,50 @@ namespace PeakCSR
             ReplayPackage pkg = new ReplayPackage { Meta = metaSnap };
             pkg.Tracks.Add(track);
             return pkg;
+        }
+
+        private static void FillReplayRouteAndEndReason(ReplayMeta metaSnap, string sealReason, bool summited)
+        {
+            if (metaSnap == null) return;
+            try
+            {
+                MatchCoordinator mc = MatchCoordinator.Instance;
+                MatchSession session = mc != null ? mc.CurrentSession : null;
+                bool sameSession = session != null
+                    && string.Equals(session.InviteCode ?? "", metaSnap.InviteCode ?? "", StringComparison.OrdinalIgnoreCase)
+                    && (session.Seed == metaSnap.Seed || session.Seed == 0);
+
+                if (string.IsNullOrEmpty(metaSnap.BiomeCode) && sameSession && session.Splits != null)
+                {
+                    try
+                    {
+                        List<BiomeSegment> segs = session.BuildRouteSegments();
+                        string sig = PcsrBiomes.SignatureFromSegments(segs);
+                        if (!string.IsNullOrEmpty(sig)) metaSnap.BiomeCode = sig;
+                    }
+                    catch { }
+                }
+                if (string.IsNullOrEmpty(metaSnap.BiomeCode))
+                    metaSnap.BiomeCode = MapCatalogHelper.RawBiomeSignature(metaSnap.LevelIndex) ?? "";
+
+                if (metaSnap.IsVoid)
+                {
+                    metaSnap.EndReason = "void";
+                    return;
+                }
+                if (!string.IsNullOrEmpty(metaSnap.EndReason)) return;
+
+                string er = sameSession ? (session.SettledEndReason ?? "") : "";
+                if (!string.IsNullOrEmpty(er))
+                {
+                    metaSnap.EndReason = er;
+                    return;
+                }
+
+                if (summited || string.Equals(sealReason, "local_run_finished", StringComparison.OrdinalIgnoreCase))
+                    metaSnap.EndReason = "summit";
+            }
+            catch { }
         }
 
         private void ApplySettledOutcomeToMeta(ReplayMeta metaSnap)
@@ -1034,10 +1092,13 @@ namespace PeakCSR
                     CsrReportLookup lookup = LocalReportArchive.Instance.TryFind(metaSnap.InviteCode, metaSnap.Seed);
                     if (lookup.Found && lookup.Data != null)
                     {
+                        if (string.IsNullOrEmpty(metaSnap.BiomeCode) && !string.IsNullOrEmpty(lookup.Data.BiomeLabel))
+                            metaSnap.BiomeCode = lookup.Data.BiomeLabel;
                         if (lookup.Data.IsVoid)
                         {
                             metaSnap.IsVoid = true;
                             metaSnap.WinnerSteamId = "";
+                            if (string.IsNullOrEmpty(metaSnap.EndReason)) metaSnap.EndReason = "void";
                         }
                         else if (lookup.Data.IWon)
                         {
