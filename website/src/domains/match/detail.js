@@ -367,20 +367,32 @@ async function hydrateReplayTier(root, meta) {
   tier.dataset.hydrated = "1";
   const mk = tier.dataset.replayMk || meta.matchKey;
   const pill = tier.querySelector(".replay-status-pill");
+  const copyBtn = tier.querySelector(".copy-replay-code-btn");
   const st = await queryReplayAvailability(mk);
-  if (!pill) return;
   if (st && st.ok) {
     tier.dataset.replayFound = "1";
+    if (copyBtn) copyBtn.hidden = false;
+    if (!pill) return;
     const tracks = Number(st.tracks || 1);
     const downloads = Math.max(0, Number(st.downloads || 0));
     const sizeMb = Math.max(0.01, Number(st.bytes || 0) / (1024 * 1024)).toFixed(2);
     const dlUrl = `/dl/replays/download?matchKey=${encodeURIComponent(mk)}`;
     const dlLabel = downloads > 0 ? `下载回放 · ${downloads} 次` : `下载回放${tracks >= 2 ? "" : "(单视角)"}`;
     pill.outerHTML = `<a class="info-cap cap-t3 cap-action replay-download-btn" href="${esc(dlUrl)}" download data-tip="下载本局 ${tracks >= 2 ? "双人完整" : "单视角"} 幽灵回放包（约 ${sizeMb} MB，已下载 ${downloads} 次）。下载后在模组 F10 → 回放库 → 导入该文件观看；也可直接点右侧复制编号在模组内一键在线观看。">${icon("download") || "⬇"}<span>${esc(dlLabel)}</span></a>`;
-  } else {
+  } else if (st && st.ok === false) {
+    // 服务端明确未收录: 复制编号到模组也只会 404, 隐藏复制按钮避免误导
     tier.dataset.replayFound = "0";
-    pill.textContent = "回放未收录 / 整理中";
-    pill.dataset.tip = "该对局可能尚未有玩家上传完整录制，或已超过服务器保留期。你也可以打开游戏 F10 → 回放库 搜索其它公开回放。";
+    if (copyBtn) copyBtn.hidden = true;
+    if (!pill) return;
+    pill.textContent = "服务器暂未收录回放";
+    pill.dataset.tip = "该对局回放尚未上传到服务器（选手可能未上传、对局提前结束或已过保留期）。你可以稍后再来刷新查看，或在游戏 F10 → 回放库 浏览其他公开回放。";
+  } else {
+    // 状态接口网络异常/超时: 不隐藏复制编号按钮, 避免误判已有回放
+    tier.dataset.replayFound = "";
+    if (pill) {
+      pill.textContent = "回放状态查询失败";
+      pill.dataset.tip = "暂时无法确认服务器是否已收录本局回放，可稍后刷新重试。";
+    }
   }
 }
 
