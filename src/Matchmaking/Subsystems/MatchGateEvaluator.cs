@@ -328,7 +328,7 @@ namespace PeakCSR
                             if (string.Equals(guid, ModSetGuard.RankedGuid, StringComparison.Ordinal)) continue;
                             if (string.Equals(guid, Plugin.PluginGuid, StringComparison.Ordinal)) continue;
                             bool allowed;
-                            try { allowed = RankedPeak.Services.ModAllowlistService.IsAllowed(guid); }
+                            try { allowed = ModAllowlistStore.IsAllowed(guid); }
                             catch { allowed = true; }
                             if (!allowed) confirmed.Add(guid);
                         }
