@@ -18,18 +18,20 @@ function warnOnce(tag, message) {
 }
 
 function cacheTtlForRace(race) {
-  const status = String((race && race.status) || "").trim().toLowerCase();
+  const status = String((race && race.status) || "")
+    .trim()
+    .toLowerCase();
   return TERMINAL_STATUSES.has(status) ? TERMINAL_CACHE_TTL_MS : TRANSIENT_CACHE_TTL_MS;
 }
 
 function resolveVpsOrigin(env) {
-  const fromEnv = String((env && env.PCSR_LIVE_ORIGIN) || "").trim().replace(/\/+$/, "");
+  const fromEnv = String((env && env.PCSR_LIVE_ORIGIN) || "")
+    .trim()
+    .replace(/\/+$/, "");
   if (fromEnv) return fromEnv;
   const primary = String(config.primary || "").trim();
   const relays = Array.isArray(config.relays) ? config.relays : [];
-  const candidates = [primary, ...relays].filter(
-    (u) => u && typeof u === "string" && !u.includes(".workers.dev"),
-  );
+  const candidates = [primary, ...relays].filter((u) => u && typeof u === "string" && !u.includes(".workers.dev"));
   return (candidates[0] || "https://pcsr.dbjd.cafenya.top").replace(/\/+$/, "");
 }
 
@@ -256,13 +258,11 @@ export function verifyWithVanillaRaceState(state, inviteCode, playerA, playerB, 
   const reasonB = String(pB && pB.finishReason ? pB.finishReason : "").toLowerCase();
   const pBForfeit = !!(
     pB &&
-    (reasonB === "aborted" ||
-      (pB.state === "dnf" && reasonB === "died" && Number(pB.deaths || 0) > 0))
+    (reasonB === "aborted" || (pB.state === "dnf" && reasonB === "died" && Number(pB.deaths || 0) > 0))
   );
   const pAForfeit = !!(
     pA &&
-    (reasonA === "aborted" ||
-      (pA.state === "dnf" && reasonA === "died" && Number(pA.deaths || 0) > 0))
+    (reasonA === "aborted" || (pA.state === "dnf" && reasonA === "died" && Number(pA.deaths || 0) > 0))
   );
   if (pBForfeit && !pAForfeit) {
     return { verified: true, winnerSteamId: playerA, method: "vps_opponent_forfeit" };
@@ -288,10 +288,20 @@ export function verifyWithVanillaRaceState(state, inviteCode, playerA, playerB, 
 
   // 3) 只有一方有服务端完赛用时: 完赛者胜
   if (isFinishedTimed(pA)) {
-    return { verified: true, winnerSteamId: playerA, durationMs: Number(pA.totalMs), method: "vps_finish_time_cross_check" };
+    return {
+      verified: true,
+      winnerSteamId: playerA,
+      durationMs: Number(pA.totalMs),
+      method: "vps_finish_time_cross_check",
+    };
   }
   if (isFinishedTimed(pB)) {
-    return { verified: true, winnerSteamId: playerB, durationMs: Number(pB.totalMs), method: "vps_finish_time_cross_check" };
+    return {
+      verified: true,
+      winnerSteamId: playerB,
+      durationMs: Number(pB.totalMs),
+      method: "vps_finish_time_cross_check",
+    };
   }
 
   // 4) 均未登顶: 对手服务端硬证据判本机胜

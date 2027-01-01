@@ -9,9 +9,7 @@ const PRESENCE_PROXY_TIMEOUT_MS = 8000;
 function resolvePresenceOrigin() {
   const primary = String(config.primary || "").trim();
   const relays = Array.isArray(config.relays) ? config.relays : [];
-  const candidates = [primary, ...relays].filter(
-    (u) => u && typeof u === "string" && !u.includes(".workers.dev"),
-  );
+  const candidates = [primary, ...relays].filter((u) => u && typeof u === "string" && !u.includes(".workers.dev"));
   const base = candidates[0] || "https://pcsr.dbjd.cafenya.top";
   return base.replace(/\/+$/, "");
 }

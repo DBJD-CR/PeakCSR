@@ -465,7 +465,9 @@ export function parseSegmentWeights(raw) {
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length < 2) return null;
-    const ok = parsed.every((n) => typeof n === "number" && Number.isFinite(n) && (n > 0 || (n === 0 && parsed[0] === 0)));
+    const ok = parsed.every(
+      (n) => typeof n === "number" && Number.isFinite(n) && (n > 0 || (n === 0 && parsed[0] === 0)),
+    );
     return ok ? parsed : null;
   } catch {
     return null;

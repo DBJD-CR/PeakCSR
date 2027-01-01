@@ -1471,7 +1471,8 @@ export async function handleMatchReport(body, env) {
 
   // duration_ms 语义收紧: 只记录"胜者真的登顶完赛"的用时;
   // 确认完赛时胜方进度统一归一为 1.0, 避免赛中观测值 (0.99x) 落库导致战报显示 99%
-  const winnerFinished = Number(winnerProgress) >= 0.999 || (Number(settledDurationMs) > 0 && Number(winnerProgress) >= 0.99);
+  const winnerFinished =
+    Number(winnerProgress) >= 0.999 || (Number(settledDurationMs) > 0 && Number(winnerProgress) >= 0.99);
   if (winnerFinished) {
     winnerProgress = 1;
   } else {

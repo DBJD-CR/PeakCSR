@@ -16,7 +16,8 @@ export async function handleHistory(url, env) {
   // 避免 OR + ORDER BY 退化为临时表全排序; LEFT JOIN 双方档案取昵称/Steam 名
   // beforeMs 游标分页: 只取 settled_at < beforeMs 的更早战绩, 供客户端滚到底按需加载
   const whereExtra = beforeMs > 0 ? " AND settled_at < ?" : "";
-  const subBinds = beforeMs > 0 ? [steamId, beforeMs, limit, steamId, beforeMs, limit] : [steamId, limit, steamId, limit];
+  const subBinds =
+    beforeMs > 0 ? [steamId, beforeMs, limit, steamId, beforeMs, limit] : [steamId, limit, steamId, limit];
   const { results } = await env.DB.prepare(
     `SELECT s.match_key, s.invite_code, s.seed, s.winner_steam_id, s.loser_steam_id,
             s.winner_delta, s.loser_delta, s.win_elo_before, s.win_elo_after,

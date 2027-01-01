@@ -19,8 +19,12 @@ function clamp01(v) {
 export async function handleBehaviorEvent(body, env) {
   const reporterId = String(body.reporterSteamId || "").trim();
   const subjectId = String(body.steamId || "").trim();
-  const kind = String(body.kind || "").trim().slice(0, 40);
-  const matchKey = String(body.matchKey || "").trim().slice(0, 80);
+  const kind = String(body.kind || "")
+    .trim()
+    .slice(0, 40);
+  const matchKey = String(body.matchKey || "")
+    .trim()
+    .slice(0, 80);
   const gap = clamp01(body.gap);
   const opponentProgress = clamp01(body.opponentProgress);
   const marked = body.marked === true || body.marked === 1;
@@ -28,7 +32,9 @@ export async function handleBehaviorEvent(body, env) {
   const strikesInCycle = Math.max(0, Math.min(9, parseInt(body.strikesInCycle, 10) || 0));
   const warnings = Math.max(0, parseInt(body.warnings, 10) || 0);
   const cooldownUntilMs = Math.max(0, parseInt(body.cooldownUntilMs, 10) || 0);
-  const signature = String(body.signature || "").trim().toLowerCase();
+  const signature = String(body.signature || "")
+    .trim()
+    .toLowerCase();
 
   if (!isValidSteamId(reporterId) || !isValidSteamId(subjectId) || !kind) {
     return jsonResp({ ok: false, error: "Invalid behavior parameters" }, 400);
@@ -43,8 +49,7 @@ export async function handleBehaviorEvent(body, env) {
 
   const now = now0();
   const trailing = gap >= 0.05 ? 1 : 0;
-  const malicious =
-    kind === "malicious_pull" || (gap > 0.1 && opponentProgress >= 0.9) ? 1 : 0;
+  const malicious = kind === "malicious_pull" || (gap > 0.1 && opponentProgress >= 0.9) ? 1 : 0;
 
   try {
     await env.DB.prepare(
@@ -113,10 +118,11 @@ export async function applyServerBehaviorStrike(db, subjectId, kind, matchKey, g
   const windowMs = 120 * 60 * 1000;
   const reasonCode = kind === "early_fast_loss" ? "early_fast_loss" : kind;
   try {
-    await db.prepare(
-      `INSERT INTO behavior_events (reporter_steam_id, subject_steam_id, kind, match_key, gap, opponent_progress, trailing, malicious, created_at)
+    await db
+      .prepare(
+        `INSERT INTO behavior_events (reporter_steam_id, subject_steam_id, kind, match_key, gap, opponent_progress, trailing, malicious, created_at)
        VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)`,
-    )
+      )
       .bind(subjectId, subjectId, reasonCode, String(matchKey || "").slice(0, 80), gap, opponentProgress, now)
       .run();
   } catch {
@@ -124,7 +130,9 @@ export async function applyServerBehaviorStrike(db, subjectId, kind, matchKey, g
   }
 
   let row = await db
-    .prepare("SELECT marked, cooldown_stage, cooldown_until, strikes_in_cycle, warnings FROM player_behavior WHERE steam_id = ?")
+    .prepare(
+      "SELECT marked, cooldown_stage, cooldown_until, strikes_in_cycle, warnings FROM player_behavior WHERE steam_id = ?",
+    )
     .bind(subjectId)
     .first()
     .catch(() => null);
@@ -175,8 +183,9 @@ export async function applyServerBehaviorStrike(db, subjectId, kind, matchKey, g
     }
   }
 
-  await db.prepare(
-    `INSERT INTO player_behavior (steam_id, marked, cooldown_stage, cooldown_until, strikes_in_cycle, warnings, last_event_at, updated_at)
+  await db
+    .prepare(
+      `INSERT INTO player_behavior (steam_id, marked, cooldown_stage, cooldown_until, strikes_in_cycle, warnings, last_event_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(steam_id) DO UPDATE SET
        marked = excluded.marked,
@@ -186,7 +195,7 @@ export async function applyServerBehaviorStrike(db, subjectId, kind, matchKey, g
        warnings = MAX(player_behavior.warnings, excluded.warnings),
        last_event_at = excluded.last_event_at,
        updated_at = excluded.updated_at`,
-  )
+    )
     .bind(subjectId, marked ? 1 : 0, stage, cooldownUntil, strikes, warnings, now, now)
     .run()
     .catch(() => null);
@@ -205,9 +214,7 @@ export async function handleBanStatus(url, env) {
   let ban = null;
   let behavior = null;
   try {
-    ban = await env.DB.prepare(
-      "SELECT banned, until_at, reason FROM player_bans WHERE steam_id = ?",
-    )
+    ban = await env.DB.prepare("SELECT banned, until_at, reason FROM player_bans WHERE steam_id = ?")
       .bind(steamId)
       .first();
   } catch (e) {
@@ -223,10 +230,7 @@ export async function handleBanStatus(url, env) {
     console.warn(`[behavior] 读取行为状态失败: ${e && e.message ? e.message : e}`);
   }
 
-  const banned =
-    !!ban &&
-    !!ban.banned &&
-    (Number(ban.until_at) === 0 || Number(ban.until_at) > now);
+  const banned = !!ban && !!ban.banned && (Number(ban.until_at) === 0 || Number(ban.until_at) > now);
 
   return jsonResp(
     {

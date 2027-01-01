@@ -31,7 +31,7 @@ function resolveAscentForFormat(format, ascent) {
 // 玩法维度倍率: 纯体术 1.20x 只乘基础分权重, 与客户端 GetPlaystyleMultiplier 一致
 export function getPlaystyleMultiplier(playstyle) {
   const table = rules.playstyleMultipliers || {};
-  if (Number(playstyle) === 1) return Number(table.pureBody) > 0 ? Number(table.pureBody) : 1.20;
+  if (Number(playstyle) === 1) return Number(table.pureBody) > 0 ? Number(table.pureBody) : 1.2;
   return Number(table.standard) > 0 ? Number(table.standard) : 1.0;
 }
 
@@ -169,7 +169,15 @@ export function isFastLossRecord(progress, endReason) {
   return reason !== "summit";
 }
 
-export async function evaluateBoostRingGuard(db, winnerId, loserId, winnerProgress, loserProgress, endReason, nowMs = Date.now()) {
+export async function evaluateBoostRingGuard(
+  db,
+  winnerId,
+  loserId,
+  winnerProgress,
+  loserProgress,
+  endReason,
+  nowMs = Date.now(),
+) {
   const ab = rules.antiBoost;
   if (!ab || (!Number(ab.fastLossMinEncounters) && !Number(ab.volumeMaxEncounters))) {
     return { blocked: false, reason: "" };

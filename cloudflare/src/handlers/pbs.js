@@ -160,7 +160,11 @@ export async function handlePbsPost(body, env) {
     const badSeeds = new Set();
     for (let start = 0; start < seeds.length; start += 40) {
       const slice = seeds.slice(start, start + 40);
-      const placeholders = slice.map(function () { return "?"; }).join(",");
+      const placeholders = slice
+        .map(function () {
+          return "?";
+        })
+        .join(",");
       const badSeedRows = await env.DB.prepare(
         `SELECT DISTINCT s.seed FROM settled_matches s
          WHERE s.seed IN (${placeholders})
@@ -170,11 +174,15 @@ export async function handlePbsPost(body, env) {
                AND mi.submitter_steam_id = ?
                AND (mi.reason LIKE '%clock_speedup%' OR ABS(mi.clock_ratio - 1.0) > 0.05)
            )`,
-      ).bind(...slice, steamId).all();
+      )
+        .bind(...slice, steamId)
+        .all();
       for (const r of badSeedRows.results || []) badSeeds.add(Number(r.seed));
     }
     if (badSeeds.size > 0) {
-      cleanEntries = entries.filter(function (e) { return !badSeeds.has(Number(e.seed)); });
+      cleanEntries = entries.filter(function (e) {
+        return !badSeeds.has(Number(e.seed));
+      });
       console.warn(`[pbs] 拒绝变速对局产出的 PB steamId=${steamId} filtered=${entries.length - cleanEntries.length}`);
     }
   } catch (err) {

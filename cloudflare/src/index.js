@@ -282,7 +282,6 @@ export default {
       return jsonResp({ ok: false, error: "Internal Error" }, 500);
     }
   },
-
 };
 
 // D1 表结构闸门: 仅在真正需要访问 D1 且当前 isolate 尚未自检时执行自动迁移

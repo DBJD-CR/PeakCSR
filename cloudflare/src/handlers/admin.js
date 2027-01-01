@@ -86,7 +86,11 @@ export async function handleAdmin(request, body, env) {
     const binds = [];
     if (Array.isArray(body.matchKeys) && body.matchKeys.length > 0) {
       const keys = body.matchKeys.map(String).slice(0, limit);
-      sql += ` AND match_key IN (${keys.map(function () { return "?"; }).join(",")})`;
+      sql += ` AND match_key IN (${keys
+        .map(function () {
+          return "?";
+        })
+        .join(",")})`;
       for (const k of keys) binds.push(k);
     } else if (Array.isArray(body.steamIds) && body.steamIds.length >= 2) {
       const ids = body.steamIds.map(String).filter(isValidSteamIdLocal).slice(0, 10);
@@ -103,7 +107,15 @@ export async function handleAdmin(request, body, env) {
       }
       sql += ` AND (${pairConds.join(" OR ")})`;
       if (body.includeOthers === true) {
-        sql = `SELECT * FROM settled_matches WHERE is_void = 0 AND (winner_steam_id IN (${ids.map(function () { return "?"; }).join(",")}) OR loser_steam_id IN (${ids.map(function () { return "?"; }).join(",")}))`;
+        sql = `SELECT * FROM settled_matches WHERE is_void = 0 AND (winner_steam_id IN (${ids
+          .map(function () {
+            return "?";
+          })
+          .join(",")}) OR loser_steam_id IN (${ids
+          .map(function () {
+            return "?";
+          })
+          .join(",")}))`;
         binds.length = 0;
         for (const id of ids) binds.push(id, id);
       }
@@ -121,7 +133,9 @@ export async function handleAdmin(request, body, env) {
     sql += " ORDER BY settled_at DESC LIMIT ?";
     binds.push(limit);
 
-    const q = await env.DB.prepare(sql).bind(...binds).all();
+    const q = await env.DB.prepare(sql)
+      .bind(...binds)
+      .all();
     const candidates = q.results || [];
     const targets = candidates.map(function (r) {
       return {
@@ -149,7 +163,10 @@ export async function handleAdmin(request, body, env) {
       }
     }
     await audit(env, action, JSON.stringify({ requested: targets.length, voided, failed: failed.length }), note, now);
-    return jsonResp({ ok: failed.length === 0, status: "voided", voided, count: targets.length, failed, matches: targets }, failed.length ? 207 : 200);
+    return jsonResp(
+      { ok: failed.length === 0, status: "voided", voided, count: targets.length, failed, matches: targets },
+      failed.length ? 207 : 200,
+    );
   }
 
   // 给指定玩家发系统邮件到游戏内收件箱 (只投递通知, 不施加封禁或冷却)
@@ -158,12 +175,20 @@ export async function handleAdmin(request, body, env) {
     if (!isValidSteamIdLocal(steamId)) {
       return jsonResp({ ok: false, error: "Invalid steamId" }, 400);
     }
-    const title = String(body.title || "").trim().slice(0, 80);
-    const bodyText = String(body.body || body.message || "").trim().slice(0, 4000);
+    const title = String(body.title || "")
+      .trim()
+      .slice(0, 80);
+    const bodyText = String(body.body || body.message || "")
+      .trim()
+      .slice(0, 4000);
     if (!title || !bodyText) {
       return jsonResp({ ok: false, error: "title and body required" }, 400);
     }
-    const type = String(body.type || "WARNING").trim().toUpperCase().slice(0, 24) || "WARNING";
+    const type =
+      String(body.type || "WARNING")
+        .trim()
+        .toUpperCase()
+        .slice(0, 24) || "WARNING";
     const markdown = body.markdown === true;
     const expiresInDays = Number(body.expiresInDays || 0);
     const expiresAt = expiresInDays > 0 ? now + Math.min(365, expiresInDays) * 86400000 : 0;
@@ -810,7 +835,14 @@ export async function handleAdmin(request, body, env) {
     const chainKeys = [startKey, ...chainRows.map((r) => r.match_key)];
 
     const snapshots = await buildReplaySnapshots(env, startRow, chainRows, idList);
-    const replayRows = [{ ...startRow, is_void: 0, verify_method: String(body.verifyMethod || "admin_restore_false_exploit").slice(0, 40) + ":restored" }, ...chainRows];
+    const replayRows = [
+      {
+        ...startRow,
+        is_void: 0,
+        verify_method: String(body.verifyMethod || "admin_restore_false_exploit").slice(0, 40) + ":restored",
+      },
+      ...chainRows,
+    ];
     const dryRun = body.dryRun !== false;
 
     if (dryRun) {
@@ -850,9 +882,7 @@ export async function handleAdmin(request, body, env) {
     const previewSnapshots = new Map(idList.map((id) => [id, { ...snapshots.get(id) }]));
     let results;
     try {
-      await env.DB.prepare(
-        `DELETE FROM settled_matches WHERE match_key IN (${chainKeys.map(() => "?").join(",")})`,
-      )
+      await env.DB.prepare(`DELETE FROM settled_matches WHERE match_key IN (${chainKeys.map(() => "?").join(",")})`)
         .bind(...chainKeys)
         .run();
       for (const id of idList) {
@@ -865,7 +895,8 @@ export async function handleAdmin(request, body, env) {
         const loserId = row.loser_steam_id;
         const winName = (previewSnapshots.get(winnerId) && previewSnapshots.get(winnerId).player_name) || "";
         const loseName = (previewSnapshots.get(loserId) && previewSnapshots.get(loserId).player_name) || "";
-        const matchStartAt = Number(row.match_start_at) > 0 ? Number(row.match_start_at) : Number(row.settled_at) || now;
+        const matchStartAt =
+          Number(row.match_start_at) > 0 ? Number(row.match_start_at) : Number(row.settled_at) || now;
         const settlement = await settleEloOnDb(
           env.DB,
           row.match_key,
@@ -909,15 +940,13 @@ export async function handleAdmin(request, body, env) {
       }
     } catch (err) {
       try {
-        await env.DB.prepare(
-          `DELETE FROM settled_matches WHERE match_key IN (${chainKeys.map(() => "?").join(",")})`,
-        )
+        await env.DB.prepare(`DELETE FROM settled_matches WHERE match_key IN (${chainKeys.map(() => "?").join(",")})`)
           .bind(...chainKeys)
           .run();
-        for (const row of (backupRows.results || [])) {
+        for (const row of backupRows.results || []) {
           await insertSettledRowRaw(env, row);
         }
-        for (const row of (backupPlayers.results || [])) {
+        for (const row of backupPlayers.results || []) {
           await writePlayerSnapshot(env, row, now);
         }
       } catch (restoreErr) {
@@ -931,13 +960,7 @@ export async function handleAdmin(request, body, env) {
     )
       .bind(...idList)
       .all();
-    await audit(
-      env,
-      action,
-      JSON.stringify({ startKey, dryRun: false, chain: chainKeys, results }),
-      note,
-      now,
-    );
+    await audit(env, action, JSON.stringify({ startKey, dryRun: false, chain: chainKeys, results }), note, now);
     return jsonResp(
       {
         ok: true,
@@ -973,7 +996,9 @@ export async function handleAdmin(request, body, env) {
     if (!targetMatchKey && onlyAbnormal) {
       sql += " AND (exploit_kinds <> '' OR suspicious <> 0 OR force_win_events > 0)";
     }
-    const res = await env.DB.prepare(sql).bind(...binds).run();
+    const res = await env.DB.prepare(sql)
+      .bind(...binds)
+      .run();
     const deleted = Number(res && res.meta ? res.meta.changes : 0) || 0;
     await audit(
       env,
@@ -1265,7 +1290,9 @@ export async function handleAdmin(request, body, env) {
       binds.push(ps);
       playstyleLabel = ps;
     }
-    const result = await env.DB.prepare(sql).bind(...binds).run();
+    const result = await env.DB.prepare(sql)
+      .bind(...binds)
+      .run();
     const deleted = Number(result && result.meta ? result.meta.changes : 0) || 0;
     await audit(
       env,
@@ -1383,7 +1410,9 @@ export async function handleAdmin(request, body, env) {
       return jsonResp({ ok: false, error: "Missing or invalid steamId" }, 400);
     }
     const untilAt = Math.max(0, parseInt(body.untilAt, 10) || 0);
-    const reason = String(body.reason || "").trim().slice(0, 200);
+    const reason = String(body.reason || "")
+      .trim()
+      .slice(0, 200);
     const nowBan = Date.now();
     const existing = await env.DB.prepare("SELECT steam_id FROM player_bans WHERE steam_id = ?").bind(steamId).first();
     if (existing) {
@@ -1828,7 +1857,9 @@ async function writePlayerSnapshot(env, snap, now) {
 async function insertSettledRowRaw(env, row) {
   const cols = Object.keys(row);
   const sql = `INSERT OR REPLACE INTO settled_matches (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`;
-  await env.DB.prepare(sql).bind(...cols.map((c) => row[c])).run();
+  await env.DB.prepare(sql)
+    .bind(...cols.map((c) => row[c]))
+    .run();
 }
 
 // 内存模拟重放: 用与 settleEloOnDb 完全相同的评分函数, 不写库
@@ -1844,7 +1875,8 @@ async function simulateReplay(env, snapshots, replayRows, chainKeys) {
     const winP = players.get(winnerId);
     const loseP = players.get(loserId);
     if (!winP || !loseP) continue;
-    const matchStartAt = Number(row.match_start_at) > 0 ? Number(row.match_start_at) : Number(row.settled_at) || Date.now();
+    const matchStartAt =
+      Number(row.match_start_at) > 0 ? Number(row.match_start_at) : Number(row.settled_at) || Date.now();
 
     // Anti-Boost 权重: 排除链内旧行, 叠加已重放的前序行
     const ab = rules.antiBoost;

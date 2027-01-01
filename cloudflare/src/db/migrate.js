@@ -455,9 +455,7 @@ const MIGRATIONS = [
     version: 15,
     name: "settled_seed_index",
     async up(db) {
-      await db
-        .prepare("CREATE INDEX IF NOT EXISTS idx_settled_seed ON settled_matches(seed)")
-        .run();
+      await db.prepare("CREATE INDEX IF NOT EXISTS idx_settled_seed ON settled_matches(seed)").run();
     },
   },
 ];

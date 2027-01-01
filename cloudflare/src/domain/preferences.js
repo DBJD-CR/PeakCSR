@@ -215,8 +215,8 @@ export async function derivePreferencesBatch(db, steamIds) {
             WHERE is_void = 0 AND settled_at >= ? AND loser_steam_id IN (${placeholders})
          ) GROUP BY sid, ascent, format`,
         )
-          .bind(sinceMs, ...chunk, sinceMs, ...chunk)
-          .all();
+        .bind(sinceMs, ...chunk, sinceMs, ...chunk)
+        .all();
       rows = (res && res.results) || [];
     } catch (e) {
       // 整片失败不影响其它片: 这一片玩家退回原列值
