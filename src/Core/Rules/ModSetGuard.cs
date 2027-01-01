@@ -6,8 +6,8 @@ namespace PeakCSR
 {
     // 白名单可用性三态: 决定"能不能下结论"
     //
-    // RANKED 的 ModAllowlistService 是异步从外网拉的, 网络慢/墙内时可能为空
-    // 这里区分"从没拉到"和"拉到了但确实很少"
+    // 白名单由 ModAllowlistStore 自持 (内置保底 + 在线更新), 正常启动即就绪;
+    // 保留 Loaded/NeverLoaded 区分作为防御性兜底
     public enum ModAllowlistState
     {
         // 从未成功拉到过: 无权判定, 一律放行
