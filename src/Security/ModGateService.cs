@@ -19,8 +19,9 @@ namespace PeakCSR
         private static bool _allowlistEverLoaded;
         // 最近一次观察到的白名单条目数, 仅用于诊断
         private static int _allowlistLastCount;
-        // 上一次触发重算时的白名单条目数: 变了就说明云端刷新拉到了新名单
+        // 上一次触发重算时的白名单版本与条目数: 变了就说明名单刷新过
         private static int _lastEvaluatedAllowlistCount = -1;
+        private static int _lastEvaluatedAllowlistVersion = -1;
 
         private static bool _collected;
         private static List<ModEntry> _loadedMods = new List<ModEntry>();
@@ -38,8 +39,7 @@ namespace PeakCSR
         private const float SnapshotPollSeconds = 1f;
         private static float _nextSnapshotPoll = -1f;
 
-        // 让 Plugin.Update 驱动一次: 观察白名单是否到货
-        // 只做轻量状态更新, 不下任何判定
+        // 让 Plugin.Update 驱动一次: 观察 PCSR 自持白名单是否到货或版本变化
         public static void Tick()
         {
             try
@@ -48,20 +48,21 @@ namespace PeakCSR
                 if (now < _nextSnapshotPoll) return;
                 _nextSnapshotPoll = now + SnapshotPollSeconds;
 
-                int count = ModAllowlistService.AllowedSnapshot().Count;
+                ModAllowlistStore.EnsureInitialized();
+                int count = ModAllowlistStore.Count;
+                int version = ModAllowlistStore.Version;
                 _allowlistLastCount = count;
                 if (count > 0) _allowlistEverLoaded = true;
 
-                // 白名单变过就重算
-                if (count != _lastEvaluatedAllowlistCount)
+                if (version != _lastEvaluatedAllowlistVersion || count != _lastEvaluatedAllowlistCount)
                 {
+                    _lastEvaluatedAllowlistVersion = version;
                     _lastEvaluatedAllowlistCount = count;
                     Invalidate();
                 }
             }
             catch
             {
-                // RANKED 未就绪/OldVersion 都走这里, 保持未加载状态即可
             }
         }
 
@@ -147,14 +148,14 @@ namespace PeakCSR
 
                 List<ModViolation> tmp;
                 _decidable = ModSetGuard.TryEvaluate(
-                    _loadedMods, ModAllowlistService.IsAllowed, state,
+                    _loadedMods, ModAllowlistStore.IsAllowed, state,
                     Plugin.PluginGuid, out tmp);
                 _violations = tmp ?? new List<ModViolation>();
                 _evaluated = true;
 
                 if (!_decidable)
                 {
-                    PcsrLog.LogInfo("[PeakCSR] 模组校验: RANKED 白名单尚未到货, 本局不作判定"
+                    PcsrLog.LogInfo("[PeakCSR] 模组校验: 白名单尚未到货, 本局不作判定"
                         + " (已加载 " + _loadedMods.Count + " 个插件)。");
                 }
                 else if (_violations.Count > 0)
