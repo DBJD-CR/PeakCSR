@@ -235,6 +235,9 @@ namespace PeakCSR
             _harmony = new HarmonyLib.Harmony(PluginGuid);
             PatchRegistry.PatchAll(_harmony);
 
+            // 模组白名单: 立即以内置名单就绪, 后台在线同步自建源/官方
+            ModAllowlistStore.EnsureInitialized();
+
             // ModQuarantine 白名单自检
             QuarantineSelfCheck.Start();
 
