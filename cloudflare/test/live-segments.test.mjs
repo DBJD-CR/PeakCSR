@@ -27,6 +27,35 @@ test("实时进行中: 玩家进入第5段但旧客户端误报 GLOOM 时仍显�
   assert.ok(tips[9].startsWith("城塞"), `expected right slot4 城塞 in ${JSON.stringify(tips)}`);
 });
 
+test("实时进行中: 玩家在方山 66.4% 尚未点亮方山篝火时, 胶囊与段模型都不提前进入雾沼", () => {
+  const html = renderLiveMatchCard({
+    id: "m_mesa_664", state: "running", format: 0, ascent: 0,
+    segmentWeights: weights,
+    players: [
+      { steamId: "a", name: "DBJD-CR", progress: 0.664, biome: "MESA", splits: [{ k: "SHORE", ms: 266539 }, { k: "TROPICS", ms: 526822 }] },
+      { steamId: "b", name: "Rival", progress: 0.689, biome: "MESA", splits: [{ k: "SHORE", ms: 245000 }] }
+    ]
+  });
+  assert.ok(html.includes("当前所在群系 · 方山"), "expected player capsule 方山");
+  assert.ok(!html.includes("当前所在群系 · 雾沼"), "unexpected premature 雾沼 capsule");
+  const tips = tipsOf(html);
+  assert.ok(!tips.some((t) => t.startsWith("雾沼")), `unexpected 雾沼 segment before reaching slot 3: ${JSON.stringify(tips)}`);
+  assert.ok(tips.some((t) => t.startsWith("方山")), `expected 方山 segment in ${JSON.stringify(tips)}`);
+});
+
+test("实时进行中: 一方已进入雾沼时, 仍处前方山玩家不会被进度推算成已到城塞", () => {
+  const segments = resolveLiveSegments({
+    id: "m_no_spoil_citadel", state: "running", format: 0, ascent: 0,
+    segmentWeights: weights,
+    players: [
+      { steamId: "a", name: "A", progress: 0.664, biome: "MESA", splits: [{ k: "SHORE", ms: 260000 }, { k: "TROPICS", ms: 520000 }] },
+      { steamId: "b", name: "B", progress: 0.7, biome: "GLOOM", splits: [{ k: "SHORE", ms: 250000 }, { k: "TROPICS", ms: 500000 }, { k: "MESA", ms: 610000 }] }
+    ]
+  });
+  assert.equal(segments[3].name, "雾沼");
+  assert.equal(segments[4].known, false, "fifth segment must stay hidden while nobody actually reached it");
+});
+
 test("实时进行中: 未到达后段且分支未知时不剧透群系名", () => {
   const html = renderLiveMatchCard({
     id: "m2", state: "running", format: 0, ascent: 0,
