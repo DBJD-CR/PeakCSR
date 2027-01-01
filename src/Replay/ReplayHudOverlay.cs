@@ -5,8 +5,8 @@ using RankedPeak.Services;
 using RankedPeak.Ui.Native;
 using TMPro;
 using UnityEngine;
-using UnityEngine.EventSystems;
 using UnityEngine.Events;
+using UnityEngine.EventSystems;
 using UnityEngine.UI;
 
 namespace PeakCSR

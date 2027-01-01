@@ -771,9 +771,9 @@ namespace PeakCSR
 
         public static bool IsInternalSfxCall => _internalSfxCall;
     }
-[HarmonyPatch(typeof(GUIManager), "LateUpdate")]
-public static class SpectatorNativeHudApplyPatch
-{
+    [HarmonyPatch(typeof(GUIManager), "LateUpdate")]
+    public static class SpectatorNativeHudApplyPatch
+    {
 
         public static void Postfix(GUIManager __instance)
         {

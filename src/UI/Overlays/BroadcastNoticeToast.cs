@@ -192,30 +192,30 @@ namespace PeakCSR
             switch (_phase)
             {
                 case Phase.SlideIn:
-                {
-                    float k = Mathf.Clamp01(t / SlideInSeconds);
-                    float inv = 1f - k;
-                    float e = 1f - inv * inv * inv;
-                    ApplyY(Mathf.Lerp(HiddenY, TopInset, e));
-                    SetAlpha(Mathf.Clamp01(k * 1.5f));
-                    if (k >= 1f) { _phase = Phase.Hold; _phaseStartedAt = Time.unscaledTime; }
-                    break;
-                }
+                    {
+                        float k = Mathf.Clamp01(t / SlideInSeconds);
+                        float inv = 1f - k;
+                        float e = 1f - inv * inv * inv;
+                        ApplyY(Mathf.Lerp(HiddenY, TopInset, e));
+                        SetAlpha(Mathf.Clamp01(k * 1.5f));
+                        if (k >= 1f) { _phase = Phase.Hold; _phaseStartedAt = Time.unscaledTime; }
+                        break;
+                    }
                 case Phase.Hold:
-                {
-                    ApplyY(TopInset);
-                    SetAlpha(1f);
-                    if (t >= _holdSeconds) { _phase = Phase.SlideOut; _phaseStartedAt = Time.unscaledTime; }
-                    break;
-                }
+                    {
+                        ApplyY(TopInset);
+                        SetAlpha(1f);
+                        if (t >= _holdSeconds) { _phase = Phase.SlideOut; _phaseStartedAt = Time.unscaledTime; }
+                        break;
+                    }
                 case Phase.SlideOut:
-                {
-                    float k = Mathf.Clamp01(t / SlideOutSeconds);
-                    ApplyY(Mathf.Lerp(TopInset, -HiddenY, k * k * k));
-                    SetAlpha(1f - k);
-                    if (k >= 1f) { _phase = Phase.Idle; Advance(); }
-                    break;
-                }
+                    {
+                        float k = Mathf.Clamp01(t / SlideOutSeconds);
+                        ApplyY(Mathf.Lerp(TopInset, -HiddenY, k * k * k));
+                        SetAlpha(1f - k);
+                        if (k >= 1f) { _phase = Phase.Idle; Advance(); }
+                        break;
+                    }
             }
         }
 

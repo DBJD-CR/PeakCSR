@@ -374,7 +374,10 @@ namespace PeakCSR
                 float dur = obj["duration"] != null ? (float)obj["duration"].Value<double>() : 12f;
                 _announceInbox.Enqueue(new PendingAnnounce
                 {
-                    Title = title, Message = msg, Sound = sound, Duration = dur
+                    Title = title,
+                    Message = msg,
+                    Sound = sound,
+                    Duration = dur
                 });
                 return;
             }

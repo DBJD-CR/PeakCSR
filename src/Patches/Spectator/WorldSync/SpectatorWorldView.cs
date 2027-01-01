@@ -4,8 +4,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using HarmonyLib;
-using Photon.Pun;
 using Peak.Afflictions;
+using Photon.Pun;
 using RankedPeak.Live;
 using RankedPeak.Tracking;
 using UnityEngine;
@@ -508,153 +508,153 @@ namespace PeakCSR
             switch (item.Kind)
             {
                 case SpectatorWorldProtocol.KindItem:
-                {
-                    if (p + 2 > end) break;
-                    ushort prefabItemId = U16(data, p); p += 2;
-                    Vector3 pos = Vec3Span(data, end, ref p);
-                    Quaternion rot = QuatSpan(data, end, ref p);
-                    if (p + 3 > end) break;
-                    byte cook = data[p++];
-                    byte flags = data[p++];
-                    float scalePct = data[p++];
-                    string prefabName = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
-                    SetTarget(item, pos, rot);
-                    item.PrefabId = prefabItemId;
-                    item.PrefabName = prefabName;
-                    item.TrailOn = (flags & 1) != 0;
-                    float sc = Mathf.Clamp(scalePct / 100f, 0.1f, 3f);
-                    item.Scale = new Vector3(sc, sc, sc);
-                    item.LastDataHash = (int)prefabItemId | (cook << 16);
-                    break;
-                }
+                    {
+                        if (p + 2 > end) break;
+                        ushort prefabItemId = U16(data, p); p += 2;
+                        Vector3 pos = Vec3Span(data, end, ref p);
+                        Quaternion rot = QuatSpan(data, end, ref p);
+                        if (p + 3 > end) break;
+                        byte cook = data[p++];
+                        byte flags = data[p++];
+                        float scalePct = data[p++];
+                        string prefabName = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                        SetTarget(item, pos, rot);
+                        item.PrefabId = prefabItemId;
+                        item.PrefabName = prefabName;
+                        item.TrailOn = (flags & 1) != 0;
+                        float sc = Mathf.Clamp(scalePct / 100f, 0.1f, 3f);
+                        item.Scale = new Vector3(sc, sc, sc);
+                        item.LastDataHash = (int)prefabItemId | (cook << 16);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindRope:
-                {
-                    string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
-                    if (p + 1 + 12 + 4 + 4 + 1 > end) break;
-                    byte state = data[p++];
-                    Vector3 startPt = Vec3Span(data, end, ref p);
-                    Quaternion startRot = QuatSpan(data, end, ref p);
-                    float cutoff = F32(data, p); p += 4;
-                    int boneCount = data[p++];
-                    item.PrefabName = prefab;
-                    item.PrefabId = state;
-                    item.PointA = startPt;
-                    item.Scale = new Vector3(cutoff, 0f, 0f);
-                    Vector3[] targets = item.TargetBones != null && item.TargetBones.Length == boneCount
-                        ? item.TargetBones : new Vector3[boneCount];
-                    Quaternion[] rots = item.TargetBoneRots != null && item.TargetBoneRots.Length == boneCount
-                        ? item.TargetBoneRots : new Quaternion[boneCount];
-                    bool[] scales = item.TargetBoneScaleOn != null && item.TargetBoneScaleOn.Length == boneCount
-                        ? item.TargetBoneScaleOn : new bool[boneCount];
-                    for (int i = 0; i < boneCount; i++)
                     {
-                        targets[i] = Vec3Span(data, end, ref p);
-                        rots[i] = QuatSpan(data, end, ref p);
-                        scales[i] = p < end ? data[p++] != 0 : true;
+                        string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                        if (p + 1 + 12 + 4 + 4 + 1 > end) break;
+                        byte state = data[p++];
+                        Vector3 startPt = Vec3Span(data, end, ref p);
+                        Quaternion startRot = QuatSpan(data, end, ref p);
+                        float cutoff = F32(data, p); p += 4;
+                        int boneCount = data[p++];
+                        item.PrefabName = prefab;
+                        item.PrefabId = state;
+                        item.PointA = startPt;
+                        item.Scale = new Vector3(cutoff, 0f, 0f);
+                        Vector3[] targets = item.TargetBones != null && item.TargetBones.Length == boneCount
+                            ? item.TargetBones : new Vector3[boneCount];
+                        Quaternion[] rots = item.TargetBoneRots != null && item.TargetBoneRots.Length == boneCount
+                            ? item.TargetBoneRots : new Quaternion[boneCount];
+                        bool[] scales = item.TargetBoneScaleOn != null && item.TargetBoneScaleOn.Length == boneCount
+                            ? item.TargetBoneScaleOn : new bool[boneCount];
+                        for (int i = 0; i < boneCount; i++)
+                        {
+                            targets[i] = Vec3Span(data, end, ref p);
+                            rots[i] = QuatSpan(data, end, ref p);
+                            scales[i] = p < end ? data[p++] != 0 : true;
+                        }
+                        item.TargetBones = targets;
+                        item.TargetBoneRots = rots;
+                        item.TargetBoneScaleOn = scales;
+                        SetTarget(item, targets.Length > 0 ? targets[0] : startPt, startRot);
+                        break;
                     }
-                    item.TargetBones = targets;
-                    item.TargetBoneRots = rots;
-                    item.TargetBoneScaleOn = scales;
-                    SetTarget(item, targets.Length > 0 ? targets[0] : startPt, startRot);
-                    break;
-                }
                 case SpectatorWorldProtocol.KindVine:
-                {
-                    string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
-                    Vector3 from = Vec3Span(data, end, ref p);
-                    Vector3 to = Vec3Span(data, end, ref p);
-                    Vector3 mid = Vec3Span(data, end, ref p);
-                    float meshLen = p + 4 <= end ? F32(data, p) : 40f;
-                    item.PrefabName = prefab;
-                    item.PointA = from;
-                    item.PointB = to;
-                    item.PointMid = mid;
-                    item.MeshLength = Mathf.Clamp(meshLen, 1f, 500f);
-                    item.LastDataHash = from.GetHashCode() ^ to.GetHashCode() ^ (int)Mathf.Round(mid.y * 100f);
-                    SetTarget(item, from, Quaternion.identity);
-                    break;
-                }
-                case SpectatorWorldProtocol.KindBeanVine:
-                {
-                    string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
-                    Vector3 pos = Vec3Span(data, end, ref p);
-                    Quaternion rot = QuatSpan(data, end, ref p);
-                    Vector3 scale = Vec3Span(data, end, ref p);
-                    Quaternion vRot = p + 4 <= end ? QuatSpan(data, end, ref p) : Quaternion.identity;
-                    string originPath = p + 1 <= end ? SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p) : "";
-                    item.PrefabName = prefab;
-                    item.Scale = scale;
-                    item.OriginRot = vRot;
-                    item.PrefabOriginPath = originPath;
-                    SetTarget(item, pos, rot);
-                    break;
-                }
-                case SpectatorWorldProtocol.KindCannon:
-                {
-                    Vector3 pos = Vec3Span(data, end, ref p);
-                    Quaternion rot = QuatSpan(data, end, ref p);
-                    if (p + 6 > end) break;
-                    float angleOff = F32(data, p); p += 4;
-                    bool lit = data[p++] != 0;
-                    float fireTime = F32(data, p); p += 4;
-                    item.FireTime = Mathf.Clamp(fireTime, 0.5f, 15f);
-                    item.LastDataHash = Mathf.RoundToInt(angleOff * 10f);
-                    item.Scale = new Vector3(angleOff, 0f, 0f);
-                    bool justLit = lit && !item.Lit;
-                    item.Lit = lit;
-                    SetTarget(item, pos, rot);
-                    if (justLit) StartCannonFuse(item);
-                    if (!lit && item.FuseStarted)
                     {
-                        item.FuseStarted = false;
-                        item.FirePlayed = false;
-                        item.LitStartAt = 0f;
+                        string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                        Vector3 from = Vec3Span(data, end, ref p);
+                        Vector3 to = Vec3Span(data, end, ref p);
+                        Vector3 mid = Vec3Span(data, end, ref p);
+                        float meshLen = p + 4 <= end ? F32(data, p) : 40f;
+                        item.PrefabName = prefab;
+                        item.PointA = from;
+                        item.PointB = to;
+                        item.PointMid = mid;
+                        item.MeshLength = Mathf.Clamp(meshLen, 1f, 500f);
+                        item.LastDataHash = from.GetHashCode() ^ to.GetHashCode() ^ (int)Mathf.Round(mid.y * 100f);
+                        SetTarget(item, from, Quaternion.identity);
+                        break;
                     }
-                    break;
-                }
+                case SpectatorWorldProtocol.KindBeanVine:
+                    {
+                        string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                        Vector3 pos = Vec3Span(data, end, ref p);
+                        Quaternion rot = QuatSpan(data, end, ref p);
+                        Vector3 scale = Vec3Span(data, end, ref p);
+                        Quaternion vRot = p + 4 <= end ? QuatSpan(data, end, ref p) : Quaternion.identity;
+                        string originPath = p + 1 <= end ? SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p) : "";
+                        item.PrefabName = prefab;
+                        item.Scale = scale;
+                        item.OriginRot = vRot;
+                        item.PrefabOriginPath = originPath;
+                        SetTarget(item, pos, rot);
+                        break;
+                    }
+                case SpectatorWorldProtocol.KindCannon:
+                    {
+                        Vector3 pos = Vec3Span(data, end, ref p);
+                        Quaternion rot = QuatSpan(data, end, ref p);
+                        if (p + 6 > end) break;
+                        float angleOff = F32(data, p); p += 4;
+                        bool lit = data[p++] != 0;
+                        float fireTime = F32(data, p); p += 4;
+                        item.FireTime = Mathf.Clamp(fireTime, 0.5f, 15f);
+                        item.LastDataHash = Mathf.RoundToInt(angleOff * 10f);
+                        item.Scale = new Vector3(angleOff, 0f, 0f);
+                        bool justLit = lit && !item.Lit;
+                        item.Lit = lit;
+                        SetTarget(item, pos, rot);
+                        if (justLit) StartCannonFuse(item);
+                        if (!lit && item.FuseStarted)
+                        {
+                            item.FuseStarted = false;
+                            item.FirePlayed = false;
+                            item.LitStartAt = 0f;
+                        }
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindAntiSphere:
-                {
-                    Vector3 pos = Vec3Span(data, end, ref p);
-                    Quaternion rot = QuatSpan(data, end, ref p);
-                    if (p + 8 > end) break;
-                    float radius = F32(data, p); p += 4;
-                    float life = F32(data, p); p += 4;
-                    item.Radius = Mathf.Clamp(radius, 0.5f, 200f);
-                    item.Lifetime = Mathf.Clamp(life, 0.5f, 120f);
-                    SetTarget(item, pos, rot);
-                    break;
-                }
+                    {
+                        Vector3 pos = Vec3Span(data, end, ref p);
+                        Quaternion rot = QuatSpan(data, end, ref p);
+                        if (p + 8 > end) break;
+                        float radius = F32(data, p); p += 4;
+                        float life = F32(data, p); p += 4;
+                        item.Radius = Mathf.Clamp(radius, 0.5f, 200f);
+                        item.Lifetime = Mathf.Clamp(life, 0.5f, 120f);
+                        SetTarget(item, pos, rot);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindProp:
-                {
-                    if (p + 1 > end) break;
-                    byte propKind = data[p++];
-                    string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
-                    Vector3 pos = Vec3Span(data, end, ref p);
-                    Quaternion rot = QuatSpan(data, end, ref p);
-                    item.PrefabId = propKind;
-                    item.PrefabName = prefab;
-                    SetTarget(item, pos, rot);
-                    break;
-                }
+                    {
+                        if (p + 1 > end) break;
+                        byte propKind = data[p++];
+                        string prefab = SpectatorWorldProtocol.ReadStringFromSpan(data, offset, length, ref p);
+                        Vector3 pos = Vec3Span(data, end, ref p);
+                        Quaternion rot = QuatSpan(data, end, ref p);
+                        item.PrefabId = propKind;
+                        item.PrefabName = prefab;
+                        SetTarget(item, pos, rot);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindHook:
-                {
-                    Vector3 from = Vec3Span(data, end, ref p);
-                    Vector3 to = Vec3Span(data, end, ref p);
-                    item.PointA = from;
-                    item.PointB = to;
-                    item.PointMid = (from + to) * 0.5f;
-                    SetTarget(item, (from + to) * 0.5f, Quaternion.identity);
-                    break;
-                }
+                    {
+                        Vector3 from = Vec3Span(data, end, ref p);
+                        Vector3 to = Vec3Span(data, end, ref p);
+                        item.PointA = from;
+                        item.PointB = to;
+                        item.PointMid = (from + to) * 0.5f;
+                        SetTarget(item, (from + to) * 0.5f, Quaternion.identity);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindBalloon:
-                {
-                    Vector3 pos = Vec3Span(data, end, ref p);
-                    Quaternion rot = QuatSpan(data, end, ref p);
-                    int colorIdx = p < end ? data[p] : 0;
-                    item.PrefabId = colorIdx;
-                    SetTarget(item, pos, rot);
-                    break;
-                }
+                    {
+                        Vector3 pos = Vec3Span(data, end, ref p);
+                        Quaternion rot = QuatSpan(data, end, ref p);
+                        int colorIdx = p < end ? data[p] : 0;
+                        item.PrefabId = colorIdx;
+                        SetTarget(item, pos, rot);
+                        break;
+                    }
             }
         }
 
@@ -704,26 +704,26 @@ namespace PeakCSR
             // 回放模式下过期清理交给时间轴 Seek 重算, 不按实时断流超时清除
             if (!ReplayModeActive)
             {
-            // 安全网: 超过 45 秒完全没收到某选手任何数据则清理其模型, 防陈旧残留
-            List<byte> deadSlots = null;
-            foreach (KeyValuePair<byte, SlotWorld> kv in Worlds)
-            {
-                if (now - kv.Value.LastHeardAt > 45f)
+                // 安全网: 超过 45 秒完全没收到某选手任何数据则清理其模型, 防陈旧残留
+                List<byte> deadSlots = null;
+                foreach (KeyValuePair<byte, SlotWorld> kv in Worlds)
                 {
-                    ClearSlotVisuals(kv.Value);
-                    if (deadSlots == null) deadSlots = new List<byte>();
-                    deadSlots.Add(kv.Key);
+                    if (now - kv.Value.LastHeardAt > 45f)
+                    {
+                        ClearSlotVisuals(kv.Value);
+                        if (deadSlots == null) deadSlots = new List<byte>();
+                        deadSlots.Add(kv.Key);
+                    }
                 }
-            }
-            if (deadSlots != null) for (int i = 0; i < deadSlots.Count; i++) Worlds.Remove(deadSlots[i]);
+                if (deadSlots != null) for (int i = 0; i < deadSlots.Count; i++) Worlds.Remove(deadSlots[i]);
 
-            // 进入观战或长时间收不到任何世界数据时请求补发, 不每 4 秒无意义刷全量 (平时有实时流与心跳)
-            if (!_resyncRequested || (Worlds.Count == 0 && now - _lastResyncAt > 5f))
-            {
-                _resyncRequested = true;
-                _lastResyncAt = now;
-                SpectatorWorldTransport.SendToServer(SpectatorWorldProtocol.BuildSimpleFrame(SpectatorWorldProtocol.MsgResync));
-            }
+                // 进入观战或长时间收不到任何世界数据时请求补发, 不每 4 秒无意义刷全量 (平时有实时流与心跳)
+                if (!_resyncRequested || (Worlds.Count == 0 && now - _lastResyncAt > 5f))
+                {
+                    _resyncRequested = true;
+                    _lastResyncAt = now;
+                    SpectatorWorldTransport.SendToServer(SpectatorWorldProtocol.BuildSimpleFrame(SpectatorWorldProtocol.MsgResync));
+                }
             }
 
             if (!ReplayModeActive)
@@ -914,177 +914,177 @@ namespace PeakCSR
             switch (item.Kind)
             {
                 case SpectatorWorldProtocol.KindItem:
-                {
-                    GameObject srcPrefab = null;
-                    Item itemPrefab = null;
-                    try { itemPrefab = GhostItemTrack.ResolvePrefab((ushort)item.PrefabId); } catch { }
-                    if (itemPrefab != null) srcPrefab = itemPrefab.gameObject;
-                    if (srcPrefab == null && !string.IsNullOrEmpty(item.PrefabName)) srcPrefab = LoadPlacedPrefab(item.PrefabName);
-                    GameObject go = srcPrefab != null ? BuildCleanVisual(srcPrefab, "PCSR_World_Item_" + item.PrefabId, true, false) : null;
-                    if (go == null) return;
-                    HideReferenceGripHands(go);
-                    item.BuiltDataHash = item.LastDataHash;
-                    item.Root = go;
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.Scale, true);
-                    ApplyOwnedTint(go, item.LastDataHash > 0 ? (item.LastDataHash >> 16) & 0xFF : 0, slot, item);
-                    ApplyTrailParticles(go, item.TrailOn);
-                    item.AppliedTrailOn = item.TrailOn;
-                    break;
-                }
+                    {
+                        GameObject srcPrefab = null;
+                        Item itemPrefab = null;
+                        try { itemPrefab = GhostItemTrack.ResolvePrefab((ushort)item.PrefabId); } catch { }
+                        if (itemPrefab != null) srcPrefab = itemPrefab.gameObject;
+                        if (srcPrefab == null && !string.IsNullOrEmpty(item.PrefabName)) srcPrefab = LoadPlacedPrefab(item.PrefabName);
+                        GameObject go = srcPrefab != null ? BuildCleanVisual(srcPrefab, "PCSR_World_Item_" + item.PrefabId, true, false) : null;
+                        if (go == null) return;
+                        HideReferenceGripHands(go);
+                        item.BuiltDataHash = item.LastDataHash;
+                        item.Root = go;
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.Scale, true);
+                        ApplyOwnedTint(go, item.LastDataHash > 0 ? (item.LastDataHash >> 16) & 0xFF : 0, slot, item);
+                        ApplyTrailParticles(go, item.TrailOn);
+                        item.AppliedTrailOn = item.TrailOn;
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindRope:
-                {
-                    GameObject prefab = GetSpoolRopePrefab(item.PrefabName);
-                    if (prefab == null || prefab.GetComponentInChildren<RopeBoneVisualizer>(true) == null) prefab = LoadPlacedPrefab(item.PrefabName);
-                    if (prefab == null || prefab.GetComponentInChildren<RopeBoneVisualizer>(true) == null) prefab = LoadFirstRopePrefab();
-                    if (prefab == null) return;
+                    {
+                        GameObject prefab = GetSpoolRopePrefab(item.PrefabName);
+                        if (prefab == null || prefab.GetComponentInChildren<RopeBoneVisualizer>(true) == null) prefab = LoadPlacedPrefab(item.PrefabName);
+                        if (prefab == null || prefab.GetComponentInChildren<RopeBoneVisualizer>(true) == null) prefab = LoadFirstRopePrefab();
+                        if (prefab == null) return;
 
-                    // 剥离脚本前缓存 prefab 的 RopeBoneVisualizer 材质与骨骼根路径
-                    string boneRootRelPath = FindBoneRootRelPath(prefab);
-                    Material[] srcRopeMats = FindPrefabRopeMaterials(prefab);
-                    GameObject go = BuildCleanVisual(prefab, "PCSR_World_Rope_" + item.Id, false, false, false);
-                    if (go == null) return;
-                    SkinnedMeshRenderer smr = go.GetComponentInChildren<SkinnedMeshRenderer>(true);
-                    if (smr == null) { DestroyGo(go); return; }
-                    Transform boneRoot = !string.IsNullOrEmpty(boneRootRelPath) ? go.transform.Find(boneRootRelPath) : null;
-                    if (boneRoot == null) boneRoot = FindBestBoneRoot(go.transform, item.TargetBones != null ? item.TargetBones.Length : 0);
-                    List<Transform> sortedBones = new List<Transform>(boneRoot.GetComponentsInChildren<Transform>(true));
-                    sortedBones.Remove(boneRoot);
-                    sortedBones.Sort(CompareBoneNames);
-                    item.Bones = sortedBones.ToArray();
-                    smr.updateWhenOffscreen = true;
-                    // 只启用主绳索 SkinnedMeshRenderer, 隐藏附带预览网格 (与 RANKED 原生 BuildRope 一致)
-                    foreach (Renderer r in go.GetComponentsInChildren<Renderer>(true))
-                    {
-                        if (r != null) r.enabled = (r == smr);
-                    }
-                    item.SkinnedRenderer = smr;
-                    Material srcMat = (srcRopeMats != null && item.PrefabId == 1 && srcRopeMats[0] != null)
-                        ? srcRopeMats[0] : (srcRopeMats != null && srcRopeMats[1] != null ? srcRopeMats[1] : smr.sharedMaterial);
-                    item.SpoolMat = srcRopeMats[0] != null ? new Material(srcRopeMats[0]) : null;
-                    item.RopeMat = srcRopeMats[1] != null ? new Material(srcRopeMats[1]) : (item.SpoolMat != null ? new Material(item.SpoolMat) : null);
-                    if (item.SpoolMat == null || item.RopeMat == null)
-                    {
-                        if (srcMat != null)
+                        // 剥离脚本前缓存 prefab 的 RopeBoneVisualizer 材质与骨骼根路径
+                        string boneRootRelPath = FindBoneRootRelPath(prefab);
+                        Material[] srcRopeMats = FindPrefabRopeMaterials(prefab);
+                        GameObject go = BuildCleanVisual(prefab, "PCSR_World_Rope_" + item.Id, false, false, false);
+                        if (go == null) return;
+                        SkinnedMeshRenderer smr = go.GetComponentInChildren<SkinnedMeshRenderer>(true);
+                        if (smr == null) { DestroyGo(go); return; }
+                        Transform boneRoot = !string.IsNullOrEmpty(boneRootRelPath) ? go.transform.Find(boneRootRelPath) : null;
+                        if (boneRoot == null) boneRoot = FindBestBoneRoot(go.transform, item.TargetBones != null ? item.TargetBones.Length : 0);
+                        List<Transform> sortedBones = new List<Transform>(boneRoot.GetComponentsInChildren<Transform>(true));
+                        sortedBones.Remove(boneRoot);
+                        sortedBones.Sort(CompareBoneNames);
+                        item.Bones = sortedBones.ToArray();
+                        smr.updateWhenOffscreen = true;
+                        // 只启用主绳索 SkinnedMeshRenderer, 隐藏附带预览网格 (与 RANKED 原生 BuildRope 一致)
+                        foreach (Renderer r in go.GetComponentsInChildren<Renderer>(true))
                         {
-                            if (item.SpoolMat == null) item.SpoolMat = new Material(srcMat);
-                            if (item.RopeMat == null) item.RopeMat = new Material(srcMat);
+                            if (r != null) r.enabled = (r == smr);
                         }
-                    }
-                    Material initialMat = item.PrefabId == 1 ? item.SpoolMat : item.RopeMat;
-                    if (initialMat != null) smr.sharedMaterial = initialMat;
-                    item.Root = go;
-                    SetTransformIfChanged(item, Vector3.zero, Quaternion.identity, Vector3.one, true);
-                    if (item.TargetBones != null)
-                    {
-                        item.CurrentBones = new Vector3[item.TargetBones.Length];
-                        if (item.TargetBoneRots == null || item.TargetBoneRots.Length != item.TargetBones.Length)
-                            item.TargetBoneRots = new Quaternion[item.TargetBones.Length];
-                        item.CurrentBoneRots = new Quaternion[item.TargetBones.Length];
-                        for (int i = 0; i < item.TargetBones.Length; i++)
+                        item.SkinnedRenderer = smr;
+                        Material srcMat = (srcRopeMats != null && item.PrefabId == 1 && srcRopeMats[0] != null)
+                            ? srcRopeMats[0] : (srcRopeMats != null && srcRopeMats[1] != null ? srcRopeMats[1] : smr.sharedMaterial);
+                        item.SpoolMat = srcRopeMats[0] != null ? new Material(srcRopeMats[0]) : null;
+                        item.RopeMat = srcRopeMats[1] != null ? new Material(srcRopeMats[1]) : (item.SpoolMat != null ? new Material(item.SpoolMat) : null);
+                        if (item.SpoolMat == null || item.RopeMat == null)
                         {
-                            item.CurrentBones[i] = item.TargetBones[i];
-                            item.CurrentBoneRots[i] = item.TargetBoneRots[i];
-                            if (i < item.Bones.Length && item.Bones[i] != null)
+                            if (srcMat != null)
                             {
-                                item.Bones[i].position = item.TargetBones[i];
-                                item.Bones[i].rotation = item.TargetBoneRots[i];
-                                item.Bones[i].localScale = (item.TargetBoneScaleOn == null || item.TargetBoneScaleOn[i]) ? Vector3.one : Vector3.zero;
+                                if (item.SpoolMat == null) item.SpoolMat = new Material(srcMat);
+                                if (item.RopeMat == null) item.RopeMat = new Material(srcMat);
                             }
                         }
+                        Material initialMat = item.PrefabId == 1 ? item.SpoolMat : item.RopeMat;
+                        if (initialMat != null) smr.sharedMaterial = initialMat;
+                        item.Root = go;
+                        SetTransformIfChanged(item, Vector3.zero, Quaternion.identity, Vector3.one, true);
+                        if (item.TargetBones != null)
+                        {
+                            item.CurrentBones = new Vector3[item.TargetBones.Length];
+                            if (item.TargetBoneRots == null || item.TargetBoneRots.Length != item.TargetBones.Length)
+                                item.TargetBoneRots = new Quaternion[item.TargetBones.Length];
+                            item.CurrentBoneRots = new Quaternion[item.TargetBones.Length];
+                            for (int i = 0; i < item.TargetBones.Length; i++)
+                            {
+                                item.CurrentBones[i] = item.TargetBones[i];
+                                item.CurrentBoneRots[i] = item.TargetBoneRots[i];
+                                if (i < item.Bones.Length && item.Bones[i] != null)
+                                {
+                                    item.Bones[i].position = item.TargetBones[i];
+                                    item.Bones[i].rotation = item.TargetBoneRots[i];
+                                    item.Bones[i].localScale = (item.TargetBoneScaleOn == null || item.TargetBoneScaleOn[i]) ? Vector3.one : Vector3.zero;
+                                }
+                            }
+                        }
+                        ApplyOwnedTint(go, 0, slot, item);
+                        break;
                     }
-                    ApplyOwnedTint(go, 0, slot, item);
-                    break;
-                }
                 case SpectatorWorldProtocol.KindVine:
-                {
-                    GameObject prefab = LoadPlacedPrefab(item.PrefabName);
-                    if (prefab == null) return;
-                    GameObject go = BuildCleanVisual(prefab, "PCSR_World_Vine_" + item.Id, false, false, false);
-                    if (go == null) return;
-                    item.OwnedMat = ConfigureVineVisual(go, item.PointA, item.PointB, item.PointMid, item.MeshLength);
-                    item.Root = go;
-                    SetTransformIfChanged(item, item.PointA, Quaternion.identity, Vector3.one, true);
-                    ApplyOwnedTint(go, 0, slot, item);
-                    break;
-                }
-                case SpectatorWorldProtocol.KindBeanVine:
-                {
-                    GameObject prefab = LoadPlacedPrefab(item.PrefabName);
-                    if (prefab == null) return;
-                    GameObject go = BuildCleanVisual(prefab, "PCSR_World_BeanVine_" + item.Id, false, false, true);
-                    if (go == null) return;
-                    item.Root = go;
-                    item.RootScale = go.transform.localScale.sqrMagnitude > 0.000001f ? go.transform.localScale : Vector3.one;
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale, true);
-                    Transform origin = null;
-                    if (!string.IsNullOrEmpty(item.PrefabOriginPath))
-                        origin = go.transform.Find(item.PrefabOriginPath);
-                    if (origin == null) origin = FindChildByName(go.transform, "vineorigin");
-                    if (origin != null)
                     {
-                        item.ScaleTarget = origin;
-                        item.ScaleTarget.localScale = item.Scale;
-                        item.ScaleTarget.localRotation = item.OriginRot;
+                        GameObject prefab = LoadPlacedPrefab(item.PrefabName);
+                        if (prefab == null) return;
+                        GameObject go = BuildCleanVisual(prefab, "PCSR_World_Vine_" + item.Id, false, false, false);
+                        if (go == null) return;
+                        item.OwnedMat = ConfigureVineVisual(go, item.PointA, item.PointB, item.PointMid, item.MeshLength);
+                        item.Root = go;
+                        SetTransformIfChanged(item, item.PointA, Quaternion.identity, Vector3.one, true);
+                        ApplyOwnedTint(go, 0, slot, item);
+                        break;
                     }
-                    ApplyOwnedTint(go, 0, slot, item);
-                    break;
-                }
+                case SpectatorWorldProtocol.KindBeanVine:
+                    {
+                        GameObject prefab = LoadPlacedPrefab(item.PrefabName);
+                        if (prefab == null) return;
+                        GameObject go = BuildCleanVisual(prefab, "PCSR_World_BeanVine_" + item.Id, false, false, true);
+                        if (go == null) return;
+                        item.Root = go;
+                        item.RootScale = go.transform.localScale.sqrMagnitude > 0.000001f ? go.transform.localScale : Vector3.one;
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale, true);
+                        Transform origin = null;
+                        if (!string.IsNullOrEmpty(item.PrefabOriginPath))
+                            origin = go.transform.Find(item.PrefabOriginPath);
+                        if (origin == null) origin = FindChildByName(go.transform, "vineorigin");
+                        if (origin != null)
+                        {
+                            item.ScaleTarget = origin;
+                            item.ScaleTarget.localScale = item.Scale;
+                            item.ScaleTarget.localRotation = item.OriginRot;
+                        }
+                        ApplyOwnedTint(go, 0, slot, item);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindCannon:
-                {
-                    GameObject template = FindCannonTemplateCached();
-                    GameObject go = template != null ? BuildCleanVisual(template, "PCSR_World_Cannon_" + item.Id, false, true, true) : null;
-                    if (go == null) return;
-                    item.Root = go;
-                    item.RootScale = template.transform.localScale.sqrMagnitude > 0.000001f ? template.transform.localScale : Vector3.one;
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale, true);
-                    ApplyCannonAngle(item, true);
-                    ApplyOwnedTint(go, 0, slot, item);
-                    if (item.Lit) StartCannonFuse(item);
-                    break;
-                }
+                    {
+                        GameObject template = FindCannonTemplateCached();
+                        GameObject go = template != null ? BuildCleanVisual(template, "PCSR_World_Cannon_" + item.Id, false, true, true) : null;
+                        if (go == null) return;
+                        item.Root = go;
+                        item.RootScale = template.transform.localScale.sqrMagnitude > 0.000001f ? template.transform.localScale : Vector3.one;
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale, true);
+                        ApplyCannonAngle(item, true);
+                        ApplyOwnedTint(go, 0, slot, item);
+                        if (item.Lit) StartCannonFuse(item);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindAntiSphere:
-                {
-                    GameObject go = BuildAntiSphereVisual(item.Radius);
-                    if (go == null) return;
-                    item.Root = go;
-                    item.RootScale = Vector3.one;
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one * AntiSphereScale(item.Radius), true);
-                    break;
-                }
+                    {
+                        GameObject go = BuildAntiSphereVisual(item.Radius);
+                        if (go == null) return;
+                        item.Root = go;
+                        item.RootScale = Vector3.one;
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one * AntiSphereScale(item.Radius), true);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindProp:
-                {
-                    GameObject prefab = LoadPlacedPrefab(item.PrefabName);
-                    if (prefab == null) return;
-                    GameObject go = BuildCleanVisual(prefab, "PCSR_World_Prop_" + item.Id, false, false, false);
-                    if (go == null) return;
-                    Transform ghostPart = FindDeepChild(go.transform, "ghostPart");
-                    if (ghostPart != null) ghostPart.gameObject.SetActive(false);
-                    Transform previewPart = FindDeepChild(go.transform, "Preview");
-                    if (previewPart != null) previewPart.gameObject.SetActive(false);
-                    HideReferenceGripHands(go);
-                    item.Root = go;
-                    Vector3 sc = prefab.transform.localScale.sqrMagnitude > 0.000001f ? prefab.transform.localScale : Vector3.one;
-                    item.RootScale = sc;
-                    SetTransformIfChanged(item, item.TargetPos, item.TargetRot, sc, true);
-                    break;
-                }
+                    {
+                        GameObject prefab = LoadPlacedPrefab(item.PrefabName);
+                        if (prefab == null) return;
+                        GameObject go = BuildCleanVisual(prefab, "PCSR_World_Prop_" + item.Id, false, false, false);
+                        if (go == null) return;
+                        Transform ghostPart = FindDeepChild(go.transform, "ghostPart");
+                        if (ghostPart != null) ghostPart.gameObject.SetActive(false);
+                        Transform previewPart = FindDeepChild(go.transform, "Preview");
+                        if (previewPart != null) previewPart.gameObject.SetActive(false);
+                        HideReferenceGripHands(go);
+                        item.Root = go;
+                        Vector3 sc = prefab.transform.localScale.sqrMagnitude > 0.000001f ? prefab.transform.localScale : Vector3.one;
+                        item.RootScale = sc;
+                        SetTransformIfChanged(item, item.TargetPos, item.TargetRot, sc, true);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindHook:
-                {
-                    GameObject go = BuildHookChainVisual(item.PointA, item.PointB);
-                    if (go == null) return;
-                    item.Root = go;
-                    SetTransformIfChanged(item, Vector3.zero, Quaternion.identity, Vector3.one, true);
-                    break;
-                }
+                    {
+                        GameObject go = BuildHookChainVisual(item.PointA, item.PointB);
+                        if (go == null) return;
+                        item.Root = go;
+                        SetTransformIfChanged(item, Vector3.zero, Quaternion.identity, Vector3.one, true);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindBalloon:
-                {
-                    GameObject go = BuildBalloonVisual(item.PrefabId);
-                    if (go == null) return;
-                    item.Root = go;
-                    item.RootScale = Vector3.one;
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one, true);
-                    break;
-                }
+                    {
+                        GameObject go = BuildBalloonVisual(item.PrefabId);
+                        if (go == null) return;
+                        item.Root = go;
+                        item.RootScale = Vector3.one;
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one, true);
+                        break;
+                    }
             }
         }
 
@@ -1543,78 +1543,78 @@ namespace PeakCSR
             switch (item.Kind)
             {
                 case SpectatorWorldProtocol.KindItem:
-                {
-                    Vector3 nextScale = Vector3.Lerp(item.Root.transform.localScale, item.Scale, 1f - Mathf.Exp(-dt * 10f));
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, nextScale);
-                    if (item.LastDataHash != item.BuiltDataHash)
                     {
-                        item.BuiltDataHash = item.LastDataHash;
-                        ApplyOwnedTint(item.Root, (item.LastDataHash >> 16) & 0xFF, slot, item);
+                        Vector3 nextScale = Vector3.Lerp(item.Root.transform.localScale, item.Scale, 1f - Mathf.Exp(-dt * 10f));
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, nextScale);
+                        if (item.LastDataHash != item.BuiltDataHash)
+                        {
+                            item.BuiltDataHash = item.LastDataHash;
+                            ApplyOwnedTint(item.Root, (item.LastDataHash >> 16) & 0xFF, slot, item);
+                        }
+                        if (item.AppliedTrailOn != item.TrailOn)
+                        {
+                            item.AppliedTrailOn = item.TrailOn;
+                            ApplyTrailParticles(item.Root, item.TrailOn);
+                        }
+                        break;
                     }
-                    if (item.AppliedTrailOn != item.TrailOn)
-                    {
-                        item.AppliedTrailOn = item.TrailOn;
-                        ApplyTrailParticles(item.Root, item.TrailOn);
-                    }
-                    break;
-                }
                 case SpectatorWorldProtocol.KindRope:
-                {
-                    DriveRope(item, dt);
-                    break;
-                }
+                    {
+                        DriveRope(item, dt);
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindBeanVine:
-                {
-                    if (item.ScaleTarget != null)
                     {
-                        float k = 1f - Mathf.Exp(-dt * 8f);
-                        Vector3 curS = item.ScaleTarget.localScale;
-                        Vector3 wantS = Vector3.Lerp(curS, item.Scale, k);
-                        if ((wantS - curS).sqrMagnitude > 0.0000001f)
-                            item.ScaleTarget.localScale = wantS;
-                        Quaternion curR = item.ScaleTarget.localRotation;
-                        Quaternion nextR = Quaternion.Slerp(curR, item.OriginRot, k);
-                        if (Quaternion.Angle(curR, nextR) > 0.01f)
-                            item.ScaleTarget.localRotation = nextR;
+                        if (item.ScaleTarget != null)
+                        {
+                            float k = 1f - Mathf.Exp(-dt * 8f);
+                            Vector3 curS = item.ScaleTarget.localScale;
+                            Vector3 wantS = Vector3.Lerp(curS, item.Scale, k);
+                            if ((wantS - curS).sqrMagnitude > 0.0000001f)
+                                item.ScaleTarget.localScale = wantS;
+                            Quaternion curR = item.ScaleTarget.localRotation;
+                            Quaternion nextR = Quaternion.Slerp(curR, item.OriginRot, k);
+                            if (Quaternion.Angle(curR, nextR) > 0.01f)
+                                item.ScaleTarget.localRotation = nextR;
+                        }
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale);
+                        break;
                     }
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale);
-                    break;
-                }
                 case SpectatorWorldProtocol.KindCannon:
-                {
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale);
-                    if (!item.Lit) ApplyCannonAngle(item, false);
-                    if (item.Lit && item.LitStartAt > 0f && now - item.LitStartAt >= item.FireTime && !item.FirePlayed)
                     {
-                        item.FirePlayed = true;
-                        PlayCannonFireVisual(item);
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, item.RootScale);
+                        if (!item.Lit) ApplyCannonAngle(item, false);
+                        if (item.Lit && item.LitStartAt > 0f && now - item.LitStartAt >= item.FireTime && !item.FirePlayed)
+                        {
+                            item.FirePlayed = true;
+                            PlayCannonFireVisual(item);
+                        }
+                        if (item.Lit && item.LitStartAt > 0f && now - item.LitStartAt >= item.FireTime + 2f)
+                        {
+                            item.Lit = false;
+                            item.FuseStarted = false;
+                        }
+                        break;
                     }
-                    if (item.Lit && item.LitStartAt > 0f && now - item.LitStartAt >= item.FireTime + 2f)
-                    {
-                        item.Lit = false;
-                        item.FuseStarted = false;
-                    }
-                    break;
-                }
                 case SpectatorWorldProtocol.KindAntiSphere:
-                {
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one * AntiSphereScale(item.Radius));
-                    break;
-                }
-                case SpectatorWorldProtocol.KindHook:
-                {
-                    if (item.Root != null)
                     {
-                        LineRenderer lr = item.Root.GetComponent<LineRenderer>();
-                        UpdateHookLinePositions(lr, item.PointA, item.PointB);
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one * AntiSphereScale(item.Radius));
+                        break;
                     }
-                    break;
-                }
+                case SpectatorWorldProtocol.KindHook:
+                    {
+                        if (item.Root != null)
+                        {
+                            LineRenderer lr = item.Root.GetComponent<LineRenderer>();
+                            UpdateHookLinePositions(lr, item.PointA, item.PointB);
+                        }
+                        break;
+                    }
                 case SpectatorWorldProtocol.KindBalloon:
-                {
-                    SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one);
-                    break;
-                }
+                    {
+                        SetTransformIfChanged(item, item.SmoothPos, item.SmoothRot, Vector3.one);
+                        break;
+                    }
             }
         }
 

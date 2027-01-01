@@ -3,9 +3,9 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using RankedPeak.Services;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using RankedPeak.Services;
 using UnityEngine;
 using UnityEngine.Networking;
 

@@ -3,8 +3,8 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Text;
 using HarmonyLib;
-using RankedPeak.Localization;
 using RankedPeak.Live;
+using RankedPeak.Localization;
 using RankedPeak.Services;
 using RankedPeak.Ui;
 using RankedPeak.Ui.Native;
@@ -783,12 +783,12 @@ namespace PeakCSR
             string roomText = CsrLoc.T("chat.channel.room");
             if (roomAvail && _roomUnread > 0) roomText += "(" + Mathf.Min(99, _roomUnread) + ")";
 
-        bool stateDirty = !_barLabelStateInit || _lastBarGlobalActive != globalActive;
-        if (stateDirty)
-        {
-            _barLabelStateInit = true;
-            _lastBarGlobalActive = globalActive;
-            _lastBarRoomActive = !globalActive;
+            bool stateDirty = !_barLabelStateInit || _lastBarGlobalActive != globalActive;
+            if (stateDirty)
+            {
+                _barLabelStateInit = true;
+                _lastBarGlobalActive = globalActive;
+                _lastBarRoomActive = !globalActive;
                 Color activeCol = new Color(0.16f, 0.42f, 0.90f, 0.95f);
                 Color idleCol = new Color(0.36f, 0.39f, 0.44f, 0.85f);
                 if (_imgGlobal != null) _imgGlobal.color = globalActive ? activeCol : idleCol;

@@ -504,105 +504,105 @@ namespace PeakCSR
             switch (kind)
             {
                 case "close":
-                {
-                    long winMs = Long(ev, "w");
-                    long diff = Long(ev, "d");
-                    if (string.IsNullOrEmpty(actorNameHtml) || winMs <= 0 || diff <= 0) return "";
-                    return CsrLoc.T("hl.close",
-                        actorNameHtml,
-                        string.IsNullOrEmpty(targetNameHtml) ? "?" : targetNameHtml,
-                        Wrap("7CE38B", CsrFormat.FormatClockMs(winMs)),
-                        Wrap("FF9F43", FormatSecondsTrim(diff)));
-                }
+                    {
+                        long winMs = Long(ev, "w");
+                        long diff = Long(ev, "d");
+                        if (string.IsNullOrEmpty(actorNameHtml) || winMs <= 0 || diff <= 0) return "";
+                        return CsrLoc.T("hl.close",
+                            actorNameHtml,
+                            string.IsNullOrEmpty(targetNameHtml) ? "?" : targetNameHtml,
+                            Wrap("7CE38B", CsrFormat.FormatClockMs(winMs)),
+                            Wrap("FF9F43", FormatSecondsTrim(diff)));
+                    }
                 case "pb":
-                {
-                    int cat = Int(ev, "cat", 0);
-                    int sub = Int(ev, "sub", 0);
-                    PcsrPlaystyle ps = Playstyles.FromInt(Int(ev, "ps", 0));
-                    long t = Long(ev, "t");
-                    long g = Long(ev, "g");
-                    if (t <= 0 || string.IsNullOrEmpty(actorNameHtml)) return "";
-                    string label = DescribePbLabel(cat, sub, ps);
-                    string body = CsrLoc.T("hl.pb", actorNameHtml, label, Wrap("7CE38B", CsrFormat.FormatClockMs(t)));
-                    if (g > 0)
                     {
-                        body += " " + CsrLoc.T("hl.pb.gain", Wrap("7CE38B", "-" + FormatSecondsTrim(g)));
+                        int cat = Int(ev, "cat", 0);
+                        int sub = Int(ev, "sub", 0);
+                        PcsrPlaystyle ps = Playstyles.FromInt(Int(ev, "ps", 0));
+                        long t = Long(ev, "t");
+                        long g = Long(ev, "g");
+                        if (t <= 0 || string.IsNullOrEmpty(actorNameHtml)) return "";
+                        string label = DescribePbLabel(cat, sub, ps);
+                        string body = CsrLoc.T("hl.pb", actorNameHtml, label, Wrap("7CE38B", CsrFormat.FormatClockMs(t)));
+                        if (g > 0)
+                        {
+                            body += " " + CsrLoc.T("hl.pb.gain", Wrap("7CE38B", "-" + FormatSecondsTrim(g)));
+                        }
+                        return body;
                     }
-                    return body;
-                }
                 case "top1":
-                {
-                    int cat = Int(ev, "cat", 0);
-                    int sub = Int(ev, "sub", 0);
-                    PcsrPlaystyle ps = Playstyles.FromInt(Int(ev, "ps", 0));
-                    long t = Long(ev, "t");
-                    if (t <= 0 || string.IsNullOrEmpty(actorNameHtml)) return "";
-                    string label = DescribePbLabel(cat, sub, ps);
-                    return CsrLoc.T("hl.top1", actorNameHtml, label, Wrap("FFCC40", CsrFormat.FormatClockMs(t)));
-                }
+                    {
+                        int cat = Int(ev, "cat", 0);
+                        int sub = Int(ev, "sub", 0);
+                        PcsrPlaystyle ps = Playstyles.FromInt(Int(ev, "ps", 0));
+                        long t = Long(ev, "t");
+                        if (t <= 0 || string.IsNullOrEmpty(actorNameHtml)) return "";
+                        string label = DescribePbLabel(cat, sub, ps);
+                        return CsrLoc.T("hl.top1", actorNameHtml, label, Wrap("FFCC40", CsrFormat.FormatClockMs(t)));
+                    }
                 case "streak":
-                {
-                    int s = Int(ev, "s", 0);
-                    if (s < 3 || string.IsNullOrEmpty(actorNameHtml)) return "";
-                    string color = s >= 20 ? "FF5E5E" : (s >= 15 ? "FF7B39" : (s >= 10 ? "FF9F43" : "FFCC40"));
-                    string sText = Wrap(color, s.ToString(CultureInfo.InvariantCulture));
-                    string key = s >= 20 ? "hl.streak.legend"
-                        : (s >= 15 ? "hl.streak.high"
-                        : (s >= 10 ? "hl.streak.10"
-                        : (s >= 5 ? "hl.streak.5" : "hl.streak.3")));
-                    return CsrLoc.T(key, actorNameHtml, sText);
-                }
+                    {
+                        int s = Int(ev, "s", 0);
+                        if (s < 3 || string.IsNullOrEmpty(actorNameHtml)) return "";
+                        string color = s >= 20 ? "FF5E5E" : (s >= 15 ? "FF7B39" : (s >= 10 ? "FF9F43" : "FFCC40"));
+                        string sText = Wrap(color, s.ToString(CultureInfo.InvariantCulture));
+                        string key = s >= 20 ? "hl.streak.legend"
+                            : (s >= 15 ? "hl.streak.high"
+                            : (s >= 10 ? "hl.streak.10"
+                            : (s >= 5 ? "hl.streak.5" : "hl.streak.3")));
+                        return CsrLoc.T(key, actorNameHtml, sText);
+                    }
                 case "streak_end":
-                {
-                    // ev.a 是被终结者(上报者本人), ev.b 是终结者(本局胜方)
-                    int s = Int(ev, "s", 0);
-                    if (s < 5 || string.IsNullOrEmpty(actorNameHtml)) return "";
-                    string terminatorHtml = string.IsNullOrEmpty(targetNameHtml) ? "?" : targetNameHtml;
-                    return CsrLoc.T("hl.streak.end",
-                        terminatorHtml,
-                        actorNameHtml,
-                        Wrap("FF9F43", s.ToString(CultureInfo.InvariantCulture)));
-                }
+                    {
+                        // ev.a 是被终结者(上报者本人), ev.b 是终结者(本局胜方)
+                        int s = Int(ev, "s", 0);
+                        if (s < 5 || string.IsNullOrEmpty(actorNameHtml)) return "";
+                        string terminatorHtml = string.IsNullOrEmpty(targetNameHtml) ? "?" : targetNameHtml;
+                        return CsrLoc.T("hl.streak.end",
+                            terminatorHtml,
+                            actorNameHtml,
+                            Wrap("FF9F43", s.ToString(CultureInfo.InvariantCulture)));
+                    }
                 case "tier":
-                {
-                    int tier = Int(ev, "tier", 0);
-                    if (tier != 1 && tier != 2) return "";
-                    if (string.IsNullOrEmpty(actorNameHtml)) return "";
-                    string tierName = tier == 2 ? CsrLoc.T("tier.sherpa") : CsrLoc.T("tier.alpinist");
-                    string color = tier == 2 ? "D58BFF" : "55FFFF";
-                    return CsrLoc.T("hl.tier", actorNameHtml, Wrap(color, tierName));
-                }
+                    {
+                        int tier = Int(ev, "tier", 0);
+                        if (tier != 1 && tier != 2) return "";
+                        if (string.IsNullOrEmpty(actorNameHtml)) return "";
+                        string tierName = tier == 2 ? CsrLoc.T("tier.sherpa") : CsrLoc.T("tier.alpinist");
+                        string color = tier == 2 ? "D58BFF" : "55FFFF";
+                        return CsrLoc.T("hl.tier", actorNameHtml, Wrap(color, tierName));
+                    }
                 case "penalty":
-                {
-                    if (string.IsNullOrEmpty(actorNameHtml)) return "";
-                    int pt = Int(ev, "pt", 0);
-                    string name = actorNameHtml;
-                    if (pt == 1)
                     {
-                        int mins = Int(ev, "v", 0);
-                        if (mins <= 0) return "";
-                        string reasonCode = SanitizeAscii(Str(ev, "r"), 32, false);
-                        string reasonKey = "behavior.reason." + reasonCode;
-                        string reasonText = CsrLoc.T(reasonKey);
-                        if (reasonText == reasonKey) reasonText = CsrLoc.T("behavior.reason.generic");
-                        return CsrLoc.T("hl.penalty.cooldown", name, reasonText,
-                            Wrap("FFC857", BehaviorRules.FormatMinutes(mins)));
+                        if (string.IsNullOrEmpty(actorNameHtml)) return "";
+                        int pt = Int(ev, "pt", 0);
+                        string name = actorNameHtml;
+                        if (pt == 1)
+                        {
+                            int mins = Int(ev, "v", 0);
+                            if (mins <= 0) return "";
+                            string reasonCode = SanitizeAscii(Str(ev, "r"), 32, false);
+                            string reasonKey = "behavior.reason." + reasonCode;
+                            string reasonText = CsrLoc.T(reasonKey);
+                            if (reasonText == reasonKey) reasonText = CsrLoc.T("behavior.reason.generic");
+                            return CsrLoc.T("hl.penalty.cooldown", name, reasonText,
+                                Wrap("FFC857", BehaviorRules.FormatMinutes(mins)));
+                        }
+                        if (pt == 2)
+                        {
+                            long until = Long(ev, "v");
+                            if (until <= 0) return CsrLoc.T("hl.penalty.ban.perm", name);
+                            return CsrLoc.T("hl.penalty.ban.temp", name, Wrap("FFC857", CloudLadderClient.FormatHistoryClock(until)));
+                        }
+                        if (pt == 3)
+                        {
+                            string kinds = SanitizeAscii(Str(ev, "r"), 80, true);
+                            if (kinds.Length == 0) return "";
+                            string label = DescribeExploitKinds(kinds);
+                            return CsrLoc.T("hl.penalty.exploit", name, Wrap("FF9F43", label));
+                        }
+                        return "";
                     }
-                    if (pt == 2)
-                    {
-                        long until = Long(ev, "v");
-                        if (until <= 0) return CsrLoc.T("hl.penalty.ban.perm", name);
-                        return CsrLoc.T("hl.penalty.ban.temp", name, Wrap("FFC857", CloudLadderClient.FormatHistoryClock(until)));
-                    }
-                    if (pt == 3)
-                    {
-                        string kinds = SanitizeAscii(Str(ev, "r"), 80, true);
-                        if (kinds.Length == 0) return "";
-                        string label = DescribeExploitKinds(kinds);
-                        return CsrLoc.T("hl.penalty.exploit", name, Wrap("FF9F43", label));
-                    }
-                    return "";
-                }
                 default:
                     return "";
             }

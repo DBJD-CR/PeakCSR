@@ -121,7 +121,9 @@ namespace PeakCSR
                 case 1:
                     r = new BehaviorPenaltyResult
                     {
-                        Cooldown = true, Marked = true, Kind = BehaviorEventKind.EarlyForfeit,
+                        Cooldown = true,
+                        Marked = true,
+                        Kind = BehaviorEventKind.EarlyForfeit,
                         CooldownMinutes = BehaviorRules.FirstCooldownMinutes,
                         TitleKey = "behavior.toast.title.cooldown",
                         ReasonKey = "behavior.reason.early_forfeit",
@@ -132,7 +134,9 @@ namespace PeakCSR
                 case 2:
                     r = new BehaviorPenaltyResult
                     {
-                        Warning = true, Marked = true, Kind = BehaviorEventKind.EarlyVoteReroll,
+                        Warning = true,
+                        Marked = true,
+                        Kind = BehaviorEventKind.EarlyVoteReroll,
                         NextCooldownMinutes = BehaviorRules.StageCooldownMinutes(0),
                         TitleKey = "behavior.toast.title.warn",
                         ReasonKey = "behavior.reason.early_vote_reroll",
@@ -143,7 +147,9 @@ namespace PeakCSR
                 case 3:
                     r = new BehaviorPenaltyResult
                     {
-                        Cooldown = true, Marked = true, Kind = BehaviorEventKind.EarlyLeft,
+                        Cooldown = true,
+                        Marked = true,
+                        Kind = BehaviorEventKind.EarlyLeft,
                         CooldownMinutes = BehaviorRules.StageCooldownMinutes(1),
                         TitleKey = "behavior.toast.title.cooldown",
                         ReasonKey = "behavior.reason.early_left",
@@ -154,7 +160,9 @@ namespace PeakCSR
                 case 4:
                     r = new BehaviorPenaltyResult
                     {
-                        Cooldown = true, Marked = true, Kind = BehaviorEventKind.MaliciousPull,
+                        Cooldown = true,
+                        Marked = true,
+                        Kind = BehaviorEventKind.MaliciousPull,
                         CooldownMinutes = BehaviorRules.StageCooldownMinutes(2),
                         TitleKey = "behavior.toast.title.cooldown",
                         ReasonKey = "behavior.reason.malicious_pull",
@@ -165,7 +173,8 @@ namespace PeakCSR
                 default:
                     r = new BehaviorPenaltyResult
                     {
-                        Warning = true, Kind = BehaviorEventKind.EarlyDisconnect,
+                        Warning = true,
+                        Kind = BehaviorEventKind.EarlyDisconnect,
                         NextCooldownMinutes = BehaviorRules.FirstCooldownMinutes,
                         TitleKey = "behavior.toast.title.warn",
                         ReasonKey = "behavior.reason.early_disconnect",

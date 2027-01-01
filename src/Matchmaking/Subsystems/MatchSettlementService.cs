@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
-using UnityEngine.Networking;
 using RankedPeak.Services;
 using UnityEngine;
+using UnityEngine.Networking;
 
 namespace PeakCSR
 {
