@@ -15,8 +15,8 @@ import { buildPublicMetaMap, matchesSummaryStrip, matchCard, matchFeed } from ".
 import { bindMatchFeed } from "./domains/match/detail.js";
 import { searchPanel, searchResults } from "./domains/player/search.js";
 import {
-  buildHistoryMetaMap, filterHistory, historyCard, historyFilters, modeGrid, pbBestSection,
-  preferencePanel, profileHero, accountStatusPanel
+  buildHistoryMetaMap, filterHistory, historyCard, historyFilters, modeGrid, normalizeHistoryFilter,
+  preferencePanel, profileHero, accountStatusPanel, toggleHistoryFilter, DEFAULT_HISTORY_FILTER
 } from "./domains/player/profile.js";
 import { mountEloChart } from "./domains/player/chart.js";
 import {
@@ -37,7 +37,7 @@ const SR_LIMIT = 20;
 const PRESENCE_POLL_MS = 30000;
 const VALID_BIOME_INDICES = new Set(TRACKABLE_BIOMES.map((b) => b.index));
 const VALID_MATCH_FILTERS = new Set(["all", "standard", "hardcore", "sprint", "pure"]);
-const VALID_HISTORY_FILTERS = new Set(["all", "win", "loss", "void"]);
+const VALID_HISTORY_FILTERS = new Set(["all", "win", "loss", "void", "win,loss", "win,void", "loss,void", "win,loss,void"]);
 
 let renderVersion = 0;
 let pageController = null;
@@ -819,7 +819,7 @@ function syncProfileQuery() {
   if (!profileState) return;
   const query = {};
   if (profileState.pbPlaystyle === 1) query.pb = "pure";
-  if (profileState.historyFilter !== "all") query.filter = profileState.historyFilter;
+  if (profileState.historyFilter !== DEFAULT_HISTORY_FILTER) query.filter = profileState.historyFilter;
   replaceRouteQuery(`/player/${encodeURIComponent(profileState.steamId)}`, query);
 }
 
@@ -827,8 +827,8 @@ async function renderProfile(steamId, params = new URLSearchParams()) {
   const { version, signal } = beginPage("players", "玩家档案");
   loadingPage(4);
   const initialPb = params.get("pb") === "pure" ? 1 : 0;
-  const rawFilter = params.get("filter") || "all";
-  const initialFilter = VALID_HISTORY_FILTERS.has(rawFilter) ? rawFilter : "all";
+  const rawFilter = params.get("filter") || "";
+  const initialFilter = rawFilter ? normalizeHistoryFilter(rawFilter) : DEFAULT_HISTORY_FILTER;
   try {
     const [profileData, historyData, pbsData] = await Promise.all([
       api(`/profile?steamId=${encodeURIComponent(steamId)}`, { signal }),
@@ -915,7 +915,8 @@ function bindProfileToggles() {
 
   app.querySelectorAll("[data-history-filter]").forEach((button) => {
     button.addEventListener("click", () => {
-      const next = button.dataset.historyFilter || "all";
+      const key = button.dataset.historyFilter || "";
+      const next = toggleHistoryFilter(profileState.historyFilter, key);
       if (next === profileState.historyFilter) return;
       profileState.historyFilter = next;
       syncProfileQuery();
@@ -928,8 +929,9 @@ function bindProfileToggles() {
       if (visible.length) {
         bindMatchFeed(historyList, buildHistoryMetaMap(visible, profileState.player, profileState.steamId));
       }
+      const activeSet = new Set(next.split(","));
       app.querySelectorAll("[data-history-filter]").forEach((chip) => {
-        const selected = chip.dataset.historyFilter === next;
+        const selected = activeSet.has(chip.dataset.historyFilter);
         chip.classList.toggle("selected", selected);
         chip.setAttribute("aria-pressed", String(selected));
       });
