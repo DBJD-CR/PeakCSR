@@ -637,8 +637,9 @@ export function resolveLiveSegments(match) {
   let segments = resolveProgressSegments(meta, detail, { observedOnly, includeNadir: anyNadir });
 
   // 兼容旧版客户端: 火山/熔炉与雾沼/城塞共用同一个 BiomeType,
-  // 旧客户端按 biome 匹配会把已进入城塞/熔炉的玩家错报成 GLOOM/CALDERA。
-  // 若第 4 槽位分支已确定 (G 或 V), 且某玩家进度已进入第 5 槽位区间, 则第 5 段必为对应成对群系 (W 或 K), 不涉及剧透。
+  // 旧客户端按 biome 匹配会把已进入城塞/熔炉的玩家错报成 GLOOM/CALDERA
+  // 仅当玩家上报的分支群系属于第 4 槽位 (旧客户端误报), 且进度越过第 5 段几何边界时才兜底点亮第 5 段;
+  // 若玩家 biome 已是明确的其他槽位群系, 以实际所在段为准, 不用 progress 越界猜段
   if (observedOnly && Number(meta.format) !== 2 && segments.length >= 5 && !segments[4].known) {
     const branch = segments[3]?.sig;
     const pairedSig = branch === "G" ? "W" : branch === "V" ? "K" : "";
@@ -647,7 +648,11 @@ export function resolveLiveSegments(match) {
       if (p?.nadir) return false;
       const b = biomeByKey(p?.biome);
       const pProg = Number(p?.progress) || 0;
-      return (b && b.sig !== branch) || pProg > fifthStart + 0.005;
+      if (b && SLOT_BY_SIG[b.sig] !== undefined) {
+        const slotIdx = SLOT_BY_SIG[b.sig];
+        return slotIdx >= 4 || (slotIdx === 3 && b.sig === branch && pProg > fifthStart + 0.005);
+      }
+      return pProg > fifthStart + 0.005;
     });
     if (pairedSig && reachedFifth) {
       const info = biomeByKey(pairedSig === "W" ? "THE CITADEL" : "THE KILN");
@@ -658,31 +663,10 @@ export function resolveLiveSegments(match) {
   return segments;
 }
 
-// 校正当前所在群系胶囊: 若玩家进度已深入后段, 而 biome 仍是前一槽位旧值 (旧客户端城塞/熔炉共用 BiomeType 误报), 按已确认槽位段名纠正
-function resolveDisplayBiome(player, segments, match) {
-  const biome = biomeByKey(player?.biome);
-  if (player?.nadir || Number(match?.format) === 2 || !Array.isArray(segments) || segments.length < 5) return biome;
-  const progress = Number(player?.progress) || 0;
-  for (let i = segments.length - 1; i >= 0; i -= 1) {
-    const seg = segments[i];
-    if (!seg || !seg.known || seg.isNadir) continue;
-    if (progress >= (Number(seg.start) || 0) + 0.005 && progress <= (Number(seg.end) || 1) + 0.02) {
-      const segBiome = biomeByKey(seg.sig);
-      if (segBiome && segBiome.sig !== "P" && biome && segBiome.sig !== biome.sig) {
-        const segIdx = seg.index;
-        const oldIdx = biome.sig === "G" || biome.sig === "V" ? 3 : -1;
-        if (segIdx > oldIdx) return segBiome;
-      }
-      return biome;
-    }
-  }
-  return biome;
-}
-
 function renderPlayerPanel(match, player, sideIndex, stakeDelta, segments) {
   const isWinner = match.state === "finished" && match.winnerId && match.winnerId === player.steamId;
   const tier = tierInfo(player.tier);
-  const biome = resolveDisplayBiome(player, segments, match);
+  const biome = biomeByKey(player?.biome);
   const progress = Math.min(1, Math.max(0, Number(player.progress) || 0));
   const statusPills = buildPlayerStatusPills(match, player, isWinner);
 
@@ -1176,7 +1160,7 @@ function patchPlayerPanel(el, match, player, stakeDelta, segments) {
   }
 
   const progress = Math.min(1, Math.max(0, Number(player.progress) || 0));
-  const biome = resolveDisplayBiome(player, segments, match);
+  const biome = biomeByKey(player?.biome);
 
   const pbarSlot = el.querySelector(".live-pbar-slot");
   if (pbarSlot) {
