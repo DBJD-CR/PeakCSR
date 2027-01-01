@@ -241,6 +241,10 @@ namespace PeakCSR
             if (string.IsNullOrEmpty(m.WinnerSteamId)) m.WinnerSteamId = b.WinnerSteamId ?? "";
             if (!m.IsVoid && b.IsVoid) m.IsVoid = true;
             if (m.IsVoid) m.WinnerSteamId = "";
+            if (m.Route == 0) m.Route = b.Route;
+            if (string.IsNullOrEmpty(m.BiomeCode)) m.BiomeCode = b.BiomeCode;
+            if (string.IsNullOrEmpty(m.EndReason)) m.EndReason = b.EndReason;
+            if (m.IsVoid) m.EndReason = "void";
             if (string.IsNullOrEmpty(m.MatchKey) && !string.IsNullOrEmpty(m.InviteCode))
                 m.MatchKey = m.InviteCode.Trim().ToUpperInvariant() + "|" + m.Seed;
             return m;
@@ -281,6 +285,10 @@ namespace PeakCSR
         // 权威赛果: winnerId 为空且 void=false 表示结算尚未写入(旧回放或未完赛); 供回放库左侧色条标色
         [JsonProperty("winnerId")] public string WinnerSteamId = "";
         [JsonProperty("void")] public bool IsVoid;
+        // 对局结束原因 (summit/loser_died/loser_forfeit/loser_left/loser_dc/void), 供列表标题展示
+        [JsonProperty("er")] public string EndReason = "";
+        // 本局路线群系签名 (如 "STVG"), 供列表标题展示群系
+        [JsonProperty("bio")] public string BiomeCode = "";
 
         public ReplayMeta Clone()
         {
