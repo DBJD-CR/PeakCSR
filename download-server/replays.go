@@ -66,6 +66,9 @@ type replayEntryMeta struct {
 	TrackNames map[string]string          `json:"trackNames"`
 	TrackCount int                        `json:"tracksCount"`
 	TotalBytes int64                      `json:"totalBytes"`
+	EndReason  string                     `json:"endReason,omitempty"`
+	BiomeCode  string                     `json:"biomeCode,omitempty"`
+	Route      int                        `json:"route,omitempty"`
 }
 
 type replayIndexFile struct {
@@ -132,6 +135,18 @@ func (s *replayStore) loadIndex() {
 		if it.MatchKey == "" {
 			it.MatchKey = mk
 		}
+		// 旧索引没有 EndReason: 任一轨道已 summit 则回填 summit (非 summit 原因不盲猜, 留待新半轨补充)
+		if it.EndReason == "" && !it.IsVoid {
+			for _, tr := range it.Tracks {
+				if st, err := parseReplayTrackStatsAt(filepath.Join(s.dir, filepath.FromSlash(tr.RelPath))); err == nil && st.endReason == "summit" {
+					it.EndReason = "summit"
+					break
+				}
+			}
+		}
+		if it.IsVoid {
+			it.EndReason = "void"
+		}
 	}
 	s.pruneExpiredLocked()
 	s.saveIndexLocked()
@@ -189,9 +204,12 @@ type replayHeaderInfo struct {
 	ascent     int64
 	format     int64
 	playstyle  int64
+	route      int64
 	dur        int64
 	startAt    int64
 	autoEndMs  int64
+	endReason  string
+	biomeCode  string
 	maxPlayers int64 // 0 = 未携带 mp 字段的旧包
 }
 
@@ -266,13 +284,17 @@ func parseReplayHeader(data []byte) (h replayHeaderInfo, err error) {
 		h.playstyle = 0
 	}
 	h.dur = int64FromAny(metaMap["dur"])
+	h.route = int64FromAny(metaMap["rt"])
 	h.startAt = int64FromAny(metaMap["startAt"])
+	h.endReason, _ = metaMap["er"].(string)
+	h.biomeCode, _ = metaMap["bio"].(string)
 	h.winnerID, _ = metaMap["winnerId"].(string)
 	if v, okV := metaMap["void"].(bool); okV {
 		h.isVoid = v
 	}
 	if h.isVoid {
 		h.winnerID = ""
+		h.endReason = "void"
 	}
 	if v, okV := metaMap["isPcsr"].(bool); okV {
 		h.isPcsr = v
@@ -550,6 +572,15 @@ func (s *replayStore) handleUpload(w http.ResponseWriter, r *http.Request, srv *
 		}
 	}
 
+	// 写新文件前先记录其它半轨/旧轨的 summit 结束原因 (写入后旧文件会被覆盖)
+	incomingEndReason := hdr.endReason
+	if incomingEndReason == "" {
+		incomingEndReason = s.bestExistingEndReason(s.items[matchKey], steamID, fullPath)
+	}
+	if hdr.isVoid {
+		incomingEndReason = "void"
+	}
+
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "mkdir failed"})
 		return
@@ -582,6 +613,15 @@ func (s *replayStore) handleUpload(w http.ResponseWriter, r *http.Request, srv *
 		s.items[matchKey] = it
 	}
 	it.Playstyle = int(hdr.playstyle)
+	if hdr.route > 0 {
+		it.Route = int(hdr.route)
+	}
+	if incomingEndReason != "" {
+		it.EndReason = incomingEndReason
+	}
+	if hdr.biomeCode != "" {
+		it.BiomeCode = hdr.biomeCode
+	}
 	if dur > it.DurationMs {
 		it.DurationMs = dur
 	}
@@ -736,7 +776,37 @@ func (s *replayStore) itemJSON(it *replayEntryMeta) map[string]any {
 		"winnerSteamId": it.WinnerID,
 		"isVoid":        it.IsVoid,
 		"downloads":     it.Downloads,
+		"endReason":     it.EndReason,
+		"biomeCode":     it.BiomeCode,
+		"route":         it.Route,
 	}
+}
+
+// 旧半轨或未带 er 字段的补传包上传时, 尝试从包内 track.endReason / 其它已有半轨保留结束原因
+func (s *replayStore) bestExistingEndReason(it *replayEntryMeta, incomingSID, incomingPath string) string {
+	if st, err := parseReplayTrackStatsAt(incomingPath); err == nil && st.endReason == "summit" {
+		return "summit"
+	}
+	if it == nil {
+		return ""
+	}
+	for sid, tr := range it.Tracks {
+		if sid == incomingSID {
+			continue
+		}
+		if st, err := parseReplayTrackStatsAt(filepath.Join(s.dir, filepath.FromSlash(tr.RelPath))); err == nil && st.endReason == "summit" {
+			return "summit"
+		}
+	}
+	return ""
+}
+
+func parseReplayTrackStatsAt(path string) (replayTrackStats, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return replayTrackStats{}, err
+	}
+	return parseReplayTrackStats(data)
 }
 
 // 仅在真实 GET 下载响应即将发出前调用 (HEAD 探测与 4xx/429 不计数); 索引落盘做 30s 节流避免每次下载全量重写 meta.json
@@ -776,6 +846,10 @@ func (s *replayStore) handleList(w http.ResponseWriter, r *http.Request) {
 		limit = 30
 	}
 	steamFilter := strings.TrimSpace(q.Get("steamId"))
+	roomFilter := strings.ToUpper(strings.TrimSpace(q.Get("room")))
+	if strings.Contains(roomFilter, "|") {
+		roomFilter = strings.SplitN(roomFilter, "|", 2)[0]
+	}
 	nameQ := strings.ToLower(strings.TrimSpace(q.Get("q")))
 	steamIdsParam := strings.TrimSpace(q.Get("steamIds"))
 	steamSet := make(map[string]bool)
@@ -811,6 +885,9 @@ func (s *replayStore) handleList(w http.ResponseWriter, r *http.Request) {
 		if it.TrackCount == 0 {
 			continue
 		}
+		if roomFilter != "" && strings.ToUpper(it.InviteCode) != roomFilter {
+			continue
+		}
 		// steamId 精确筛选参数存在时只按 ID 过滤; steamIds 批量候选则与 q 的 Steam 名模糊匹配取并集
 		if steamFilter != "" {
 			if _, ok := it.Tracks[steamFilter]; !ok {
@@ -830,7 +907,7 @@ func (s *replayStore) handleList(w http.ResponseWriter, r *http.Request) {
 			if !idHit && !matchName(it) {
 				continue
 			}
-		} else if nameQ != "" && !matchName(it) {
+		} else if roomFilter == "" && nameQ != "" && !matchName(it) {
 			continue
 		}
 		list = append(list, it)
@@ -985,6 +1062,7 @@ func (s *replayStore) handleDownload(w http.ResponseWriter, r *http.Request, srv
 			"mk": itemSnap.MatchKey, "code": itemSnap.InviteCode, "seed": itemSnap.Seed,
 			"lv": itemSnap.LevelIndex, "asc": itemSnap.Ascent, "fmt": itemSnap.Format,
 			"dur": itemSnap.DurationMs, "startAt": itemSnap.SettledAt,
+			"er": itemSnap.EndReason, "bio": itemSnap.BiomeCode, "rt": itemSnap.Route,
 		},
 	}
 	mj, _ := json.Marshal(manifest)
